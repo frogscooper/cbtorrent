@@ -10,7 +10,7 @@ from ..client import DownloadError, download
 from ..metainfo import Torrent
 from ..magnet import Magnet, download_magnet
 from ..observe import DownloadSnapshot, RateTracker
-from ..policy import ThroughputPolicy
+from ..policy import FlowNetPolicy
 
 
 class DownloadController:
@@ -63,7 +63,7 @@ class DownloadController:
             verified_bytes=0, resumed_bytes=0, uploaded_bytes=0,
             payload_received_bytes=0, elapsed_seconds=0.0, peer_count=0,
             status="metadata" if isinstance(torrent, Magnet) else "starting"))
-        policy = policy or ThroughputPolicy()
+        policy = policy or FlowNetPolicy()
         peers = list(peers)
 
         def runner():

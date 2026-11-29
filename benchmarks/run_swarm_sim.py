@@ -26,19 +26,13 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from cbtorrent.client import DownloadError, download  # noqa: E402
 from cbtorrent.metainfo import create  # noqa: E402
-from cbtorrent.policy import LearnedPolicy, NeuralPolicy, ThroughputPolicy  # noqa: E402
+from cbtorrent.policy import FlowNetPolicy  # noqa: E402
 from cbtorrent.seeder import FileSource, SeedServer  # noqa: E402
 
 KIB = 1024
 CONFIGS = {
-    # The current default engine settings.
-    "heuristic": dict(policy=ThroughputPolicy, concurrency=4, pipeline=8),
-    # Static control: a wide fixed setting with no learning.
-    "wide-static": dict(policy=ThroughputPolicy, concurrency=12, pipeline=64),
-    # Learned slots, windows, and peer ranking, from the default starting point.
-    "learned": dict(policy=LearnedPolicy, concurrency=4, pipeline=8),
     # Online physics-anchored neural control with BDP windowing and Pandora's Box exploration.
-    "neural": dict(policy=NeuralPolicy, concurrency=4, pipeline=8),
+    "flownet": dict(policy=FlowNetPolicy, concurrency=4, pipeline=8),
 }
 
 
@@ -119,7 +113,7 @@ async def run(trials, size_mib, peers, dead, seed, names):
     return rows
 
 
-def summarize(rows, names, baseline="heuristic"):
+def summarize(rows, names, baseline="flownet"):
     summary = {}
     for name in names:
         done = [r["metrics"]["completion_seconds"] for r in rows
@@ -152,8 +146,8 @@ def main(argv=None):
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args(argv)
     names = tuple(n for n in args.configs.split(",") if n)
-    if set(names) - set(CONFIGS) or "heuristic" not in names:
-        parser.error(f"configs must include heuristic and come from {sorted(CONFIGS)}")
+    if set(names) - set(CONFIGS) or "flownet" not in names:
+        parser.error(f"configs must include flownet and come from {sorted(CONFIGS)}")
     if args.report.exists():
         parser.error(f"report already exists: {args.report}")
     rows = asyncio.run(run(args.trials, args.size_mib, args.peers, args.dead, args.seed, names))

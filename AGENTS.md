@@ -28,8 +28,9 @@ protocol correctness and useful measurements before optimizing a policy.
   torrents; use injected loopback bootstrap nodes in tests, never public routers.
 - `magnet.py` / `extensions.py`: bounded BEP 9/10 metadata exchange. Verify the
   raw info hash and validate the manifest before handing metadata to `client.py`.
-- `policy.py`: observations, heuristic, and optional bandit. Do not train with
-  benchmark ground truth or future peer behavior. Keep the heuristic available.
+- `policy.py` / `neural.py`: observations, scheduling context, and FlowNet
+  (`FlowNetPolicy` / `NeuralPolicy`), the default and sole peer policy. Do not
+  train with benchmark ground truth or future peer behavior.
 - `metrics.py` / `benchmark.py`: measurement definitions and paired experiments.
 
 Keep PRs focused, fetch before starting a branch, and preserve other agents'

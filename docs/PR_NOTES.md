@@ -416,3 +416,28 @@ downgrades to plaintext. Python APIs default to `encryption="off"` and
 **Try yourself:** In `tests/test_utp.py`, increase the `drop_some` drop rate
 from `1/7` to `1/4` and trace how SACK fast-retransmit and LEDBAT `cwnd`
 recover the full 128 KiB payload without corruption.
+
+## FlowNet as sole default policy & compact core smoke suite
+
+**What changed:** Promoted FlowNet (`flownet` / `FlowNetPolicy`) to the default
+and sole peer policy across `client.py`, CLI, GUI, session persistence, and
+benchmarks, removing all seven legacy experimental policies from `policy.py`,
+and consolidated the test suite into a fast 10-test core smoke suite in
+`tests/test_smoke.py`.
+
+**How it works:** `policy.py` now holds only the shared `Observation`,
+`PeerPolicy`, `ActiveTransfer`, and `SchedulingContext` types plus `FlowNetPolicy`
+re-exported from `neural.py`. Old `session.json` policy entries migrate smoothly
+to `"flownet"`. `client.py` and `DownloadController` default directly to
+`FlowNetPolicy()`.
+
+**Correctness & tradeoff:** Removing legacy policies eliminates ~560 lines of
+dead policy code and keeps one unified streaming/control path; historical
+comparison reports stay in `benchmarks/` and Git history if ever needed.
+
+**Read first:** `cbtorrent/policy.py`, `cbtorrent/neural.py`, and
+`tests/test_smoke.py`.
+
+**Try yourself:** Run `python -m cbtorrent download --help` and
+`python -m unittest discover -s tests -v` to confirm FlowNet is the default and
+the smoke suite passes in under two seconds.

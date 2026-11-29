@@ -12,8 +12,7 @@ from .diagnostics import describe_error, install_reset_filter
 from .metainfo import Torrent, create
 from .magnet import Magnet, load_source, download_magnet
 from .metrics import Metrics
-from .policy import (AdaptivePolicy, BanditPolicy, OptimisticPolicy, RecoveryPolicy,
-                     ThroughputPolicy, TimeBudgetPolicy, LearnedPolicy, NeuralPolicy)
+from .policy import FlowNetPolicy
 from .priors import NetworkPriors, default_network_priors_path
 from .seeder import FileSource, SeedServer
 from .portmap import PortMapper
@@ -138,9 +137,9 @@ def build_parser():
                      help="seconds without block progress before a tail helper")
     get.add_argument("--endgame-budget", type=int, default=131072,
                      help="maximum reserved helper-request bytes per download")
-    get.add_argument("--policy", choices=("heuristic", "bandit", "adaptive", "optimistic", "recovery", "timed", "learned", "neural"), default="heuristic")
+    get.add_argument("--policy", choices=("flownet",), default="flownet")
     get.add_argument("--network-priors", action="store_true",
-                     help="load and save opt-in non-identifying local link priors for --policy neural")
+                     help="load and save opt-in non-identifying local link priors for FlowNet")
     get.add_argument("--network-priors-path", type=Path,
                      help="custom JSON file for --network-priors")
     get.add_argument("--encryption", choices=("off", "auto", "prefer", "require"), default="auto",
@@ -180,14 +179,14 @@ def build_parser():
     bench.add_argument("--seed", type=int, default=2026)
     bench.add_argument("--suite", choices=("baseline", "development", "validation",
                                          "recovery-development", "recovery-validation", "time-validation"), default="baseline")
-    bench.add_argument("--policies", default="heuristic,bandit,adaptive")
+    bench.add_argument("--policies", default="flownet")
     bench.add_argument("--report", type=Path)
     gui = commands.add_parser("gui", help="open the desktop progress window (default when no command)")
     gui.add_argument("torrent", type=lambda value: value if value.lower().startswith("magnet:") else Path(value), nargs="?")
     gui.add_argument("--metadata-timeout", type=float, default=60.0)
     gui.add_argument("--peer", type=endpoint, action="append", default=[])
     gui.add_argument("--output", type=Path)
-    gui.add_argument("--policy", choices=("heuristic", "bandit", "adaptive", "optimistic", "recovery", "timed", "learned", "neural"), default="heuristic")
+    gui.add_argument("--policy", choices=("flownet",), default="flownet")
     gui.add_argument("--timeout", type=float, default=15.0)
     gui.add_argument("--piece-timeout", type=float, default=120.0)
     gui.add_argument("--pipeline", type=int, default=8)
@@ -240,11 +239,7 @@ def main(argv=None):
             args.output.parent.mkdir(parents=True, exist_ok=True)
             priors = (NetworkPriors(args.network_priors_path or default_network_priors_path())
                       if args.network_priors or args.network_priors_path else None)
-            policy_cls = {"heuristic": ThroughputPolicy, "bandit": BanditPolicy,
-                          "adaptive": AdaptivePolicy, "optimistic": OptimisticPolicy,
-                          "recovery": RecoveryPolicy, "timed": TimeBudgetPolicy,
-                          "learned": LearnedPolicy, "neural": NeuralPolicy}[args.policy]
-            policy = policy_cls(priors=priors) if args.policy == "neural" else policy_cls()
+            policy = FlowNetPolicy(priors=priors)
             def progress(done, total):
                 print(f"{done}/{total} verified bytes", file=sys.stderr)
             runner = download_magnet if isinstance(torrent, Magnet) else download

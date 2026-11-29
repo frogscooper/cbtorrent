@@ -13,10 +13,11 @@ This replaces an earlier `mltorrent` handshake prototype that still exists in Gi
 Much of the implementation was written with AI coding assistants. Review the code and the
 benchmarks yourself before you treat any policy result as settled.
 
-**Default download policy: `heuristic`.** Experimental online-learning policies
-(`bandit`, `adaptive`, `optimistic`, `recovery`, `timed`, `learned`, `neural`) are opt-in through `--policy`.
-They share the same engine as the heuristic. A local loopback win is not evidence of
-public-swarm improvement. Details and held-out results live under [`benchmarks/`](benchmarks/).
+**Default download policy: `flownet` (`FlowNetPolicy`).** FlowNet is the sole peer
+policy in the engine; earlier experimental policies (`heuristic`, `bandit`, `adaptive`,
+`optimistic`, `recovery`, `timed`, `learned`) were removed after FlowNet beat them
+across held-out simulated and live public swarms. Historical benchmark artifacts
+remain under [`benchmarks/`](benchmarks/).
 
 ## Quick start
 

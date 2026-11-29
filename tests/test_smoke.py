@@ -314,9 +314,10 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
             report = json.loads(await run_cli(
                 "download", torrent_path, "--peer", f"127.0.0.1:{port}",
                 "--no-trackers", "--no-dht", "--output", out_path,
-                "--listen-host", "127.0.0.1", "--policy", "neural",
+                "--listen-host", "127.0.0.1",
             ))
             self.assertTrue(report["complete"])
+            self.assertIn("congestion_scale", report["policy_diagnostics"])
             self.assertEqual(out_path.read_bytes(), content)
         finally:
             if seed.returncode is None:

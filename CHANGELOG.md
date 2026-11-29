@@ -43,6 +43,10 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   zero-overhead `HAVE` offers only to peers lacking a piece, serving only
   verified blocks), and opt-in privacy-safe aggregate network priors
   (`cbtorrent/priors.py`, `--network-priors`, `--network-priors-path`).
+- Made FlowNet (`--policy flownet`, `FlowNetPolicy`) the default and sole peer
+  policy across CLI, GUI, `download()`, and benchmarks, removing the earlier
+  experimental policies (`heuristic`, `bandit`, `adaptive`, `optimistic`,
+  `recovery`, `timed`, `learned`).
 - Pure-stdlib MSE/PE protocol encryption (`cbtorrent/mse.py`, 768-bit DH + RC4
   with 1024-byte discard, bounded padding/sync limits, `--encryption
   off|auto|prefer|require`) and BEP 29 uTP transport (`cbtorrent/utp.py`,

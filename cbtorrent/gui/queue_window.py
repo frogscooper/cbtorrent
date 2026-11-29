@@ -28,7 +28,7 @@ class QueueWindow:
 def create_window(torrent: Path | None = None, output: Path | None = None, *, peers=(),
         resume=False, use_trackers=True, listen_host="0.0.0.0", listen_port=0,
         timeout=15.0, piece_timeout=120.0, pipeline=8, concurrency=4,
-        max_connections=16, policy_name="heuristic",
+        max_connections=16, policy_name="flownet",
         session_path: Path | None = None, use_dht=True, dht_bootstrap=None, metadata_timeout=60.0, root=None,
         port_mapping=False):
     _NO_DISPLAY = (
@@ -43,7 +43,7 @@ def create_window(torrent: Path | None = None, output: Path | None = None, *, pe
 
     session = Session(
         Path(session_path) if session_path is not None else default_session_path(),
-        default_policy=policy_name if policy_name in POLICIES else "heuristic",
+        default_policy=policy_name if policy_name in POLICIES else "flownet",
         download_folder=Path.home() / "Downloads" / "cbtorrent",
     )
     restored = session.load()
@@ -271,7 +271,7 @@ def create_window(torrent: Path | None = None, output: Path | None = None, *, pe
                 concurrency=download_opts["concurrency"],
                 max_connections=download_opts["max_connections"],
                 port_mapping=download_opts["port_mapping"],
-                policy=POLICIES.get(item.policy, POLICIES["heuristic"])(),
+                policy=POLICIES.get(item.policy, POLICIES["flownet"])(),
                 item_id=item.id, metadata_timeout=metadata_timeout, metadata_cache=metadata_cache)
         except (OSError, ValueError, RuntimeError) as error:
             item.error = str(error)

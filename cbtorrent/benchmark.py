@@ -9,24 +9,11 @@ from pathlib import Path
 
 from .client import DownloadError, download
 from .metainfo import create
-from .policy import (AdaptivePolicy, BanditPolicy, EWMAModel, OptimisticPolicy,
-                     PlannedHeuristic, RecoveryPolicy, ThroughputPolicy, TimeBudgetPolicy,
-                     LearnedPolicy, NeuralPolicy)
+from .policy import FlowNetPolicy
 from .seeder import FileSource, SeedServer
 
 POLICIES = {
-    "heuristic": ThroughputPolicy,
-    "bandit": BanditPolicy,
-    "adaptive": AdaptivePolicy,
-    "adaptive-no-defer": lambda: AdaptivePolicy(defer=False),
-    "optimistic": OptimisticPolicy,
-    "planned-heuristic": PlannedHeuristic,
-    "recovery": RecoveryPolicy,
-    "recovery-no-probe": lambda: RecoveryPolicy(probe=False),
-    "ewma-probe": lambda: RecoveryPolicy(model_factory=EWMAModel),
-    "timed": TimeBudgetPolicy,
-    "learned": LearnedPolicy,
-    "neural": NeuralPolicy,
+    "flownet": FlowNetPolicy,
 }
 
 
@@ -120,7 +107,7 @@ def scenarios_for(suite, size):
     raise ValueError("unknown benchmark suite")
 
 
-def paired_comparisons(rows, names, *, baseline="heuristic", bootstrap_seed=90210):
+def paired_comparisons(rows, names, *, baseline="flownet", bootstrap_seed=90210):
     """Pair by scenario/trial, retaining failures instead of silently dropping them."""
     comparisons = []
     rng = random.Random(bootstrap_seed)
@@ -168,7 +155,7 @@ def paired_comparisons(rows, names, *, baseline="heuristic", bootstrap_seed=9021
 
 
 async def run_benchmark(*, trials=3, size=1024 * 1024, seed=2026, progress=None,
-                        suite="baseline", policies=("heuristic", "bandit", "adaptive")):
+                        suite="baseline", policies=("flownet",)):
     if not 1 <= trials <= 100 or not 16384 <= size <= 64 * 1024 * 1024:
         raise ValueError("benchmark requires 1..100 trials and 16 KiB..64 MiB")
     if not policies or len(set(policies)) != len(policies) or any(p not in POLICIES for p in policies):
@@ -252,5 +239,5 @@ async def run_benchmark(*, trials=3, size=1024 * 1024, seed=2026, progress=None,
         pipeline=8, scenarios=scenarios,
         note="Local loopback with application-level rate/delay injection. Not public-swarm evidence. Bootstrap intervals are descriptive, per-scenario, not multiple-comparison corrected.",
         summary=summary, comparisons=[comparison
-            for baseline in ("heuristic", "adaptive", "recovery", "ewma-probe") if baseline in policies
+            for baseline in ("flownet",) if baseline in policies
             for comparison in paired_comparisons(rows, policies, baseline=baseline)], runs=rows)

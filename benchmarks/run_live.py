@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-POLICIES = ("heuristic", "bandit", "adaptive", "optimistic", "recovery", "timed", "learned", "neural")
+POLICIES = ("flownet",)
 KEPT_METRICS = ("complete", "completion_seconds", "elapsed_seconds", "cpu_seconds",
                 "verified_bytes", "payload_received_bytes", "wasted_payload_bytes",
                 "wire_sent_bytes", "wire_received_bytes", "protocol_overhead_bytes",
@@ -176,7 +176,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--torrent", action="append", required=True,
                         help=".torrent path or quoted magnet (repeatable)")
-    parser.add_argument("--policies", default="heuristic,adaptive")
+    parser.add_argument("--policies", default="flownet")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--deadline", type=float, default=1800.0,
                         help="wall-clock seconds before a trial is killed")

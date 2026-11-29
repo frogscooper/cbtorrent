@@ -1301,3 +1301,6 @@ class NeuralPolicy:
             epochs=list(self.history),
             median_window=windows[len(windows) // 2] if windows else None,
         )
+
+
+FlowNetPolicy = NeuralPolicy

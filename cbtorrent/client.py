@@ -13,7 +13,7 @@ from .dht import DhtDiscovery
 from .diagnostics import describe_error, install_reset_filter
 from .mse import CRYPTO_PLAINTEXT, CRYPTO_RC4, MseError, handshake_initiator
 from .observe import build_snapshot
-from .policy import ActiveTransfer, Observation, SchedulingContext, ThroughputPolicy
+from .policy import ActiveTransfer, FlowNetPolicy, Observation, SchedulingContext
 from .pex import PexSession
 from .portmap import PortMapper
 from .seeder import SeedServer
@@ -98,7 +98,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         raise FileExistsError(output)
     metrics = Metrics()
     metrics.start()
-    policy = policy or ThroughputPolicy()
+    policy = policy or FlowNetPolicy()
     slots = [concurrency]  # transfer slots now; a policy may adapt it within max_connections
 
     def update_slots():

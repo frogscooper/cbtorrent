@@ -56,7 +56,7 @@ class QueueItem:
             error=data.get("error")[:512] if isinstance(data.get("error"), str) else None,
             torrent_path=Path(data.get("path") or data.get("torrent_path") or "."),
             output=Path(data["output"]),
-            policy=str(data.get("policy") or "heuristic"),
+            policy="flownet",
             status=status,
             queue_order=float(data.get("queue_order", 0)),
         )
@@ -65,10 +65,10 @@ class QueueItem:
 class Session:
     """Ordered torrent queue persisted to a JSON file."""
 
-    def __init__(self, path: Path | None = None, *, default_policy: str = "heuristic",
+    def __init__(self, path: Path | None = None, *, default_policy: str = "flownet",
                  download_folder: Path | None = None):
         self.path = Path(path) if path is not None else default_session_path()
-        self.default_policy = default_policy or "heuristic"
+        self.default_policy = "flownet" if not default_policy else default_policy
         self.download_folder = Path(download_folder) if download_folder is not None else Path("downloads")
         self._items: dict[str, QueueItem] = {}
         self.queue_running = False
@@ -98,7 +98,7 @@ class Session:
         if not isinstance(raw, dict):
             return 0
         if isinstance(raw.get("default_policy"), str) and raw["default_policy"]:
-            self.default_policy = raw["default_policy"]
+            self.default_policy = "flownet"
         folder = raw.get("download_folder")
         if isinstance(folder, str) and folder and len(folder) <= 4096 and "\x00" not in folder:
             self.download_folder = Path(folder)
