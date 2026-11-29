@@ -3,6 +3,7 @@ import asyncio
 import ipaddress
 import math
 import os
+import socket
 from dataclasses import asdict
 from hashlib import sha1
 from pathlib import Path
@@ -21,6 +22,7 @@ from .storage import Storage
 from .titfortat import ChokeController
 from .tracker import announce
 from .utp import UtpEndpoint
+from .webseed import WebSeedClient, WebSeedError
 from .wire import Peer, PieceBuffer, message
 
 
@@ -62,7 +64,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                    use_dht=False, dht_bootstrap=None, dht_cache=None, peer_retries=2, retry_delay=0.5,
                    endgame=True, endgame_delay=1.0, endgame_budget=2 * 1024 * 1024,
                    use_pex=True, port_mapping=False,
-                   encryption="off", transport="tcp"):
+                   encryption="off", transport="tcp",
+                   use_webseeds=False, allow_local_webseeds=False):
     """Each task owns one connection. Endgame can share one piece assembly.
 
     Piece SHA-1 verification and disk writes run on a single serialized I/O
@@ -137,6 +140,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     choke_task = None
     mse_peers, plain_peers, utp_peers, immediate_retry = set(), set(), set(), set()
     utp_endpoint = None
+    webseed_tasks = []
     storage = server = tracker_task = None
     discovery = None
     mapper = None
@@ -184,6 +188,79 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             except asyncio.TimeoutError:
                 await choker.rebalance(sessions, observations, force=True)
 
+    async def webseed_worker(url):
+        ws = WebSeedClient(url, torrent, timeout=min(timeout, 12.0), allow_local=allow_local_webseeds)
+        failures_ws = 0
+        max_batch_bytes = min(1024 * 1024, max(torrent.piece_length, 256 * 1024))
+        try:
+            while remaining and failures_ws < 3:
+                unclaimed = sorted(remaining - claimed, reverse=True)
+                if not unclaimed:
+                    await asyncio.sleep(0.1)
+                    continue
+                # Claim up to 4 contiguous pieces (<= 1 MiB) from the high end to avoid peer overlap.
+                end_idx = unclaimed[0]
+                batch = [end_idx]
+                total_bytes = torrent.piece_size(end_idx)
+                cur = end_idx - 1
+                while len(batch) < 4 and cur >= 0 and cur in remaining and cur not in claimed:
+                    sz = torrent.piece_size(cur)
+                    if total_bytes + sz > max_batch_bytes:
+                        break
+                    batch.append(cur)
+                    total_bytes += sz
+                    cur -= 1
+                batch.reverse()
+                for idx in batch:
+                    claimed.add(idx)
+                try:
+                    start_off = batch[0] * torrent.piece_length
+                    raw = await ws.fetch_range(start_off, total_bytes)
+                    metrics.wire_received_bytes += len(raw)
+                    metrics.payload_received_bytes += len(raw)
+                    pos = 0
+                    for idx in batch:
+                        sz = torrent.piece_size(idx)
+                        piece_data = raw[pos:pos + sz]
+                        pos += sz
+                        if idx not in remaining or idx in committing:
+                            continue
+                        committing.add(idx)
+                        try:
+                            await storage.write_async(idx, piece_data)
+                        except ValueError:
+                            metrics.hash_failures += 1
+                            return  # Corrupt webseed: ban for remainder of download.
+                        except OSError as error:
+                            raise DownloadError(str(error), report()) from error
+                        finally:
+                            committing.discard(idx)
+                        remaining.discard(idx)
+                        claimed.discard(idx)
+                        metrics.verified_bytes += sz
+                        await server.have(idx)
+                        await notify_have(idx)
+                        if progress is not None:
+                            progress(metrics.resumed_bytes + metrics.verified_bytes, torrent.length)
+                        emit()
+                    failures_ws = 0
+                    schedule_changed.set()
+                except (WebSeedError, OSError, TimeoutError, asyncio.IncompleteReadError):
+                    failures_ws += 1
+                    for idx in batch:
+                        if idx in remaining:
+                            claimed.discard(idx)
+                    schedule_changed.set()
+                    await asyncio.sleep(min(2.0, 0.25 * failures_ws))
+                except BaseException:
+                    for idx in batch:
+                        if idx in remaining:
+                            claimed.discard(idx)
+                    raise
+        finally:
+            await ws.close()
+            schedule_changed.set()
+
     async def notify_have(index, exclude=None):
         targets = [other for other in tuple(sessions.values())
                    if other is not exclude and other.handshake_done and other.seen_message
@@ -229,14 +306,15 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             observations=observations, sessions=sessions, active=active,
             retired=retired, status=status, error=error))
 
-    async def tracker_update(url, event):
+    async def tracker_update(url, event, *, announce_timeout=None):
         metrics.tracker_requests += 1
         try:
+            t_lim = announce_timeout if announce_timeout is not None else min(timeout, 10.0)
             result = await announce(url, torrent.info_hash, peer_id, port=port,
                                     downloaded=metrics.payload_received_bytes,
                                     uploaded=metrics.uploaded_bytes,
                                     left=torrent.length - metrics.verified_bytes - metrics.resumed_bytes,
-                                    event=event, timeout=min(timeout, 10.0))
+                                    event=event, timeout=t_lim)
             metrics.tracker_response_bytes += result.response_bytes
             for address in result.peers:
                 if address not in peers and len(peers) < 500:
@@ -323,6 +401,13 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             try:
                 async with asyncio.timeout(c_timeout):
                     reader, writer = await asyncio.open_connection(*address)
+                sock = writer.get_extra_info("socket")
+                if sock is not None:
+                    try:
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+                    except OSError:
+                        pass
             except ConnectionRefusedError:
                 if transport == "auto" and utp_endpoint is not None:
                     reader, writer = await utp_endpoint.connect(address, timeout=min(c_timeout, 2.0))
@@ -855,6 +940,9 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             tracker_task = asyncio.create_task(run_trackers())
         else:
             trackers_initial_done.set()
+        if remaining and use_webseeds and not torrent.private and getattr(torrent, "webseeds", ()):
+            for url in torrent.webseeds[:2]:
+                webseed_tasks.append(asyncio.create_task(webseed_worker(url)))
         emit()
 
         def candidates_for(busy):
@@ -1029,7 +1117,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             if not tasks and not dialing:
                 trackers_pending = tracker_task is not None and not trackers_initial_done.is_set()
                 dht_pending = discovery is not None and not discovery.first_done.is_set()
-                if waits or trackers_pending or dht_pending:
+                webseeds_alive = any(not t.done() for t in webseed_tasks)
+                if waits or trackers_pending or dht_pending or webseeds_alive:
                     waiters = [asyncio.create_task(schedule_changed.wait())]
                     if discovery is not None:
                         waiters.append(asyncio.create_task(discovery.changed.wait()))
@@ -1076,11 +1165,12 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     del tasks[task]
                 if not task.cancelled():  # Verified winners cancel their sibling requests.
                     task.result()
-        for task in (*tasks, *dialing):
+        for task in (*tasks, *dialing, *webseed_tasks):
             task.cancel()
-        await asyncio.gather(*tasks, *dialing, return_exceptions=True)
+        await asyncio.gather(*tasks, *dialing, *webseed_tasks, return_exceptions=True)
         tasks.clear()
         dialing.clear()
+        webseed_tasks.clear()
         if discovery is not None:
             await discovery.close()
         await server.close()
@@ -1090,7 +1180,9 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         result = report(complete=True)
         emit(status="complete")
         if started_trackers:
-            await asyncio.gather(*(tracker_update(url, "completed") for url in tuple(started_trackers)))
+            to_notify = tuple(started_trackers)
+            started_trackers.clear()
+            await asyncio.gather(*(tracker_update(url, "completed", announce_timeout=1.5) for url in to_notify))
         return result
     except (OSError, ValueError, ConnectionError) as error:
         emit(status="error", error=str(error))
@@ -1110,9 +1202,9 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         if choke_task is not None:
             choke_task.cancel()
             await asyncio.gather(choke_task, return_exceptions=True)
-        for task in (*tasks, *dialing):
+        for task in (*tasks, *dialing, *webseed_tasks):
             task.cancel()
-        await asyncio.gather(*tasks, *dialing, return_exceptions=True)
+        await asyncio.gather(*tasks, *dialing, *webseed_tasks, return_exceptions=True)
         if server is not None:
             await server.close()
         if mapper is not None:
@@ -1123,4 +1215,4 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         if storage is not None:
             storage.close()
         if started_trackers:
-            await asyncio.gather(*(tracker_update(url, "stopped") for url in tuple(started_trackers)))
+            await asyncio.gather(*(tracker_update(url, "stopped", announce_timeout=1.0) for url in tuple(started_trackers)))

@@ -386,6 +386,63 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(rep["complete"])
         self.assertEqual(out.read_bytes(), payload)
 
+    async def test_bep19_webseed_download_ssrf_and_corrupt_rejection(self):
+        payload = bytes((i * 71 + 13) % 256 for i in range(4 * 32768))
+        src = self.root / "ws.bin"
+        src.write_bytes(payload)
+        corrupt_mode = [False]
+
+        async def handle_http(reader, writer):
+            try:
+                while True:
+                    raw = await reader.readuntil(b"\r\n\r\n")
+                    lines = raw[:-4].decode("iso-8859-1").split("\r\n")
+                    rng_hdr = next((l.split(":", 1)[1].strip() for l in lines[1:] if l.lower().startswith("range:")), "")
+                    s, e = map(int, rng_hdr.removeprefix("bytes=").split("-"))
+                    body = payload[s:e + 1]
+                    if corrupt_mode[0]:
+                        body = bytes([body[0] ^ 0xFF]) + body[1:]
+                    hdr = (
+                        f"HTTP/1.1 206 Partial Content\r\n"
+                        f"Content-Length: {len(body)}\r\n"
+                        f"Content-Range: bytes {s}-{e}/{len(payload)}\r\n"
+                        f"Connection: keep-alive\r\n\r\n"
+                    ).encode("ascii")
+                    writer.write(hdr + body)
+                    await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionError, OSError):
+                pass
+            finally:
+                writer.close()
+
+        srv = await asyncio.start_server(handle_http, "127.0.0.1", 0)
+        self.addAsyncCleanup(srv.close)
+        port = srv.sockets[0].getsockname()[1]
+        ws_url = f"http://127.0.0.1:{port}/ws.bin"
+        torrent = create(src, self.root / "ws.torrent", piece_length=32768, webseeds=(ws_url,))
+        self.assertEqual(torrent.webseeds, (ws_url,))
+
+        # 1) SSRF guard blocks loopback webseeds by default (allow_local_webseeds=False).
+        with self.assertRaises(DownloadError):
+            await download(torrent, [], self.root / "ssrf.bin",
+                           use_trackers=False, use_webseeds=True, allow_local_webseeds=False, timeout=2.0)
+
+        # 2) Valid loopback HTTP/1.1 Range download with 0 BitTorrent peers succeeds!
+        out = self.root / "ws_out.bin"
+        rep = await download(torrent, [], out,
+                             use_trackers=False, use_webseeds=True, allow_local_webseeds=True, timeout=5.0)
+        self.assertTrue(rep["complete"])
+        self.assertEqual(out.read_bytes(), payload)
+
+        # 3) Corrupt webseed fails SHA-1 verification and never publishes corrupt output!
+        corrupt_mode[0] = True
+        bad_out = self.root / "ws_bad.bin"
+        with self.assertRaises(DownloadError) as ctx:
+            await download(torrent, [], bad_out,
+                           use_trackers=False, use_webseeds=True, allow_local_webseeds=True, timeout=3.0)
+        self.assertGreaterEqual(ctx.exception.report["hash_failures"], 1)
+        self.assertFalse(bad_out.exists())
+
     async def test_cli_create_inspect_seed_download(self):
         src = self.root / "cli_src.bin"
         content = b"cli-smoke-check-" * 4096

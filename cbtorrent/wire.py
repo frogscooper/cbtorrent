@@ -69,6 +69,8 @@ class Peer:
         self.handshake_done = False
         self.handshaken = False
         self._advertised = set()
+        self._rbuf = bytearray()
+        self._rpos = 0
 
     def requestable(self):
         """Pieces currently legal to request from this peer (includes BEP 6 allowed-fast)."""
@@ -93,15 +95,34 @@ class Peer:
         await self.send(message(4, struct.pack("!I", index)))
 
     async def read(self, size):
-        try:
+        if size == 0:
+            return b""
+        buf = self._rbuf
+        pos = self._rpos
+        if len(buf) - pos < size:
             async with asyncio.timeout(self.timeout):
-                data = await self.reader.readexactly(size)
-        except asyncio.IncompleteReadError as error:
-            self.metrics.wire_received_bytes += len(error.partial)
-            self.received_bytes += len(error.partial)
-            raise
-        self.metrics.wire_received_bytes += len(data)
-        self.received_bytes += len(data)
+                while len(buf) - pos < size:
+                    chunk = await self.reader.read(max(131072, size - (len(buf) - pos)))
+                    if not chunk:
+                        partial = bytes(buf[pos:])
+                        buf.clear()
+                        self._rpos = 0
+                        self.metrics.wire_received_bytes += len(partial)
+                        self.received_bytes += len(partial)
+                        raise asyncio.IncompleteReadError(partial, size)
+                    buf.extend(chunk)
+        end = pos + size
+        data = bytes(buf[pos:end])
+        if end == len(buf):
+            buf.clear()
+            self._rpos = 0
+        elif end >= 65536:
+            del buf[:end]
+            self._rpos = 0
+        else:
+            self._rpos = end
+        self.metrics.wire_received_bytes += size
+        self.received_bytes += size
         return data
 
     async def send(self, data):
@@ -284,6 +305,7 @@ class Peer:
                     probing = False
                 limit = 0 if probing and probe_sent else (1 if probing else pipeline)
                 can_request = not self.choked or index in self.allowed_fast
+                batch = bytearray()
                 while can_request and cursor < len(blocks) and len(self.pending) < limit:
                     offset, length = blocks[cursor]
                     cursor += 1
@@ -295,7 +317,9 @@ class Peer:
                     self.pending[index, offset] = length
                     if endgame:
                         self.metrics.endgame_requested_bytes += length
-                    await self.send(message(6, struct.pack("!III", index, offset, length)))
+                    batch.extend(message(6, struct.pack("!III", index, offset, length)))
+                if batch:
+                    await self.send(bytes(batch))
                 kind, payload = await self.receive()
                 if kind == 0 and index not in self.allowed_fast:
                     raise ConnectionError("peer choked during piece transfer")
@@ -355,6 +379,8 @@ class Peer:
         try:
             while True:
                 limit = window()
+                batch = bytearray()
+                now_req = perf_counter() if on_telemetry is not None else 0.0
                 while len(self.pending) < limit:
                     entry = next(
                         (e for e in hand if e[2] < len(e[1].blocks)
@@ -387,8 +413,10 @@ class Peer:
                         continue
                     self.pending[index, offset] = length
                     if on_telemetry is not None:
-                        sent_at[index, offset] = perf_counter()
-                    await self.send(message(6, struct.pack("!III", index, offset, length)))
+                        sent_at[index, offset] = now_req
+                    batch.extend(message(6, struct.pack("!III", index, offset, length)))
+                if batch:
+                    await self.send(bytes(batch))
                 if not hand:
                     return
                 kind, payload = await self.receive()

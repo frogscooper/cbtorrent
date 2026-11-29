@@ -298,11 +298,11 @@ class DiscoveryBandit:
         key = self._key(address, source)
         stats = self.buckets.get(key)
         if stats is None:
-            # Mild optimism for unseen source buckets; prefer tracker/PEX slightly before data.
-            prior = 0.62 if source in ("explicit", "tracker", "pex") else 0.55
-            return prior + 0.30 + referrer_bonus
+            # Prefer explicitly supplied, live PEX, and tracker peers ahead of cold DHT entries.
+            prior = {"explicit": 0.80, "pex": 0.72, "tracker": 0.68}.get(source, 0.42)
+            return prior + 0.25 + referrer_bonus
         mean = stats[0] / stats[1]
-        bonus = 0.25 * math.sqrt(math.log(max(2, self.total_attempts + 2)) / stats[1])
+        bonus = 0.22 * math.sqrt(math.log(max(2, self.total_attempts + 2)) / stats[1])
         return mean + bonus + referrer_bonus
 
 
@@ -964,21 +964,33 @@ class NeuralPolicy:
         return max(1, min(max_connections, target))
 
     def rank_dial_candidates(self, candidates, sources: dict, referrers: dict | None = None):
-        """Order uncontacted peers by DiscoveryBandit UCB score (O(N log N) over <=200)."""
+        """Order uncontacted peers by DiscoveryBandit UCB score (precomputes <=8 bucket scores)."""
         if len(candidates) <= 1:
             return list(candidates)
         referrers = referrers or {}
         mu_log, _, _ = self._swarm_log_stats()
+        bucket_scores: dict[tuple[str, bool], float] = {}
+        ref_bonuses: dict = {}
 
         def key(addr):
             src = sources.get(addr, "unknown")
-            bonus = 0.0
+            bkey = (src, ":" in addr[0])
+            base = bucket_scores.get(bkey)
+            if base is None:
+                base = self.discovery.score(addr, src, 0.0)
+                bucket_scores[bkey] = base
             ref = referrers.get(addr)
-            if ref is not None and ref in self.peers:
-                ref_rate = self.peers[ref].prior_rate()
-                if ref_rate is not None and ref_rate > 0:
-                    bonus = 0.08 * math.tanh(0.5 * (math.log(ref_rate) - mu_log))
-            return self.discovery.score(addr, src, bonus)
+            if ref is None:
+                return base
+            bonus = ref_bonuses.get(ref)
+            if bonus is None:
+                bonus = 0.0
+                if ref in self.peers:
+                    ref_rate = self.peers[ref].prior_rate()
+                    if ref_rate is not None and ref_rate > 0:
+                        bonus = 0.08 * math.tanh(0.5 * (math.log(ref_rate) - mu_log))
+                ref_bonuses[ref] = bonus
+            return base + bonus
 
         return sorted(candidates, key=key, reverse=True)
 

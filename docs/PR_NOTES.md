@@ -550,3 +550,31 @@ plus `dial_concurrency()` in `cbtorrent/neural.py`.
 **Try yourself:** Run a live torrent with a slow/unreachable second tracker URL
 and verify peers from the first tracker start downloading immediately without
 waiting for the dead tracker to time out.
+
+## Buffered wire I/O, instant shutdown, discovery priors, and BEP 19 WebSeeds
+
+**What changed:** Removed the up-to-20 s post-completion tracker exit hang,
+cut per-block Python I/O overhead with a 128 KiB buffered frame reader +
+batched `REQUEST` writes + `TCP_NODELAY`, prioritized tracker/PEX peers ahead
+of cold DHT in `DiscoveryBandit`, and added pure-stdlib BEP 19 HTTP(S)
+WebSeeds (`cbtorrent/webseed.py`).
+
+**How it works:** `Peer.read()` pulls 128 KiB chunks into an internal buffer
+and slices 4-byte headers and 16 KiB block payloads without extra coroutine
+switches, while `download_stream()` coalesces all queued `REQUEST` frames in a
+window into one `send()`. On completion, `client.py` sends a 1.5 s-capped
+`"completed"` announce and clears `started_trackers` so `finally` never blocks
+again. `WebSeedClient` fetches contiguous <= 1 MiB byte ranges over persistent
+HTTP/1.1 keep-alive (rejecting non-global IPs by default against SSRF) and
+hands pieces to `Storage.write_async()` for SHA-1 verification.
+
+**Correctness & tradeoff:** Unverified webseed bytes are never committed and a
+single SHA-1 mismatch bans the webseed; loopback/private webseed hosts require
+explicit opt-in (`allow_local_webseeds=True`).
+
+**Read first:** `Peer.read()` in `cbtorrent/wire.py`, `cbtorrent/webseed.py`,
+and `webseed_worker()` in `cbtorrent/client.py`.
+
+**Try yourself:** Run `test_bep19_webseed_download_ssrf_and_corrupt_rejection`
+in `tests/test_smoke.py` to trace SSRF blocking, zero-peer HTTP range assembly,
+and corrupt-byte rejection.

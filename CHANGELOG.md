@@ -43,6 +43,15 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   zero-overhead `HAVE` offers only to peers lacking a piece, serving only
   verified blocks), and opt-in privacy-safe aggregate network priors
   (`cbtorrent/priors.py`, `--network-priors`, `--network-priors-path`).
+- Eliminated post-completion tracker exit hangs (bounded 1.5 s `"completed"` /
+  1.0 s `"stopped"` announces without double-sending), added `TCP_NODELAY` +
+  256 KiB `SO_RCVBUF` on peer sockets, batched pipelined `REQUEST` frames into
+  single `send()` calls, replaced per-frame `readexactly()` with a 128 KiB
+  buffered frame reader in `Peer`, improved `DiscoveryBandit` source priors
+  (precomputing <=8 bucket scores so tracker/PEX dial ahead of cold DHT), and
+  added pure-stdlib BEP 19 HTTP(S) WebSeeds (`cbtorrent/webseed.py`,
+  `Torrent.webseeds`, SSRF-safe by default, SHA-1 verified by `client.py`,
+  `--no-webseeds`).
 - Non-blocking async tracker startup (dialing begins as soon as the first
   tracker or DHT reply arrives instead of blocking on slow/dead trackers),
   gated `rank_dial_candidates` (only sorts when dial slots are open), faster

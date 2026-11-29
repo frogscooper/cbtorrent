@@ -631,6 +631,7 @@ size and failure counts before the medians. First results:
 - HTTP(S) and IPv4 UDP trackers; explicit IPv4/IPv6 peers
 - Bounded IPv4 DHT discovery, announcements, KRPC query responses, and persistent routing-table cache
 - Bounded IPv4/IPv6 peer exchange for verified public torrents
+- Bounded pure-stdlib BEP 19 HTTP(S) WebSeeds (`url-list` range seeding with SSRF guard and SHA-1 verification; `--no-webseeds` to disable)
 - V1 magnets, BEP 10 extension negotiation, and hash-verified BEP 9 metadata exchange
 - JSON metrics and per-peer observations
 - Desktop GUI as the default launch path with multi-torrent queue and session persistence; headless subcommands for scripts and CI

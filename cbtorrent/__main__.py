@@ -133,6 +133,7 @@ def build_parser():
                      help="initial retry backoff in seconds")
     get.add_argument("--no-endgame", action="store_true")
     get.add_argument("--no-pex", action="store_true", help="disable peer exchange discovery")
+    get.add_argument("--no-webseeds", action="store_true", help="disable BEP 19 HTTP(S) webseed downloads")
     get.add_argument("--endgame-delay", type=float, default=1.0,
                      help="seconds without block progress before a tail helper")
     get.add_argument("--endgame-budget", type=int, default=2 * 1024 * 1024,
@@ -258,6 +259,7 @@ def main(argv=None):
                 endgame=not args.no_endgame, endgame_delay=args.endgame_delay,
                 endgame_budget=args.endgame_budget,
                 use_pex=not args.no_pex, port_mapping=not args.no_port_mapping,
+                use_webseeds=not args.no_webseeds,
                 encryption=args.encryption, transport=args.transport,
                 listen_host=args.listen_host, listen_port=args.port,
                 progress=progress if args.progress else None, **extra))

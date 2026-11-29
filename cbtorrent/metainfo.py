@@ -59,6 +59,7 @@ class Torrent:
     nodes: tuple[tuple[str, int], ...] = ()
     files: tuple[TorrentFile, ...] = ()
     info_bytes: bytes = b""
+    webseeds: tuple[str, ...] = ()
 
     @property
     def multi_file(self):
@@ -116,11 +117,27 @@ class Torrent:
             if not isinstance(announce, bytes):
                 raise ValueError("invalid announce URL")
             trackers.append(announce.decode("utf-8"))
+        webseeds = []
+        raw_urls = root.get(b"url-list")
+        if isinstance(raw_urls, bytes):
+            raw_urls = [raw_urls]
+        if isinstance(raw_urls, list):
+            for entry in raw_urls:
+                if not isinstance(entry, bytes) or len(entry) > 2048:
+                    continue
+                try:
+                    url = entry.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    continue
+                if url.startswith(("http://", "https://")) and url not in webseeds:
+                    webseeds.append(url)
+                    if len(webseeds) >= 8:
+                        break
         return cls(safe_name, length, piece_length,
                    tuple(hashes[i:i + 20] for i in range(0, len(hashes), 20)),
                    sha1(encode(info)).digest(), tuple(dict.fromkeys(trackers)),
                    private=bool(private), nodes=tuple(dict.fromkeys(contacts)), files=files,
-                   info_bytes=encode(info))
+                   info_bytes=encode(info), webseeds=tuple(webseeds))
 
     @classmethod
     def load(cls, path: Path):
@@ -133,7 +150,7 @@ class Torrent:
         return min(self.piece_length, self.length - index * self.piece_length)
 
 
-def create(source: Path, destination: Path, *, piece_length=256 * 1024, trackers=(), nodes=()):
+def create(source: Path, destination: Path, *, piece_length=256 * 1024, trackers=(), nodes=(), webseeds=()):
     """Create v1 metainfo for a file or directory using a bounded piece buffer."""
     if not 1 <= piece_length <= 16 * 1024 * 1024:
         raise ValueError("piece length must be between 1 byte and 16 MiB")
@@ -197,6 +214,8 @@ def create(source: Path, destination: Path, *, piece_length=256 * 1024, trackers
         root[b"announce-list"] = [[url.encode("utf-8")] for url in trackers]
     if nodes:
         root[b"nodes"] = [[host.encode("utf-8"), port] for host, port in nodes]
+    if webseeds:
+        root[b"url-list"] = [url.encode("utf-8") for url in webseeds]
     raw = encode(root)
     torrent = Torrent.from_bytes(raw)
     with destination.open("xb") as stream:
