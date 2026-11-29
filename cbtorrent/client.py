@@ -56,11 +56,11 @@ def loopback_host(host):
 
 
 async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=120.0,
-                   pipeline=8, policy=None, concurrency=4, max_connections=48,
+                   pipeline=8, policy=None, concurrency=4, max_connections=64,
                    resume=False, use_trackers=True, listen_host="127.0.0.1",
                    listen_port=0, progress=None, observe=None,
                    use_dht=False, dht_bootstrap=None, dht_cache=None, peer_retries=2, retry_delay=0.5,
-                   endgame=True, endgame_delay=1.0, endgame_budget=128 * 1024,
+                   endgame=True, endgame_delay=1.0, endgame_budget=2 * 1024 * 1024,
                    use_pex=True, port_mapping=False,
                    encryption="off", transport="tcp"):
     """Each task owns one connection. Endgame can share one piece assembly.
@@ -87,8 +87,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             or not math.isfinite(retry_delay) or not 0.01 <= retry_delay <= 30):
         raise ValueError("peer_retries must be 0..8; retry_delay must be 0.01..30")
     if (not math.isfinite(endgame_delay) or not 0.01 <= endgame_delay <= 60
-            or not isinstance(endgame_budget, int) or not 0 <= endgame_budget <= 1024 * 1024):
-        raise ValueError("endgame_delay must be 0.01..60; endgame_budget must be 0..1048576")
+            or not isinstance(endgame_budget, int) or not 0 <= endgame_budget <= 16 * 1024 * 1024):
+        raise ValueError("endgame_delay must be 0.01..60; endgame_budget must be 0..16777216")
     if any(not host or not 1 <= port <= 65535 for host, port in peers):
         raise ValueError("invalid peer address")
     if not 0 <= listen_port <= 65535:
@@ -142,6 +142,9 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     mapper = None
     tracker_urls = torrent.trackers[:8] if use_trackers else ()
     started_trackers = set()
+    trackers_initial_done = asyncio.Event()
+    if not tracker_urls:
+        trackers_initial_done.set()
     intervals = {}
     port = 0  # the port we announce: the router's external port once mapped
 
@@ -248,12 +251,17 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             if len(tracker_errors) < 20:
                 tracker_errors.append(f"{url}: {describe_error(error)}")
 
-    async def refresh_trackers():
+    async def run_trackers():
+        try:
+            await asyncio.gather(*(tracker_update(url, "started") for url in tracker_urls))
+        finally:
+            trackers_initial_done.set()
+            schedule_changed.set()
         while True:
-            delay = max(0.1, min(intervals.values()) - perf_counter())
+            delay = max(0.1, min(intervals.values()) - perf_counter()) if intervals else 60.0
             await asyncio.sleep(delay)
             for url in tracker_urls:
-                if intervals[url] <= perf_counter():
+                if intervals.get(url, 0) <= perf_counter():
                     await tracker_update(url, "" if url in started_trackers else "started")
 
     async def retire(address, error, phase, detail=None):
@@ -844,8 +852,9 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                                      bind_host=listen_host, cache=dht_cache)
             discovery.start()
         if remaining and tracker_urls:
-            await asyncio.gather(*(tracker_update(url, "started") for url in tracker_urls))
-            tracker_task = asyncio.create_task(refresh_trackers())
+            tracker_task = asyncio.create_task(run_trackers())
+        else:
+            trackers_initial_done.set()
         emit()
 
         def candidates_for(busy):
@@ -873,31 +882,35 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 dial_limit = DIAL_AHEAD
                 if hasattr(policy, "dial_concurrency"):
                     dial_limit = max(1, min(max_connections, int(policy.dial_concurrency(max_connections))))
-                dial_list = candidates_for(busy)
-                if hasattr(policy, "evict_idle"):
-                    unexplored = [p for p in dial_list if p not in sessions and p not in observations]
-                    if hasattr(policy, "rank_dial_candidates") and len(unexplored) > 1:
-                        unexplored = policy.rank_dial_candidates(unexplored, peer_sources, pex_referrers)
-                    while (unexplored and half_open < dial_limit
-                           and open_connections(busy) >= max_connections):
-                        idle_connected = [p for p in sessions if p not in busy]
-                        if not idle_connected:
+                if half_open < dial_limit:
+                    dial_list = candidates_for(busy)
+                    if hasattr(policy, "evict_idle"):
+                        unexplored = [p for p in dial_list if p not in sessions and p not in observations]
+                        can_dial = open_connections(busy) < max_connections
+                        idle_connected = [p for p in sessions if p not in busy] if not can_dial else []
+                        if unexplored and (can_dial or idle_connected):
+                            if hasattr(policy, "rank_dial_candidates") and len(unexplored) > 1:
+                                unexplored = policy.rank_dial_candidates(unexplored, peer_sources, pex_referrers)
+                            while (unexplored and half_open < dial_limit
+                                   and open_connections(busy) >= max_connections):
+                                idle_connected = [p for p in sessions if p not in busy]
+                                if not idle_connected:
+                                    break
+                                victim = policy.evict_idle(idle_connected, make_context(), len(unexplored))
+                                if victim not in idle_connected:
+                                    break
+                                await sessions.pop(victim).close()
+                        # Prioritize never-tried addresses ahead of previously evicted peers.
+                        seen_rest = [p for p in dial_list if p in sessions or p in observations]
+                        dial_list = unexplored + seen_rest
+                    for address in dial_list:
+                        if half_open >= dial_limit or open_connections(busy) >= max_connections:
                             break
-                        victim = policy.evict_idle(idle_connected, make_context(), len(unexplored))
-                        if victim not in idle_connected:
-                            break
-                        await sessions.pop(victim).close()
-                    # Prioritize never-tried addresses ahead of previously evicted peers.
-                    seen_rest = [p for p in dial_list if p in sessions or p in observations]
-                    dial_list = unexplored + seen_rest
-                for address in dial_list:
-                    if half_open >= dial_limit or open_connections(busy) >= max_connections:
-                        break
-                    if address not in sessions:
-                        step = ["connect"]
-                        dialing[asyncio.create_task(dial(address, step))] = (address, step)
-                        busy.add(address)
-                        half_open += 1
+                        if address not in sessions:
+                            step = ["connect"]
+                            dialing[asyncio.create_task(dial(address, step))] = (address, step)
+                            busy.add(address)
+                            half_open += 1
             update_slots()
             while len(tasks) < slots[0] and remaining - claimed:
                 candidates = candidates_for(busy)
@@ -960,11 +973,15 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         break
                     tail_wait = wait_left if tail_wait is None else min(tail_wait, wait_left)
 
-            # One spare transfer slot can rescue a stalled tail without adding
-            # another piece buffer. At most two owners share any one assembly.
+            # Spare transfer slots can rescue a slow or stalled tail without
+            # adding piece buffers. At most two owners share any one assembly.
+            final_tail = len(remaining) <= 4
+            helper_cap = min(max_connections, slots[0] + (4 if final_tail else 1))
             if (endgame and endgame_reserved < endgame_budget and remaining <= claimed
-                    and len(remaining) <= slots[0] and len(tasks) < min(max_connections, slots[0] + 1)):
+                    and len(remaining) <= slots[0] and len(tasks) < helper_cap):
                 for index, work in tuple(pieces.items()):
+                    if len(tasks) >= helper_cap:
+                        break
                     if (index not in remaining or index in isolated or index in endgame_pending
                             or len(work.owners) != 1 or work.invalid or not work.missing_bytes
                             or work.missing_bytes > endgame_budget - endgame_reserved):
@@ -977,7 +994,13 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                                   or index in sessions[p].requestable()]
                     if not candidates:
                         continue
-                    delay = endgame_delay - (perf_counter() - state.last_progress)
+                    ready_helpers = [p for p in candidates if p in sessions and sessions[p].handshaken]
+                    if ready_helpers:
+                        candidates = ready_helpers
+                    # In the final 4 pieces, proactively race with ready connected peers
+                    # after 0.25s instead of waiting out a full 1.0s silence window.
+                    eff_delay = min(endgame_delay, 0.25) if (final_tail and ready_helpers) else endgame_delay
+                    delay = eff_delay - (perf_counter() - state.last_progress)
                     if delay > 0:
                         tail_wait = delay if tail_wait is None else min(tail_wait, delay)
                         continue
@@ -993,7 +1016,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     task = asyncio.create_task(transfer(address, index))
                     tasks[task] = address
                     busy.add(address)
-                    break
+                    if not final_tail:
+                        break
 
             waits = [at - perf_counter() for p, at in retry_at.items()
                      if p not in busy and p not in retired and at > perf_counter()]
@@ -1003,20 +1027,24 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 waits.append(0.05)
             wait_timeout = max(0.001, min(waits)) if waits else None
             if not tasks and not dialing:
-                if waits:
+                trackers_pending = tracker_task is not None and not trackers_initial_done.is_set()
+                dht_pending = discovery is not None and not discovery.first_done.is_set()
+                if waits or trackers_pending or dht_pending:
+                    waiters = [asyncio.create_task(schedule_changed.wait())]
                     if discovery is not None:
-                        try:
-                            async with asyncio.timeout(wait_timeout):
-                                await discovery.changed.wait()
+                        waiters.append(asyncio.create_task(discovery.changed.wait()))
+                    try:
+                        done_w, _ = await asyncio.wait(
+                            waiters, return_when=asyncio.FIRST_COMPLETED, timeout=wait_timeout,
+                        )
+                        if waiters[0] in done_w:
+                            schedule_changed.clear()
+                        if len(waiters) > 1 and waiters[1] in done_w:
                             discovery.changed.clear()
-                        except asyncio.TimeoutError:
-                            pass
-                    else:
-                        await asyncio.sleep(wait_timeout)
-                    continue
-                if discovery is not None and not discovery.first_done.is_set():
-                    await discovery.changed.wait()
-                    discovery.changed.clear()
+                    finally:
+                        for w in waiters:
+                            w.cancel()
+                        await asyncio.gather(*waiters, return_exceptions=True)
                     continue
                 raise ConnectionError("no usable peers remain; partial download can be resumed")
             # New discovery results can fill free slots while existing peers

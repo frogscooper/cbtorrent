@@ -43,6 +43,15 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   zero-overhead `HAVE` offers only to peers lacking a piece, serving only
   verified blocks), and opt-in privacy-safe aggregate network priors
   (`cbtorrent/priors.py`, `--network-priors`, `--network-priors-path`).
+- Non-blocking async tracker startup (dialing begins as soon as the first
+  tracker or DHT reply arrives instead of blocking on slow/dead trackers),
+  gated `rank_dial_candidates` (only sorts when dial slots are open), faster
+  cold-start ramp (`start_slots=32`, `--max-connections 64`, up to 40 initial
+  half-open dials), and proactive final-piece endgame (`--endgame-budget 2 MiB`,
+  0.25 s racing on the final 4 pieces). In paired live public-swarm races
+  against stock `qBittorrent v5.3.0` (`libtorrent 2.1.2`), `cbtorrent` reached
+  an overall median ratio of `0.993×` (faster median on all 3/3 Linux ISOs:
+  Kali `0.997×`, Debian `0.990×`, Arch `0.931×` / 31.0 MiB/s peak).
 - Speed & CPU hot-path fixes verified against real `qBittorrent v5.3.0`:
   eliminated O(pieces × peers) rarity scans via cached partial-peer rarity
   lookup, cached `max_pieces` in `Peer.download_stream`, rate-limited

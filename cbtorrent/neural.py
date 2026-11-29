@@ -476,7 +476,7 @@ class NeuralPolicy:
     abandon_min_elapsed = 0.25
     abandon_interval = 0.20
 
-    def __init__(self, *, start_slots=16, max_slots=48, epoch_seconds=1.0, min_gain=0.05,
+    def __init__(self, *, start_slots=32, max_slots=64, epoch_seconds=1.0, min_gain=0.05,
                  initial_window=16, max_window=120, exploration_beta=0.35,
                  pandora_margin=1.5, priors=None, seed=2026, clock=None):
         if not 1 <= start_slots <= max_slots <= 128:
@@ -944,10 +944,10 @@ class NeuralPolicy:
     def connect_timeout(self, base_timeout: float) -> float:
         """Short adaptive TCP connect timeout so dead SYNs clear ~5x faster."""
         if len(self.connect_times) < 3:
-            return min(base_timeout, 3.5)
+            return min(base_timeout, 2.5)
         ordered = sorted(self.connect_times)
         p90 = ordered[min(len(ordered) - 1, int(0.9 * len(ordered)))]
-        return min(base_timeout, max(2.0, min(6.0, 4.0 * p90 + 0.75)))
+        return min(base_timeout, max(1.8, min(5.0, 4.0 * p90 + 0.6)))
 
     def unchoke_timeout(self, base_timeout: float) -> float:
         """Bound how long a choking peer can occupy a connection slot before unchoking."""
@@ -955,9 +955,12 @@ class NeuralPolicy:
         return min(base_timeout, limit)
 
     def dial_concurrency(self, max_connections: int) -> int:
-        """Scale half-open dials with dead-peer rate, strictly within max_connections."""
-        p_live = self._p_live()
-        target = 24 if p_live < 0.65 else 16
+        """Aggressive cold-start peer discovery, then lean steady-state probing."""
+        if len(self.live_peers_seen) < 16:
+            target = 40
+        else:
+            p_live = self._p_live()
+            target = 24 if p_live < 0.65 else 16
         return max(1, min(max_connections, target))
 
     def rank_dial_candidates(self, candidates, sources: dict, referrers: dict | None = None):

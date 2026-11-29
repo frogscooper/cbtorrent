@@ -126,7 +126,7 @@ def build_parser():
     get.add_argument("--piece-timeout", type=float, default=120.0)
     get.add_argument("--pipeline", type=int, default=8)
     get.add_argument("--concurrency", type=int, default=4)
-    get.add_argument("--max-connections", type=int, default=48)
+    get.add_argument("--max-connections", type=int, default=64)
     get.add_argument("--peer-retries", type=int, default=2,
                      help="reconnections per peer after temporary failures (0..8)")
     get.add_argument("--retry-delay", type=float, default=0.5,
@@ -135,7 +135,7 @@ def build_parser():
     get.add_argument("--no-pex", action="store_true", help="disable peer exchange discovery")
     get.add_argument("--endgame-delay", type=float, default=1.0,
                      help="seconds without block progress before a tail helper")
-    get.add_argument("--endgame-budget", type=int, default=131072,
+    get.add_argument("--endgame-budget", type=int, default=2 * 1024 * 1024,
                      help="maximum reserved helper-request bytes per download")
     get.add_argument("--policy", choices=("flownet",), default="flownet")
     get.add_argument("--network-priors", action="store_true",

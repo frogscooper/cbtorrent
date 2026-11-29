@@ -524,3 +524,29 @@ in `cbtorrent/neural.py`, and `download_stream()` in `cbtorrent/wire.py`.
 **Try yourself:** Profile a live download with `cProfile` before and after
 `pick_piece()` to see how skipping full seeds collapses 28 million rarity
 iterations down to microseconds.
+
+## Non-blocking tracker startup, cold-start ramp, and proactive final-piece endgame
+
+**What changed:** Removed the startup `asyncio.gather` barrier on initial
+tracker announces, gated `rank_dial_candidates()` so it only runs when dial
+capacity is free, raised cold-start ramp defaults (`start_slots=32`,
+`max_connections=64`, 40 cold-start dials), and enabled proactive endgame
+racing on the final 4 pieces with a 2 MiB budget.
+
+**How it works:** `run_trackers()` runs initial `"started"` announces in the
+background and wakes the scheduler via `schedule_changed` on every tracker reply
+while `trackers_initial_done` prevents premature "no usable peers" exits before
+all trackers return. In the final 4 pieces, ready connected helpers race slow
+owners after 0.25 s (capped at 2 owners/piece and `endgame_budget`).
+
+**Correctness & tradeoff:** Trades slightly more cold-start sockets and up to
+2 MiB endgame budget for ~10–15 s faster startup/tail, bringing live public-swarm
+completion to `0.993×` median vs C++ `qBittorrent v5.3.0` across Kali, Debian,
+and Arch.
+
+**Read first:** `run_trackers()` and the endgame block in `cbtorrent/client.py`,
+plus `dial_concurrency()` in `cbtorrent/neural.py`.
+
+**Try yourself:** Run a live torrent with a slow/unreachable second tracker URL
+and verify peers from the first tracker start downloading immediately without
+waiting for the dead tracker to time out.
