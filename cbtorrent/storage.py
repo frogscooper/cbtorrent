@@ -34,6 +34,7 @@ class Storage:
         self._closed = False
         self._io_lock = threading.Lock()
         self._executor = None
+        self._hash_executor = None
 
         reject_symlinks(self.output)
         reject_symlinks(self.part)
@@ -114,6 +115,20 @@ class Storage:
         if self._executor is None:
             self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cbtorrent-io")
         return self._executor
+
+    def _hash_pool(self):
+        if self._hash_executor is None:
+            self._hash_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="cbtorrent-sha1")
+        return self._hash_executor
+
+    def _verify_hash(self, index, data):
+        if len(data) != self.torrent.piece_size(index) or sha1(data).digest() != self.torrent.hashes[index]:
+            raise ValueError("cannot commit an unverified piece")
+
+    def _write_verified(self, index, data):
+        with self._io_lock:
+            self._write_at_locked(index * self.torrent.piece_length, data)
+            self.verified.add(index)
 
     def _get_fd_locked(self, file_idx: int):
         if self._closed:
@@ -201,16 +216,14 @@ class Storage:
 
     def write(self, index, data):
         # Run SHA-1 outside the I/O lock so hashing never blocks concurrent reads.
-        if len(data) != self.torrent.piece_size(index) or sha1(data).digest() != self.torrent.hashes[index]:
-            raise ValueError("cannot commit an unverified piece")
-        with self._io_lock:
-            self._write_at_locked(index * self.torrent.piece_length, data)
-            self.verified.add(index)
+        self._verify_hash(index, data)
+        self._write_verified(index, data)
 
     async def write_async(self, index, data):
-        """Verify SHA-1 and write one piece on a single serialized background thread."""
+        """Hash on a parallel GIL-releasing SHA-1 pool, then write on a serialized I/O thread."""
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._pool(), self.write, index, data)
+        await loop.run_in_executor(self._hash_pool(), self._verify_hash, index, data)
+        return await loop.run_in_executor(self._pool(), self._write_verified, index, data)
 
     def read(self, index, offset, length):
         if index not in self.verified or offset < 0 or not 0 < length <= 16384:
@@ -275,7 +288,10 @@ class Storage:
         self.close()
 
     def close(self):
-        # Drain any in-flight background write before closing OS file handles.
+        # Drain in-flight hash and disk-write workers before closing OS file handles.
+        if self._hash_executor is not None:
+            self._hash_executor.shutdown(wait=True)
+            self._hash_executor = None
         if self._executor is not None:
             self._executor.shutdown(wait=True)
             self._executor = None

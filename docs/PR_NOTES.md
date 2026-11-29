@@ -578,3 +578,33 @@ and `webseed_worker()` in `cbtorrent/client.py`.
 **Try yourself:** Run `test_bep19_webseed_download_ssrf_and_corrupt_rejection`
 in `tests/test_smoke.py` to trace SSRF blocking, zero-peer HTTP range assembly,
 and corrupt-byte rejection.
+
+## Active slow-peer eviction, zero-copy wire protocol, and parallel SHA-1
+
+**What changed:** Added active slow-peer eviction in `NeuralPolicy.evict_active`,
+replaced `asyncio.StreamReader` on outbound TCP peers with a push-based
+`_FastTcpProtocol` (burst-draining buffered `PIECE` frames via `memoryview`,
+request-refill hysteresis, and a zero-timeout `Peer.send()` fast path), made
+per-block arrival-window byte sums O(1), and decoupled GIL-releasing SHA-1
+hashing (2-worker pool) from serialized disk writes in `Storage`.
+
+**How it works:** When all connection slots are busy and unexplored peers wait,
+`evict_active()` nominates the slowest bottom-outlier stream (below top-quartile
+active speed, running `>= 4 s`, `< 35%` into its piece) if Pandora's Box predicts
+positive gain, cancelling it cleanly via `evicted_tasks`. `Peer.download_stream`
+drains buffered `kind=7` frames inline via `memoryview` directly into
+`PieceBuffer.data`, coalesces refills once a quarter-window frees up, and hands
+non-raced `bytearray` buffers zero-copy to `Storage.write_async()`, which hashes
+on a 2-thread SHA-1 pool before the serialized disk worker writes.
+
+**Correctness & tradeoff:** Raced endgame buffers still snapshot via `bytes(...)`
+before hashing so sibling blocks cannot mutate a buffer mid-SHA-1; unverified
+pieces still never reach `_write_verified()` or `verified`.
+
+**Read first:** `_FastTcpProtocol` and `download_stream()` in `cbtorrent/wire.py`,
+`evict_active()` in `cbtorrent/neural.py`, and `write_async()` in
+`cbtorrent/storage.py`.
+
+**Try yourself:** Profile a 128 MiB local transfer before and after request
+refill hysteresis (`need_refill`) to watch `Peer.send()` syscalls drop while
+pipeline occupancy stays above 75%.

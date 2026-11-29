@@ -332,6 +332,24 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
         loaded = priors.load()
         self.assertLessEqual(loaded["source_yield"][("tracker", False)][1], MAX_PRIOR_WEIGHT + 1e-6)
 
+        # Verify active slow-peer eviction nominates a persistently slow outlier when unexplored peers wait.
+        from cbtorrent.policy import ActiveTransfer, SchedulingContext
+        ec = [10.0]
+        ep = NeuralPolicy(start_slots=8, max_slots=8, clock=lambda: ec[0])
+        active_peers = [("127.0.0.1", 8100 + i) for i in range(8)]
+        for i, ap in enumerate(active_peers):
+            ep.stream_started(ap)
+            rate = 10_000 if i == 0 else 2_000_000  # peer 0 is 10 KiB/s, others 2 MiB/s
+            ep.observe(ap, 262144, 262144 / rate)
+        ec[0] += 5.0
+        ctx = SchedulingContext(
+            now=ec[0], unclaimed_count=40, missing={}, available={},
+            active={ap: ActiveTransfer(i, 262144, 16384, ec[0]) for i, ap in enumerate(active_peers)},
+            concurrency=8, piece_size=262144, total_pieces=60, unexplored_count=20, max_connections=8,
+        )
+        self.assertEqual(ep.evict_active(active_peers, ctx, 20), active_peers[0])
+        self.assertEqual(ep.active_evictions, 1)
+
     async def test_mse_encryption_auto_and_require(self):
         src, payload, torrent = self._make_torrent(size=4 * 32768)
         source = FileSource(torrent, src)

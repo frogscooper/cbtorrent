@@ -3,7 +3,6 @@ import asyncio
 import ipaddress
 import math
 import os
-import socket
 from dataclasses import asdict
 from hashlib import sha1
 from pathlib import Path
@@ -23,7 +22,7 @@ from .titfortat import ChokeController
 from .tracker import announce
 from .utp import UtpEndpoint
 from .webseed import WebSeedClient, WebSeedError
-from .wire import Peer, PieceBuffer, message
+from .wire import Peer, PieceBuffer, message, open_fast_connection
 
 
 class DownloadError(Exception):
@@ -126,6 +125,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     pieces, isolated, endgame_pending = {}, set(), set()
     committing = set()
     stalled_tasks = set()
+    evicted_tasks = set()
     endgame_reserved = 0
     schedule_changed = asyncio.Event()
     peer_errors, tracker_errors = [], []
@@ -400,14 +400,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         else:
             try:
                 async with asyncio.timeout(c_timeout):
-                    reader, writer = await asyncio.open_connection(*address)
-                sock = writer.get_extra_info("socket")
-                if sock is not None:
-                    try:
-                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
-                    except OSError:
-                        pass
+                    reader, writer = await open_fast_connection(*address)
             except ConnectionRefusedError:
                 if transport == "auto" and utp_endpoint is not None:
                     reader, writer = await utp_endpoint.connect(address, timeout=min(c_timeout, 2.0))
@@ -879,6 +872,12 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 elapsed = perf_counter() - mark_start
                 if hasattr(policy, "observe_abandon"):
                     policy.observe_abandon(address, delivered[0], elapsed, stalled=True)
+            elif current in evicted_tasks:
+                evicted_tasks.discard(current)
+                abandoned = True
+                elapsed = perf_counter() - mark_start
+                if hasattr(policy, "observe_abandon"):
+                    policy.observe_abandon(address, delivered[0], elapsed, stalled=False)
             else:
                 interrupted = True
                 peer = peer or sessions.get(address)
@@ -988,6 +987,16 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                                 if victim not in idle_connected:
                                     break
                                 await sessions.pop(victim).close()
+                        if (unexplored and open_connections(busy) >= max_connections
+                                and hasattr(policy, "evict_active") and tasks):
+                            active_list = [owner for t, owner in tasks.items()
+                                           if t not in stalled_tasks and t not in evicted_tasks]
+                            victim = policy.evict_active(active_list, make_context(), len(unexplored))
+                            if victim is not None:
+                                v_task = next((t for t, owner in tasks.items() if owner == victim), None)
+                                if v_task is not None:
+                                    evicted_tasks.add(v_task)
+                                    v_task.cancel()
                         # Prioritize never-tried addresses ahead of previously evicted peers.
                         seen_rest = [p for p in dial_list if p in sessions or p in observations]
                         dial_list = unexplored + seen_rest

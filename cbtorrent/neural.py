@@ -327,6 +327,7 @@ class PeerTelemetry:
     change_dir: int = 0
     # Rolling arrival window (timestamp, size) within the current stream.
     arrivals: deque = field(default_factory=lambda: deque(maxlen=16))
+    arrivals_bytes: int = 0
     stream_started: float = 0.0
     stream_bytes: int = 0
     # Cached pre-outcome neural features for causal verified training.
@@ -343,6 +344,7 @@ class PeerTelemetry:
 
     def start_stream(self, now: float):
         self.arrivals.clear()
+        self.arrivals_bytes = 0
         self.stream_started = now
         self.stream_bytes = 0
         self.cached_window = None
@@ -378,15 +380,18 @@ class PeerTelemetry:
                     self.jitter = 0.8 * self.jitter + 0.2 * min(ratio, 3.0)
                     self.ewma_dt = 0.75 * self.ewma_dt + 0.25 * dt
 
+        if len(self.arrivals) == self.arrivals.maxlen:
+            self.arrivals_bytes -= self.arrivals[0][1]
         self.arrivals.append((now, size))
+        self.arrivals_bytes += size
 
         # Exact RTT-cancelling drain rate over rolling window of >= 2 blocks:
         # bytes[1..k] / (t_k - t_0) cancels the first block's propagation delay.
         if len(self.arrivals) >= 2:
-            t0, _ = self.arrivals[0]
+            t0, b0 = self.arrivals[0]
             span = now - t0
             if span >= 0.002:
-                window_bytes = sum(s for _, s in list(self.arrivals)[1:])
+                window_bytes = self.arrivals_bytes - b0
                 raw = min(200 * 1024 * 1024, window_bytes / span)
                 if self.drain_rate is None:
                     self.drain_rate = raw
@@ -543,8 +548,10 @@ class NeuralPolicy:
         self.rotations = 0
         self.abandons = 0
         self.evictions = 0
+        self.active_evictions = 0
         self.explorer_cuts = 0
         self.tail_stalls = 0
+        self._last_active_evict = 0.0
 
         # Apply opt-in non-identifying local network priors if provided.
         if self.priors is not None:
@@ -1303,6 +1310,53 @@ class NeuralPolicy:
             return worst_peer
         return None
 
+    def evict_active(self, active_peers, context, unexplored_count: int):
+        """Nominate a persistently slow bottom-decile active peer to replace with an unexplored peer."""
+        self._last_context_unexplored = unexplored_count
+        self._last_max_connections = context.max_connections
+        self._last_remaining_bytes = self._remaining_bytes(context)
+        if unexplored_count <= 0 or len(active_peers) < 8:
+            return None
+        if context.unclaimed_count <= max(4, context.concurrency // 2):
+            return None
+        now = context.now if context.now > 0 else self.clock()
+        if now - self._last_active_evict < 2.0:
+            return None
+        measured = []
+        eligible = []
+        for peer in active_peers:
+            st = self.peers.get(peer)
+            pred = self.predict_peer_fast(peer, now, context)
+            if st is None or pred is None:
+                continue
+            rate = pred[0]
+            measured.append(rate)
+            act = context.active.get(peer)
+            if act is None or st.stream_started <= 0.0 or now - st.stream_started < 4.0:
+                continue
+            if act.size > 0 and act.received > 0.35 * act.size:
+                continue
+            eligible.append((rate, peer, act.received))
+        if len(measured) < 6 or not eligible:
+            return None
+        measured.sort()
+        p75_rate = measured[(3 * len(measured)) // 4]
+        eligible.sort(key=lambda item: item[0])
+        worst_rate, worst_peer, waste = eligible[0]
+        # Only evict genuinely slow bottom outliers (< 15% of active top-quartile rate,
+        # or < 64 KiB/s and < 25% of top-quartile) so uniform swarms never churn.
+        if worst_rate >= 0.25 * p75_rate:
+            return None
+        if worst_rate >= 65536.0 and worst_rate >= 0.15 * p75_rate:
+            return None
+        if self._pandora_value(worst_rate, context, unexplored_count, waste_bytes=waste):
+            self._last_active_evict = now
+            self.evictions += 1
+            self.active_evictions += 1
+            self.evicted_peers.add(worst_peer)
+            return worst_peer
+        return None
+
     def diagnostics(self) -> dict:
         measured = [p for p, st in self.peers.items() if st.prior_rate() is not None]
         windows = sorted(self.pipeline_for(p) for p in measured)
@@ -1316,6 +1370,7 @@ class NeuralPolicy:
             bufferbloat_events=self.bufferbloat_events,
             congestion_scale=round(self.congestion_scale, 3),
             evictions=self.evictions,
+            active_evictions=self.active_evictions,
             tail_stops=self.stops,
             rotations=self.rotations,
             learned_peers=len(measured),

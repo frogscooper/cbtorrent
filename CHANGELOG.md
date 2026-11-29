@@ -43,6 +43,16 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   zero-overhead `HAVE` offers only to peers lacking a piece, serving only
   verified blocks), and opt-in privacy-safe aggregate network priors
   (`cbtorrent/priors.py`, `--network-priors`, `--network-priors-path`).
+- Active slow-peer eviction (`NeuralPolicy.evict_active` against top-quartile
+  active speed), zero-copy push-based TCP wire layer (`_FastTcpProtocol`,
+  `memoryview` direct slicing into `PieceBuffer.data`, zero-copy `bytearray`
+  handoff, burst-draining of buffered `PIECE` frames, request-refill hysteresis,
+  and backpressure-free `Peer.send()` fast path), O(1) rolling arrival-window
+  byte accounting in `PeerTelemetry.record_block()`, and parallel GIL-releasing
+  SHA-1 verification (`_hash_executor` 2-worker pool decoupled from the
+  serialized disk-write worker in `Storage`). Paired local A/B runs vs the
+  prior release reached 238.6 MiB/s median (`0.81×` wall, `0.84×` CPU) on
+  256 MiB loopback and `0.91×` wall / `0.81×` CPU on 40 ms WAN-RTT pipelining.
 - Eliminated post-completion tracker exit hangs (bounded 1.5 s `"completed"` /
   1.0 s `"stopped"` announces without double-sending), added `TCP_NODELAY` +
   256 KiB `SO_RCVBUF` on peer sockets, batched pipelined `REQUEST` frames into
