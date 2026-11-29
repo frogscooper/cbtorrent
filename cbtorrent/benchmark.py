@@ -11,7 +11,7 @@ from .client import DownloadError, download
 from .metainfo import create
 from .policy import (AdaptivePolicy, BanditPolicy, EWMAModel, OptimisticPolicy,
                      PlannedHeuristic, RecoveryPolicy, ThroughputPolicy, TimeBudgetPolicy,
-                     LearnedPolicy)
+                     LearnedPolicy, NeuralPolicy)
 from .seeder import FileSource, SeedServer
 
 POLICIES = {
@@ -26,6 +26,7 @@ POLICIES = {
     "ewma-probe": lambda: RecoveryPolicy(model_factory=EWMAModel),
     "timed": TimeBudgetPolicy,
     "learned": LearnedPolicy,
+    "neural": NeuralPolicy,
 }
 
 
@@ -176,7 +177,7 @@ async def run_benchmark(*, trials=3, size=1024 * 1024, seed=2026, progress=None,
     scenarios = scenarios_for(suite, size)
     rows = []
     code_hash = hashlib.sha256()
-    for name in ("policy.py", "client.py", "wire.py", "benchmark.py", "seeder.py",
+    for name in ("policy.py", "neural.py", "client.py", "wire.py", "benchmark.py", "seeder.py",
                  "pex.py", "extensions.py", "metrics.py"):
         code_hash.update(Path(__file__).with_name(name).read_bytes())
     with tempfile.TemporaryDirectory(prefix="cbtorrent-benchmark-") as directory:

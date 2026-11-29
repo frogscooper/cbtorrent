@@ -112,11 +112,14 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     retired, claimed = set(), set()
     retry_at, failures = {}, {}
     pieces, isolated, endgame_pending = {}, set(), set()
+    stalled_tasks = set()
     endgame_reserved = 0
     schedule_changed = asyncio.Event()
     peer_errors, tracker_errors = [], []
     failure_phases = {}
     peer_id = b"-CB0002-" + os.urandom(12)
+    peer_sources = {address: "explicit" for address in peers}
+    pex_referrers = {}
     pex_sources, pex_hosts = {}, set()
     pex_task = None
     storage = server = tracker_task = None
@@ -147,6 +150,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 source_hosts.add(address[0])
                 pex_hosts.add(address[0])
                 peers.append(address)
+                peer_sources.setdefault(address, "pex")
+                pex_referrers[address] = remote
                 metrics.pex_peers += 1
                 schedule_changed.set()
         return PexSession(remote, discover=discovered, connected=connected_peers)
@@ -200,6 +205,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             for address in result.peers:
                 if address not in peers and len(peers) < 200:
                     peers.append(address)
+                    peer_sources.setdefault(address, "tracker")
                     schedule_changed.set()
             intervals[url] = perf_counter() + max(1, result.interval)
             started_trackers.add(url)
@@ -234,6 +240,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         peer = sessions.pop(address, None)
         if peer is not None:
             await peer.close()
+        if hasattr(policy, "observe_failure"):
+            policy.observe_failure(address, phase, permanent, source=peer_sources.get(address, "unknown"))
 
     def failure_detail(error, phase, deadline, index=None):
         detail = None
@@ -254,15 +262,27 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             metrics.peer_retries += 1
         retry_at.pop(address, None)
         metrics.connections += 1
-        async with asyncio.timeout(timeout):
+        c_timeout = timeout
+        if hasattr(policy, "connect_timeout"):
+            c_timeout = max(0.05, min(timeout, float(policy.connect_timeout(timeout))))
+        connect_started = perf_counter()
+        async with asyncio.timeout(c_timeout):
             reader, writer = await asyncio.open_connection(*address)
+        if hasattr(policy, "observe_connect"):
+            policy.observe_connect(address, perf_counter() - connect_started,
+                                   source=peer_sources.get(address, "unknown"))
         peer = Peer(reader, writer, torrent, metrics, timeout, pex=make_pex(writer))
         sessions[address] = peer
         step[0] = "handshake"
         await peer.handshake(peer_id)
         step[0] = "unchoke"
         schedule_changed.set()  # no longer half-open: the scheduler may dial another
-        await peer.ready()
+        if hasattr(policy, "unchoke_timeout"):
+            u_timeout = max(0.05, min(piece_timeout, float(policy.unchoke_timeout(timeout))))
+            async with asyncio.timeout(u_timeout):
+                await peer.ready()
+        else:
+            await peer.ready()
         peer.handshaken = True
         return peer
 
@@ -431,10 +451,26 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         # Tail planning needs at most `slots` piece sizes, not a full copied
         # bitfield/dictionary for every scheduling decision.
         tail = unscheduled if len(unscheduled) <= slots[0] else set()
+        now = perf_counter()
+        busy_now = set(tasks.values()) | {address for address, _ in dialing.values()}
+        unexplored = sum(1 for p in peers if p not in retired and p not in busy_now
+                         and p not in sessions and p not in observations
+                         and retry_at.get(p, 0) <= now)
         return SchedulingContext(
-            perf_counter(), len(unscheduled), {i: torrent.piece_size(i) for i in tail},
+            now, len(unscheduled), {i: torrent.piece_size(i) for i in tail},
             {p: frozenset(session.available & tail) for p, session in sessions.items()},
-            active.copy(), slots[0], torrent.piece_length)
+            active.copy(), slots[0], torrent.piece_length,
+            total_pieces=len(torrent.hashes), unexplored_count=unexplored,
+            max_connections=max_connections,
+            avail_counts={p: len(session.available) for p, session in sessions.items()})
+
+    def max_pieces_for(address):
+        if not hasattr(policy, "max_pieces_for"):
+            return 3
+        cap = policy.max_pieces_for(address, make_context())
+        if type(cap) is not int:
+            raise DownloadError("policy returned a non-integer max_pieces", report())
+        return max(1, min(6, cap))
 
     def idle_ready_peers():
         busy = set(tasks.values()) | {address for address, _ in dialing.values()}
@@ -486,6 +522,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 active[address] = state
                 mark[0], mark[1] = perf_counter(), peer.sent_bytes + peer.received_bytes
                 mark_start = mark[0]
+                if hasattr(policy, "stream_started"):
+                    policy.stream_started(address, make_context())
 
                 def claim():
                     # The scheduler chose this peer for the first piece; later
@@ -495,7 +533,10 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     useful = peer.available & (remaining - claimed)
                     if not useful:
                         return None
-                    index = min(useful, key=lambda i: (sum(i in p.available for p in sessions.values()), i))
+                    if hasattr(policy, "prefer_abundant") and policy.prefer_abundant(address, make_context()):
+                        index = max(useful, key=lambda i: (sum(i in p.available for p in sessions.values()), -i))
+                    else:
+                        index = min(useful, key=lambda i: (sum(i in p.available for p in sessions.values()), i))
                     claimed.add(index)
                     work = pieces[index] = PieceBuffer(torrent.piece_size(index))
                     work.owners.add(address)
@@ -505,6 +546,13 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         state.index, state.size, state.received = index, torrent.piece_size(index), 0
                     schedule_changed.set()
                     return index, work
+
+                abandon_min = getattr(policy, "abandon_min_elapsed", 1.0)
+                abandon_step = getattr(policy, "abandon_interval", 0.5)
+
+                def on_telemetry(index, size, rtt, inflight, now):
+                    policy.record_telemetry(address, index, size, rtt, inflight, now,
+                                            torrent.piece_size(index))
 
                 def on_block(index, size):
                     if hasattr(policy, "record_bytes"):
@@ -516,7 +564,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     if endgame and len(remaining) <= slots[0]:
                         schedule_changed.set()
                     elapsed = now - mark_start
-                    if hasattr(policy, "abandon") and elapsed >= 1.0 and now - delivered[1] >= 0.5:
+                    if hasattr(policy, "abandon") and elapsed >= abandon_min and now - delivered[1] >= abandon_step:
                         delivered[1] = now
                         if policy.abandon(address, delivered[0] / elapsed, make_context(), idle_ready_peers()):
                             raise StreamAbandoned()
@@ -588,8 +636,11 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     step[0] = "piece"
 
                 step[0] = "piece"
-                await peer.download_stream(claim, lambda: depth_for(address), on_piece,
-                                           on_block=on_block, on_data=on_data)
+                await peer.download_stream(
+                    claim, lambda: depth_for(address), on_piece,
+                    on_block=on_block, on_data=on_data,
+                    on_telemetry=on_telemetry if hasattr(policy, "record_telemetry") else None,
+                    max_pieces=(lambda: max_pieces_for(address)) if hasattr(policy, "max_pieces_for") else 3)
         except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
             failed = True
             peer = peer or sessions.get(address)
@@ -600,12 +651,22 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             # again soon; close the session, since cancelled blocks may still arrive.
             abandoned = True
             elapsed = perf_counter() - mark_start
-            if delivered[0] and elapsed > 0 and hasattr(policy, "observe"):
+            if hasattr(policy, "observe_abandon"):
+                policy.observe_abandon(address, delivered[0], elapsed)
+            elif delivered[0] and elapsed > 0 and hasattr(policy, "observe"):
                 policy.observe(address, delivered[0], elapsed)
         except asyncio.CancelledError:
-            interrupted = True
-            peer = peer or sessions.get(address)
-            raise
+            current = asyncio.current_task()
+            if current in stalled_tasks:
+                stalled_tasks.discard(current)
+                abandoned = True
+                elapsed = perf_counter() - mark_start
+                if hasattr(policy, "observe_abandon"):
+                    policy.observe_abandon(address, delivered[0], elapsed, stalled=True)
+            else:
+                interrupted = True
+                peer = peer or sessions.get(address)
+                raise
         finally:
             for index in tuple(owned):
                 release(index)
@@ -647,6 +708,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 for address in addresses:
                     if address not in peers and len(peers) < 200:
                         peers.append(address)
+                        peer_sources.setdefault(address, "dht")
                         schedule_changed.set()
             discovery = DhtDiscovery(torrent, port, metrics, bootstrap=dht_bootstrap,
                                      timeout=min(timeout, 15.0), on_peers=found_peers,
@@ -679,8 +741,28 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             deferred = False
             if remaining - claimed:
                 half_open = sum(step[0] != "unchoke" for _, step in dialing.values())
-                for address in candidates_for(busy):
-                    if half_open >= DIAL_AHEAD or open_connections(busy) >= max_connections:
+                dial_limit = DIAL_AHEAD
+                if hasattr(policy, "dial_concurrency"):
+                    dial_limit = max(1, min(max_connections, int(policy.dial_concurrency(max_connections))))
+                dial_list = candidates_for(busy)
+                if hasattr(policy, "evict_idle"):
+                    unexplored = [p for p in dial_list if p not in sessions and p not in observations]
+                    if hasattr(policy, "rank_dial_candidates") and len(unexplored) > 1:
+                        unexplored = policy.rank_dial_candidates(unexplored, peer_sources, pex_referrers)
+                    while (unexplored and half_open < dial_limit
+                           and open_connections(busy) >= max_connections):
+                        idle_connected = [p for p in sessions if p not in busy]
+                        if not idle_connected:
+                            break
+                        victim = policy.evict_idle(idle_connected, make_context(), len(unexplored))
+                        if victim not in idle_connected:
+                            break
+                        await sessions.pop(victim).close()
+                    # Prioritize never-tried addresses ahead of previously evicted peers.
+                    seen_rest = [p for p in dial_list if p in sessions or p in observations]
+                    dial_list = unexplored + seen_rest
+                for address in dial_list:
+                    if half_open >= dial_limit or open_connections(busy) >= max_connections:
                         break
                     if address not in sessions:
                         step = ["connect"]
@@ -706,15 +788,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     candidates = useful_candidates
                 started = perf_counter()
                 if hasattr(policy, "choose_with_context"):
-                    unscheduled = remaining - claimed
-                    # Tail planning needs at most concurrency piece sizes, not a
-                    # full copied bitfield/dictionary for every scheduling decision.
-                    tail = unscheduled if len(unscheduled) <= slots[0] else set()
-                    context = SchedulingContext(
-                        perf_counter(), len(unscheduled), {i: torrent.piece_size(i) for i in tail},
-                        {p: frozenset(session.available & tail) for p, session in sessions.items()},
-                        active.copy(), slots[0], torrent.piece_length)
-                    address = policy.choose_with_context(candidates, observations, context)
+                    address = policy.choose_with_context(candidates, observations, make_context())
                 else:
                     address = policy.choose(candidates, observations)
                 metrics.policy_seconds += perf_counter() - started
@@ -732,6 +806,31 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 busy.add(address)
 
             tail_wait = None
+            # Tail silence watchdog: if every remaining piece is claimed and a
+            # peer goes silent while healthy peers can take over, cancel it
+            # cleanly instead of waiting out the full socket I/O timeout.
+            if (hasattr(policy, "stall_timeout") and getattr(policy, "stream", False)
+                    and remaining <= claimed and len(remaining) <= slots[0]):
+                now = perf_counter()
+                idle_tail = [p for p, s in sessions.items() if p not in busy and p not in retired
+                             and retry_at.get(p, 0) <= now and s.handshaken and s.available & remaining]
+                ctx_tail = make_context()
+                for task, owner in tuple(tasks.items()):
+                    if task in stalled_tasks:
+                        continue
+                    state = active.get(owner)
+                    if state is None:
+                        continue
+                    limit = policy.stall_timeout(owner, ctx_tail, idle_tail)
+                    if limit is None:
+                        continue
+                    wait_left = limit - (now - state.last_progress)
+                    if wait_left <= 0:
+                        stalled_tasks.add(task)
+                        task.cancel()
+                        break
+                    tail_wait = wait_left if tail_wait is None else min(tail_wait, wait_left)
+
             # One spare transfer slot can rescue a stalled tail without adding
             # another piece buffer. At most two owners share any one assembly.
             if (endgame and endgame_reserved < endgame_budget and remaining <= claimed

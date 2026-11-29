@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-POLICIES = ("heuristic", "bandit", "adaptive", "optimistic", "recovery", "timed", "learned")
+POLICIES = ("heuristic", "bandit", "adaptive", "optimistic", "recovery", "timed", "learned", "neural")
 KEPT_METRICS = ("complete", "completion_seconds", "elapsed_seconds", "cpu_seconds",
                 "verified_bytes", "payload_received_bytes", "wasted_payload_bytes",
                 "wire_sent_bytes", "wire_received_bytes", "protocol_overhead_bytes",
@@ -37,7 +37,7 @@ KEPT_METRICS = ("complete", "completion_seconds", "elapsed_seconds", "cpu_second
                 "hash_failures", "peers_banned", "endgame_duplicate_bytes",
                 "tracker_requests", "tracker_failures", "dht_requests", "dht_failures",
                 "dht_peers", "pex_peers", "policy_seconds", "peer_failure_phases",
-                "incoming_peers")
+                "incoming_peers", "policy_diagnostics")
 
 
 ADDRESS = re.compile(r"\[[0-9A-Fa-f:.]+\](:\d+)?|\b(?:\d{1,3}\.){3}\d{1,3}(:\d+)?\b")

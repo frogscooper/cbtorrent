@@ -230,17 +230,19 @@ class Peer:
             self.pending.clear()
 
     async def download_stream(self, claim, window, on_piece, *, on_block=None, on_data=None,
-                              max_pieces=3):
+                              on_telemetry=None, max_pieces=3):
         """Fetch pieces back to back on one connection without draining its queue.
 
         claim() returns (index, PieceBuffer) for a further piece, or None to stop
         taking new work. It is called only when every block of the pieces in hand
         has been requested and window() still has room, so a new piece's requests
-        overlap the previous piece's replies. At most max_pieces buffers are held.
+        overlap the previous piece's replies. At most max_pieces buffers are held
+        (max_pieces may be an int or zero-argument callable).
         on_piece(index, data) is awaited for each completed piece; raising from it
         ends the stream. window() is read again before each request.
         """
         hand = []  # [index, buffer, next block position], in claim order
+        sent_at = {}  # (index, offset) -> perf_counter() when request was queued
         exhausted = False
         try:
             while True:
@@ -248,7 +250,8 @@ class Peer:
                 while not self.choked and len(self.pending) < limit:
                     entry = next((e for e in hand if e[2] < len(e[1].blocks)), None)
                     if entry is None:
-                        if exhausted or len(hand) >= max_pieces:
+                        piece_cap = max_pieces() if callable(max_pieces) else max_pieces
+                        if exhausted or len(hand) >= piece_cap:
                             break
                         claimed = claim()
                         if claimed is None:
@@ -262,6 +265,8 @@ class Peer:
                     if offset in buffer.received:
                         continue
                     self.pending[index, offset] = length
+                    if on_telemetry is not None:
+                        sent_at[index, offset] = perf_counter()
                     await self.send(message(6, struct.pack("!III", index, offset, length)))
                 if not hand:
                     return
@@ -277,12 +282,17 @@ class Peer:
                 if len(block) != self.pending.get((piece, offset)):
                     raise ValueError("unsolicited or incorrectly sized block")
                 del self.pending[piece, offset]
+                sent = sent_at.pop((piece, offset), None)
                 entry = next((e for e in hand if e[0] == piece), None)
                 if entry is None:  # another endgame owner already completed it
                     self.metrics.endgame_duplicate_bytes += len(block)
                     continue
                 buffer = entry[1]
                 if buffer.accept(offset, block):
+                    if on_telemetry is not None:
+                        now = perf_counter()
+                        rtt = max(1e-5, now - sent) if sent is not None else None
+                        on_telemetry(piece, len(block), rtt, len(self.pending), now)
                     if on_block is not None:
                         on_block(piece, len(block))
                     if on_data is not None:
@@ -294,6 +304,7 @@ class Peer:
                     for key in [k for k in self.pending if k[0] == piece]:
                         self.cancel_block(*key)
                         del self.pending[key]
+                        sent_at.pop(key, None)
                     await on_piece(piece, bytes(buffer.data))
         finally:
             try:
@@ -305,6 +316,7 @@ class Peer:
             except (OSError, asyncio.TimeoutError):
                 pass
             self.pending.clear()
+            sent_at.clear()
 
     async def close(self):
         self.writer.close()

@@ -23,6 +23,13 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   slower than heuristic in the sub-second `mixed` benchmark fixture. See
   `benchmarks/LEARNED_EXPERIMENT.md`. Adds `Peer.download_stream`,
   `SeedServer(delay=...)`, and `benchmarks/run_swarm_sim.py` (#25).
+- `--policy neural` (`FlowNet`): opt-in pure-Python online residual MLP with
+  Bayesian last-layer uncertainty (Sherman-Morrison RLS + Huber-Adam),
+  block-level RTT/bandwidth deconvolution, Kleinrock-power BDP windowing (up to
+  120 blocks), stall/choke hazard prediction, discovery-source UCB bandit,
+  adaptive connect/unchoke timeouts, tail silence watchdog, and Pandora's Box
+  connection-cap eviction. `heuristic` stays the default; `run_live.py` now
+  retains `policy_diagnostics`. See `benchmarks/NEURAL_EXPERIMENT.md`.
 
 ## 0.3.1
 

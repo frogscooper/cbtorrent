@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from cbtorrent.client import DownloadError, download  # noqa: E402
 from cbtorrent.metainfo import create  # noqa: E402
-from cbtorrent.policy import LearnedPolicy, ThroughputPolicy  # noqa: E402
+from cbtorrent.policy import LearnedPolicy, NeuralPolicy, ThroughputPolicy  # noqa: E402
 from cbtorrent.seeder import FileSource, SeedServer  # noqa: E402
 
 KIB = 1024
@@ -37,6 +37,8 @@ CONFIGS = {
     "wide-static": dict(policy=ThroughputPolicy, concurrency=12, pipeline=64),
     # Learned slots, windows, and peer ranking, from the default starting point.
     "learned": dict(policy=LearnedPolicy, concurrency=4, pipeline=8),
+    # Online physics-anchored neural control with BDP windowing and Pandora's Box exploration.
+    "neural": dict(policy=NeuralPolicy, concurrency=4, pipeline=8),
 }
 
 

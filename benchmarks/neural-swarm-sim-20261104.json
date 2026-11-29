@@ -1,0 +1,803 @@
+{
+  "schema_version": 1,
+  "suite": "swarm-sim",
+  "python": "3.14.8",
+  "platform": "Linux-7.2.15-4-omarchy-x86_64-with-glibc2.44",
+  "trials": 5,
+  "size_mib": 48,
+  "peers": 30,
+  "dead": 8,
+  "seed": 20261104,
+  "piece_kib": 256,
+  "configs": {
+    "heuristic": {
+      "policy": "ThroughputPolicy",
+      "concurrency": 4,
+      "pipeline": 8
+    },
+    "wide-static": {
+      "policy": "ThroughputPolicy",
+      "concurrency": 12,
+      "pipeline": 64
+    },
+    "learned": {
+      "policy": "LearnedPolicy",
+      "concurrency": 4,
+      "pipeline": 8
+    },
+    "neural": {
+      "policy": "NeuralPolicy",
+      "concurrency": 4,
+      "pipeline": 8
+    }
+  },
+  "note": "Run from the checkout:     python benchmarks/run_swarm_sim.py --trials 5 --report benchmarks/swarm-sim-NEW.json",
+  "summary": {
+    "heuristic": {
+      "attempts": 5,
+      "completed": 5,
+      "median_seconds": 33.45712759000162,
+      "seconds": [
+        27.72,
+        43.16,
+        24.01,
+        40.06,
+        33.46
+      ],
+      "median_ratio_vs_baseline": 1.0,
+      "faster_than_baseline": 0,
+      "pairs": 5
+    },
+    "wide-static": {
+      "attempts": 5,
+      "completed": 5,
+      "median_seconds": 18.07869785300136,
+      "seconds": [
+        13.79,
+        22.59,
+        13.73,
+        21.93,
+        18.08
+      ],
+      "median_ratio_vs_baseline": 0.5403541533674285,
+      "faster_than_baseline": 5,
+      "pairs": 5
+    },
+    "learned": {
+      "attempts": 5,
+      "completed": 5,
+      "median_seconds": 10.956145985001058,
+      "seconds": [
+        6.83,
+        16.38,
+        10.38,
+        10.96,
+        12.16
+      ],
+      "median_ratio_vs_baseline": 0.3635732442744717,
+      "faster_than_baseline": 5,
+      "pairs": 5
+    },
+    "neural": {
+      "attempts": 5,
+      "completed": 5,
+      "median_seconds": 7.840740334002476,
+      "seconds": [
+        5.82,
+        9.52,
+        7.84,
+        5.73,
+        8.51
+      ],
+      "median_ratio_vs_baseline": 0.22048682669834335,
+      "faster_than_baseline": 5,
+      "pairs": 5
+    }
+  },
+  "rows": [
+    {
+      "trial": 0,
+      "config": "neural",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 5.816359227999783,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 50951836,
+        "wasted_payload_bytes": 573440,
+        "connections": 51,
+        "peer_failures": 12,
+        "cpu_seconds": 2.1314944770000004,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": {
+          "slots": 16,
+          "accepted_slots": 16,
+          "deferrals": 133,
+          "abandons": 18,
+          "explorer_cuts": 8,
+          "evictions": 5,
+          "tail_stops": 12,
+          "rotations": 6,
+          "learned_peers": 30,
+          "net_updates": 176,
+          "window_updates": 64,
+          "net_ema_log_error": 0.2136,
+          "epochs": [
+            [
+              10,
+              7495646
+            ],
+            [
+              15,
+              8387908
+            ],
+            [
+              16,
+              12006805
+            ],
+            [
+              16,
+              11958681
+            ],
+            [
+              16,
+              8895404
+            ]
+          ],
+          "median_window": 5
+        }
+      }
+    },
+    {
+      "trial": 0,
+      "config": "learned",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 6.827303786998527,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 50932668,
+        "wasted_payload_bytes": 557056,
+        "connections": 34,
+        "peer_failures": 12,
+        "cpu_seconds": 1.22122741,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": {
+          "slots": 14,
+          "accepted_slots": 14,
+          "deferrals": 63,
+          "abandons": 6,
+          "tail_stops": 4,
+          "rotations": 0,
+          "learned_peers": 15,
+          "epochs": [
+            [
+              8,
+              7187946
+            ],
+            [
+              14,
+              10335131
+            ],
+            [
+              14,
+              7616583
+            ]
+          ],
+          "median_window": 21
+        }
+      }
+    },
+    {
+      "trial": 0,
+      "config": "wide-static",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 13.79227308499685,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 50374192,
+        "wasted_payload_bytes": 0,
+        "connections": 20,
+        "peer_failures": 4,
+        "cpu_seconds": 1.293044495000001,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": null
+      }
+    },
+    {
+      "trial": 0,
+      "config": "heuristic",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 27.723373109998647,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 50374192,
+        "wasted_payload_bytes": 0,
+        "connections": 20,
+        "peer_failures": 4,
+        "cpu_seconds": 1.5959830349999997,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": null
+      },
+      "swarm_total_rate": 16068268
+    },
+    {
+      "trial": 1,
+      "config": "heuristic",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 43.16216849099874,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 50374192,
+        "wasted_payload_bytes": 0,
+        "connections": 20,
+        "peer_failures": 4,
+        "cpu_seconds": 1.6721327949999996,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": null
+      }
+    },
+    {
+      "trial": 1,
+      "config": "learned",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 16.384229444000084,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 50473389,
+        "wasted_payload_bytes": 98304,
+        "connections": 29,
+        "peer_failures": 8,
+        "cpu_seconds": 1.6212892039999982,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": {
+          "slots": 14,
+          "accepted_slots": 14,
+          "deferrals": 59,
+          "abandons": 5,
+          "tail_stops": 6,
+          "rotations": 0,
+          "learned_peers": 15,
+          "epochs": [
+            [
+              8,
+              1978157
+            ],
+            [
+              14,
+              3356838
+            ],
+            [
+              14,
+              3577394
+            ],
+            [
+              14,
+              3574081
+            ],
+            [
+              14,
+              3548723
+            ],
+            [
+              14,
+              3571289
+            ],
+            [
+              14,
+              3464311
+            ],
+            [
+              14,
+              2052990
+            ]
+          ],
+          "median_window": 17
+        }
+      }
+    },
+    {
+      "trial": 1,
+      "config": "neural",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 9.516689563999535,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 51246004,
+        "wasted_payload_bytes": 868352,
+        "connections": 41,
+        "peer_failures": 8,
+        "cpu_seconds": 2.6878951360000016,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": {
+          "slots": 16,
+          "accepted_slots": 16,
+          "deferrals": 156,
+          "abandons": 14,
+          "explorer_cuts": 11,
+          "evictions": 3,
+          "tail_stops": 13,
+          "rotations": 5,
+          "learned_peers": 30,
+          "net_updates": 175,
+          "window_updates": 48,
+          "net_ema_log_error": 0.117,
+          "epochs": [
+            [
+              10,
+              2394854
+            ],
+            [
+              15,
+              3331148
+            ],
+            [
+              16,
+              6895780
+            ],
+            [
+              16,
+              7178055
+            ],
+            [
+              16,
+              7211846
+            ],
+            [
+              16,
+              7200380
+            ],
+            [
+              16,
+              7061568
+            ],
+            [
+              16,
+              6135916
+            ],
+            [
+              16,
+              3349084
+            ]
+          ],
+          "median_window": 4
+        }
+      }
+    },
+    {
+      "trial": 1,
+      "config": "wide-static",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 22.59181936299865,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 50374192,
+        "wasted_payload_bytes": 0,
+        "connections": 20,
+        "peer_failures": 4,
+        "cpu_seconds": 1.5882012109999977,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": null
+      },
+      "swarm_total_rate": 9337615
+    },
+    {
+      "trial": 2,
+      "config": "neural",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 7.840740334002476,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 51477681,
+        "wasted_payload_bytes": 1097728,
+        "connections": 61,
+        "peer_failures": 15,
+        "cpu_seconds": 2.5065731719999995,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": {
+          "slots": 16,
+          "accepted_slots": 16,
+          "deferrals": 105,
+          "abandons": 25,
+          "explorer_cuts": 9,
+          "evictions": 5,
+          "tail_stops": 12,
+          "rotations": 6,
+          "learned_peers": 30,
+          "net_updates": 176,
+          "window_updates": 43,
+          "net_ema_log_error": 0.0496,
+          "epochs": [
+            [
+              10,
+              4480569
+            ],
+            [
+              15,
+              7222534
+            ],
+            [
+              16,
+              7323915
+            ],
+            [
+              15,
+              7355462
+            ],
+            [
+              15,
+              7908241
+            ],
+            [
+              16,
+              8494936
+            ],
+            [
+              16,
+              7289703
+            ]
+          ],
+          "median_window": 4
+        }
+      }
+    },
+    {
+      "trial": 2,
+      "config": "wide-static",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 13.72730187200068,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 50374192,
+        "wasted_payload_bytes": 0,
+        "connections": 20,
+        "peer_failures": 4,
+        "cpu_seconds": 1.4564702319999974,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": null
+      }
+    },
+    {
+      "trial": 2,
+      "config": "learned",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 10.377266702002089,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 50637033,
+        "wasted_payload_bytes": 262144,
+        "connections": 26,
+        "peer_failures": 7,
+        "cpu_seconds": 1.5075728009999985,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": {
+          "slots": 14,
+          "accepted_slots": 14,
+          "deferrals": 3,
+          "abandons": 4,
+          "tail_stops": 6,
+          "rotations": 0,
+          "learned_peers": 15,
+          "epochs": [
+            [
+              8,
+              1649508
+            ],
+            [
+              14,
+              6635200
+            ],
+            [
+              14,
+              7345025
+            ],
+            [
+              14,
+              7344796
+            ],
+            [
+              14,
+              2145253
+            ]
+          ],
+          "median_window": 13
+        }
+      }
+    },
+    {
+      "trial": 2,
+      "config": "heuristic",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 24.007673412001168,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 50374192,
+        "wasted_payload_bytes": 0,
+        "connections": 20,
+        "peer_failures": 4,
+        "cpu_seconds": 1.7172719610000016,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": null
+      },
+      "swarm_total_rate": 11462039
+    },
+    {
+      "trial": 3,
+      "config": "heuristic",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 40.05710300099963,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 50374192,
+        "wasted_payload_bytes": 0,
+        "connections": 19,
+        "peer_failures": 3,
+        "cpu_seconds": 1.8034765889999989,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": null
+      }
+    },
+    {
+      "trial": 3,
+      "config": "wide-static",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 21.9258871489983,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 50374192,
+        "wasted_payload_bytes": 0,
+        "connections": 19,
+        "peer_failures": 3,
+        "cpu_seconds": 1.580948309,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": null
+      }
+    },
+    {
+      "trial": 3,
+      "config": "neural",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 5.727100624997547,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 50967744,
+        "wasted_payload_bytes": 589824,
+        "connections": 44,
+        "peer_failures": 8,
+        "cpu_seconds": 2.1666670370000034,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": {
+          "slots": 16,
+          "accepted_slots": 16,
+          "deferrals": 157,
+          "abandons": 17,
+          "explorer_cuts": 7,
+          "evictions": 3,
+          "tail_stops": 15,
+          "rotations": 6,
+          "learned_peers": 30,
+          "net_updates": 177,
+          "window_updates": 115,
+          "net_ema_log_error": 0.2172,
+          "epochs": [
+            [
+              10,
+              3635870
+            ],
+            [
+              15,
+              6798019
+            ],
+            [
+              16,
+              15584252
+            ],
+            [
+              16,
+              15479613
+            ],
+            [
+              16,
+              8485908
+            ]
+          ],
+          "median_window": 4
+        }
+      }
+    },
+    {
+      "trial": 3,
+      "config": "learned",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 10.956145985001058,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 50998745,
+        "wasted_payload_bytes": 622592,
+        "connections": 33,
+        "peer_failures": 8,
+        "cpu_seconds": 1.5960790379999992,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": {
+          "slots": 14,
+          "accepted_slots": 14,
+          "deferrals": 80,
+          "abandons": 10,
+          "tail_stops": 2,
+          "rotations": 0,
+          "learned_peers": 16,
+          "epochs": [
+            [
+              8,
+              3974780
+            ],
+            [
+              14,
+              5565342
+            ],
+            [
+              14,
+              5602477
+            ],
+            [
+              14,
+              5617647
+            ],
+            [
+              14,
+              4396953
+            ]
+          ],
+          "median_window": 7
+        }
+      },
+      "swarm_total_rate": 18107681
+    },
+    {
+      "trial": 4,
+      "config": "learned",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 12.164116422001825,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 50850683,
+        "wasted_payload_bytes": 475136,
+        "connections": 24,
+        "peer_failures": 2,
+        "cpu_seconds": 1.604860146,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": {
+          "slots": 14,
+          "accepted_slots": 14,
+          "deferrals": 32,
+          "abandons": 6,
+          "tail_stops": 7,
+          "rotations": 0,
+          "learned_peers": 15,
+          "epochs": [
+            [
+              8,
+              3028032
+            ],
+            [
+              14,
+              4857455
+            ],
+            [
+              14,
+              5287861
+            ],
+            [
+              14,
+              5305680
+            ],
+            [
+              14,
+              5295020
+            ],
+            [
+              14,
+              1580576
+            ]
+          ],
+          "median_window": 10
+        }
+      }
+    },
+    {
+      "trial": 4,
+      "config": "wide-static",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 18.07869785300136,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 50374192,
+        "wasted_payload_bytes": 0,
+        "connections": 17,
+        "peer_failures": 1,
+        "cpu_seconds": 1.555137393999999,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": null
+      }
+    },
+    {
+      "trial": 4,
+      "config": "neural",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 8.510546207002335,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 51263868,
+        "wasted_payload_bytes": 884736,
+        "connections": 50,
+        "peer_failures": 8,
+        "cpu_seconds": 2.707325598000004,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": {
+          "slots": 16,
+          "accepted_slots": 16,
+          "deferrals": 248,
+          "abandons": 23,
+          "explorer_cuts": 12,
+          "evictions": 3,
+          "tail_stops": 13,
+          "rotations": 4,
+          "learned_peers": 30,
+          "net_updates": 176,
+          "window_updates": 38,
+          "net_ema_log_error": 0.2572,
+          "epochs": [
+            [
+              10,
+              2876616
+            ],
+            [
+              15,
+              5706331
+            ],
+            [
+              16,
+              8025628
+            ],
+            [
+              16,
+              8190077
+            ],
+            [
+              16,
+              8272863
+            ],
+            [
+              16,
+              8320314
+            ],
+            [
+              16,
+              6720672
+            ],
+            [
+              16,
+              2522790
+            ]
+          ],
+          "median_window": 3
+        }
+      }
+    },
+    {
+      "trial": 4,
+      "config": "heuristic",
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 33.45712759000162,
+        "verified_bytes": 50331648,
+        "wire_received_bytes": 50374192,
+        "wasted_payload_bytes": 0,
+        "connections": 17,
+        "peer_failures": 1,
+        "cpu_seconds": 1.7968381439999987,
+        "endgame_duplicate_bytes": 0,
+        "policy_diagnostics": null
+      },
+      "swarm_total_rate": 10526098
+    }
+  ]
+}

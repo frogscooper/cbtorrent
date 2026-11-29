@@ -1,5 +1,5 @@
 """The policy boundary takes observations only, never future peer performance."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol, Sequence
 import math
 
@@ -79,6 +79,10 @@ class SchedulingContext:
     active: dict[tuple[str, int], ActiveTransfer]
     concurrency: int
     piece_size: int = 16384
+    total_pieces: int = 0
+    unexplored_count: int = 0
+    max_connections: int = 16
+    avail_counts: dict[tuple[str, int], int] = field(default_factory=dict)
 
 
 @dataclass
@@ -617,3 +621,6 @@ class TimeBudgetPolicy(RecoveryPolicy):
                       probe_max_admission_fraction=self.max_admission_fraction,
                       probe_time_fraction=self.time_fraction)
         return result
+
+
+from .neural import NeuralPolicy, OnlineFlowNet  # noqa: E402, F401

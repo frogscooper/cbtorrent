@@ -14,7 +14,7 @@ Much of the implementation was written with AI coding assistants. Review the cod
 benchmarks yourself before you treat any policy result as settled.
 
 **Default download policy: `heuristic`.** Experimental online-learning policies
-(`bandit`, `adaptive`, `optimistic`, `recovery`, `timed`) are opt-in through `--policy`.
+(`bandit`, `adaptive`, `optimistic`, `recovery`, `timed`, `learned`, `neural`) are opt-in through `--policy`.
 They share the same engine as the heuristic. A local loopback win is not evidence of
 public-swarm improvement. Details and held-out results live under [`benchmarks/`](benchmarks/).
 
@@ -383,9 +383,10 @@ connections to Python even when the router forwards them.
 | `recovery` | Opt-in revisits of overlooked peers under a byte budget; can help or hurt. |
 | `timed` | Opt-in recovery plus a predicted time allowance for revisits. |
 | `learned` | Opt-in streaming with online-learned slot count, per-peer request windows, and peer ranking. See below. |
+| `neural` | Opt-in `FlowNet` streaming: online physics-anchored residual MLP + Bayesian uncertainty, BDP/Kleinrock window control, and Pandora's Box connection-cap exploration. See below. |
 
 All policies use one protocol engine, one piece scheduler, and the same connection caps.
-`learned` also changes how transfers run (streaming, below); the others do not.
+`learned` and `neural` also use continuous cross-piece streaming; the others do not.
 Malformed traffic and single-source hash failures disqualify a peer for that run.
 Chokes, disconnects, and timeouts get at most two reconnects per address, with
 exponential backoff starting at 0.5 seconds (capped at 30 seconds). Successful
@@ -435,6 +436,45 @@ then slots go to the fastest learned peers. The policy can also end a stream:
 `policy_diagnostics` reports slots, epochs, abandons, tail stops, rotations, and the
 median window. Simulated swarm check with pipelined delay (`benchmarks/run_swarm_sim.py`,
 which adds `SeedServer(delay=...)`): [learned experiment](benchmarks/LEARNED_EXPERIMENT.md).
+
+### Neural streaming policy (`FlowNet`)
+
+`--policy neural` (`cbtorrent/neural.py`) builds an online pure-Python neural
+transfer controller on top of the same verified streaming engine:
+
+- **Block-level RTT/bandwidth deconvolution:** `Peer.download_stream` measures
+  each block's request-to-reply RTT and feeds rolling inter-block windows that
+  cancel initial propagation delay, identifying true drain bandwidth within a
+  few blocks.
+- **Physics-anchored three-head MLP (`OnlineFlowNet`):** A 12→16 hidden network
+  with an exponentially-forgotten Bayesian last layer (Sherman-Morrison RLS) and
+  online Huber-Adam encoder updates predicts log-rate residuals and epistemic
+  uncertainty across all peers. A second head tunes BDP headroom on Kleinrock's
+  power objective (expanding when window-starved, draining when queuing delay
+  inflates), and a third logistic head reuses the same hidden features to
+  predict stall/choke hazard and down-rank flaky peers before they stall. The
+  residual head initializes at zero and trains **only on SHA-1 verified
+  windows** (`>= 0.15 s` to average out overlapping out-of-order completions).
+- **BDP windowing, dynamic `max_pieces`, & role-aware piece choice:** Sets each
+  peer's pipeline up to 120 blocks from its bandwidth-delay product (cached per
+  peer across 8-block strides to keep event-loop CPU low), allows up to 6
+  in-flight pieces on proven high-BDP peers while capping unproven/slow/tail
+  streams to 1, and assigns abundant pieces to unproven or high-hazard peers so
+  rarest pieces stay with proven peers.
+- **Adaptive dialing, discovery bandit, & Pandora's Box exploration:** Learns
+  an adaptive TCP connect timeout (`2.0–3.5 s` from p90 connect latency instead
+  of 15 s), bounds choking unchoke waits (`8–12 s`), scales half-open dials up
+  to `--max-connections` when dead peers dominate, ranks uncontacted candidates
+  with an O(1) `(source, IP family)` UCB bandit, and evicts bottom-tier peers
+  via Empirical Bayes log-normal option pricing when slots are full.
+- **Tail silence watchdog:** When every remaining piece is claimed and healthy
+  peers are available, a silent stream is cleanly cancelled and handed over in
+  `1.5–4.0 s` instead of waiting out the full 15 s socket I/O timeout.
+
+Held-out local-TCP and live public-swarm comparisons against `heuristic`,
+`adaptive`, `wide-static`, and `learned`:
+[neural experiment](benchmarks/NEURAL_EXPERIMENT.md). `heuristic` remains the
+default policy.
 
 ### Connection dial-ahead
 

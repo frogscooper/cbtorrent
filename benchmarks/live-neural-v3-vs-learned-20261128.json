@@ -1,0 +1,4564 @@
+{
+  "schema_version": 1,
+  "suite": "live-swarm",
+  "started_utc": "2026-11-29T04:29:32+00:00",
+  "finished_utc": "2026-11-29T04:54:34+00:00",
+  "code_commit": "e2b88d2c91d1e5c69892060e0e7aeff57400fae6-dirty",
+  "python": "3.14.8",
+  "platform": "Linux-7.2.15-4-omarchy-x86_64-with-glibc2.44",
+  "policies": [
+    "learned",
+    "neural"
+  ],
+  "rounds": 3,
+  "deadline_seconds": 600.0,
+  "seed": 20261130,
+  "extra_args": [],
+  "note": "Live run v3 (FlowNet + adaptive connect/unchoke timeouts, p_live dial-ahead, tail silence watchdog, 120-block BDP ceiling, hazard head, DiscoveryBandit, role-aware piece assignment), 3 interleaved rounds, learned vs neural",
+  "caveat": "Public swarms at one time from one network. Swarm state changes between trials; interleaving reduces but does not remove that drift. Small samples.",
+  "summary": [
+    {
+      "torrent": "debian-13.8.0-amd64-netinst.iso.torrent",
+      "policy": "learned",
+      "attempts": 3,
+      "completed": 3,
+      "outcomes": {
+        "ok": 3
+      },
+      "median_completion_seconds": 117.96161430199936,
+      "completion_seconds": [
+        212.452,
+        117.962,
+        88.355
+      ],
+      "median_wire_received_bytes": 795506257,
+      "median_wasted_payload_bytes": 49152,
+      "median_connections": 83,
+      "peer_failure_phases_total": {
+        "handshake": 38,
+        "connect": 192,
+        "piece": 4
+      }
+    },
+    {
+      "torrent": "debian-13.8.0-amd64-netinst.iso.torrent",
+      "policy": "neural",
+      "attempts": 3,
+      "completed": 3,
+      "outcomes": {
+        "ok": 3
+      },
+      "median_completion_seconds": 47.21778001399798,
+      "completion_seconds": [
+        38.604,
+        47.218,
+        48.838
+      ],
+      "median_wire_received_bytes": 795515591,
+      "median_wasted_payload_bytes": 49152,
+      "median_connections": 112,
+      "peer_failure_phases_total": {
+        "handshake": 48,
+        "connect": 209,
+        "unchoke": 8,
+        "piece": 6,
+        "verify": 1
+      }
+    },
+    {
+      "torrent": "archlinux-2026.11.01-x86_64.iso.torrent",
+      "policy": "learned",
+      "attempts": 3,
+      "completed": 3,
+      "outcomes": {
+        "ok": 3
+      },
+      "median_completion_seconds": 168.7888019159982,
+      "completion_seconds": [
+        168.789,
+        198.021,
+        150.072
+      ],
+      "median_wire_received_bytes": 1318668073,
+      "median_wasted_payload_bytes": 49152,
+      "median_connections": 110,
+      "peer_failure_phases_total": {
+        "connect": 267,
+        "handshake": 16,
+        "unchoke": 1
+      }
+    },
+    {
+      "torrent": "archlinux-2026.11.01-x86_64.iso.torrent",
+      "policy": "neural",
+      "attempts": 3,
+      "completed": 3,
+      "outcomes": {
+        "ok": 3
+      },
+      "median_completion_seconds": 50.60025112299991,
+      "completion_seconds": [
+        40.996,
+        50.6,
+        51.166
+      ],
+      "median_wire_received_bytes": 1319169598,
+      "median_wasted_payload_bytes": 540672,
+      "median_connections": 121,
+      "peer_failure_phases_total": {
+        "unchoke": 8,
+        "connect": 277,
+        "handshake": 12,
+        "piece": 9
+      }
+    },
+    {
+      "torrent": "kali-linux-2026.3-installer-netinst-amd64.iso.torrent",
+      "policy": "learned",
+      "attempts": 3,
+      "completed": 3,
+      "outcomes": {
+        "ok": 3
+      },
+      "median_completion_seconds": 80.84435415499684,
+      "completion_seconds": [
+        30.142,
+        80.844,
+        91.151
+      ],
+      "median_wire_received_bytes": 747205888,
+      "median_wasted_payload_bytes": 16384,
+      "median_connections": 96,
+      "peer_failure_phases_total": {
+        "handshake": 34,
+        "connect": 296,
+        "unchoke": 3,
+        "piece": 3
+      }
+    },
+    {
+      "torrent": "kali-linux-2026.3-installer-netinst-amd64.iso.torrent",
+      "policy": "neural",
+      "attempts": 3,
+      "completed": 3,
+      "outcomes": {
+        "ok": 3
+      },
+      "median_completion_seconds": 25.262663753997913,
+      "completion_seconds": [
+        25.263,
+        33.554,
+        22.7
+      ],
+      "median_wire_received_bytes": 747312551,
+      "median_wasted_payload_bytes": 114688,
+      "median_connections": 90,
+      "peer_failure_phases_total": {
+        "connect": 156,
+        "unchoke": 9,
+        "handshake": 18,
+        "piece": 7
+      }
+    }
+  ],
+  "paired_vs_baseline": {
+    "neural": {
+      "pairs": 9,
+      "median_ratio": 0.3409420980809861,
+      "ratios": [
+        0.182,
+        0.243,
+        0.838,
+        0.4,
+        0.256,
+        0.415,
+        0.553,
+        0.341,
+        0.249
+      ]
+    }
+  },
+  "trials": [
+    {
+      "round": 0,
+      "torrent": "debian-13.8.0-amd64-netinst.iso.torrent",
+      "policy": "neural",
+      "position": 0,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 38.764,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 38.603825186000904,
+        "elapsed_seconds": 38.603825186000904,
+        "cpu_seconds": 18.921489707,
+        "verified_bytes": 794820608,
+        "payload_received_bytes": 795099136,
+        "wasted_payload_bytes": 278528,
+        "wire_sent_bytes": 861786,
+        "wire_received_bytes": 795743764,
+        "protocol_overhead_bytes": 1506414,
+        "uploaded_bytes": 0,
+        "connections": 96,
+        "peer_failures": 80,
+        "peer_retries": 0,
+        "hash_failures": 1,
+        "peers_banned": 1,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 1,
+        "tracker_failures": 1,
+        "dht_requests": 42,
+        "dht_failures": 18,
+        "dht_peers": 200,
+        "pex_peers": 0,
+        "policy_seconds": 0.009085669997148216,
+        "peer_failure_phases": {
+          "handshake": 20,
+          "connect": 55,
+          "unchoke": 2,
+          "piece": 2,
+          "verify": 1
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 16,
+          "accepted_slots": 16,
+          "deferrals": 15,
+          "abandons": 1,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "evictions": 0,
+          "tail_stops": 13,
+          "rotations": 0,
+          "learned_peers": 14,
+          "net_updates": 1062,
+          "window_updates": 467,
+          "hazard_updates": 1062,
+          "net_ema_log_error": 0.5998,
+          "connect_timeout_s": 2.19,
+          "epochs": [
+            [
+              10,
+              1686722
+            ],
+            [
+              15,
+              4896619
+            ],
+            [
+              16,
+              8550047
+            ],
+            [
+              16,
+              16425138
+            ],
+            [
+              16,
+              16834458
+            ],
+            [
+              16,
+              8881621
+            ],
+            [
+              16,
+              5335563
+            ],
+            [
+              16,
+              5171704
+            ],
+            [
+              16,
+              8505232
+            ],
+            [
+              16,
+              31172727
+            ],
+            [
+              16,
+              33680453
+            ],
+            [
+              16,
+              31963967
+            ],
+            [
+              16,
+              31629677
+            ],
+            [
+              16,
+              32814283
+            ],
+            [
+              16,
+              35978276
+            ],
+            [
+              16,
+              35733724
+            ],
+            [
+              16,
+              37873881
+            ],
+            [
+              16,
+              39859747
+            ],
+            [
+              16,
+              46998705
+            ],
+            [
+              16,
+              46559307
+            ],
+            [
+              16,
+              52398492
+            ],
+            [
+              16,
+              54484809
+            ],
+            [
+              16,
+              48786698
+            ],
+            [
+              16,
+              50261693
+            ],
+            [
+              16,
+              48361768
+            ],
+            [
+              16,
+              49736134
+            ]
+          ],
+          "median_window": 30
+        },
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 43959,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "round": 0,
+      "torrent": "debian-13.8.0-amd64-netinst.iso.torrent",
+      "policy": "learned",
+      "position": 1,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 212.606,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 212.45194666300085,
+        "elapsed_seconds": 212.45194666300085,
+        "cpu_seconds": 17.56265715,
+        "verified_bytes": 794820608,
+        "payload_received_bytes": 794869760,
+        "wasted_payload_bytes": 49152,
+        "wire_sent_bytes": 859261,
+        "wire_received_bytes": 795508377,
+        "protocol_overhead_bytes": 1497878,
+        "uploaded_bytes": 0,
+        "connections": 128,
+        "peer_failures": 112,
+        "peer_retries": 77,
+        "hash_failures": 0,
+        "peers_banned": 0,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 4,
+        "tracker_failures": 3,
+        "dht_requests": 43,
+        "dht_failures": 17,
+        "dht_peers": 200,
+        "pex_peers": 0,
+        "policy_seconds": 0.000995337002677843,
+        "peer_failure_phases": {
+          "handshake": 8,
+          "connect": 101,
+          "piece": 3
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 14,
+          "accepted_slots": 14,
+          "deferrals": 0,
+          "abandons": 2,
+          "tail_stops": 2,
+          "rotations": 0,
+          "learned_peers": 8,
+          "epochs": [
+            [
+              14,
+              524445
+            ],
+            [
+              14,
+              523275
+            ],
+            [
+              14,
+              525283
+            ],
+            [
+              14,
+              1993707
+            ],
+            [
+              14,
+              2407783
+            ],
+            [
+              14,
+              2397036
+            ],
+            [
+              14,
+              3052286
+            ],
+            [
+              14,
+              3355892
+            ],
+            [
+              14,
+              3379432
+            ],
+            [
+              14,
+              3238156
+            ],
+            [
+              14,
+              3513271
+            ],
+            [
+              14,
+              2862950
+            ],
+            [
+              14,
+              3155657
+            ],
+            [
+              14,
+              3152271
+            ],
+            [
+              14,
+              3434387
+            ],
+            [
+              14,
+              3062066
+            ],
+            [
+              14,
+              2498323
+            ],
+            [
+              14,
+              3498364
+            ],
+            [
+              14,
+              2674141
+            ],
+            [
+              14,
+              2717350
+            ],
+            [
+              14,
+              2995269
+            ],
+            [
+              14,
+              666371
+            ],
+            [
+              14,
+              4699
+            ],
+            [
+              14,
+              2486497
+            ],
+            [
+              14,
+              2786446
+            ],
+            [
+              14,
+              2338421
+            ],
+            [
+              14,
+              2889754
+            ],
+            [
+              14,
+              2754595
+            ],
+            [
+              14,
+              2668434
+            ],
+            [
+              14,
+              3140115
+            ],
+            [
+              14,
+              3052914
+            ],
+            [
+              14,
+              2927088
+            ],
+            [
+              14,
+              4412638
+            ],
+            [
+              14,
+              5944269
+            ],
+            [
+              14,
+              5970606
+            ],
+            [
+              14,
+              6980139
+            ],
+            [
+              14,
+              7866727
+            ],
+            [
+              14,
+              5407639
+            ],
+            [
+              14,
+              4849583
+            ],
+            [
+              14,
+              5036198
+            ],
+            [
+              14,
+              4533236
+            ],
+            [
+              14,
+              6063800
+            ],
+            [
+              14,
+              6019669
+            ],
+            [
+              14,
+              6254010
+            ],
+            [
+              14,
+              12200553
+            ],
+            [
+              14,
+              9781087
+            ],
+            [
+              14,
+              10917916
+            ],
+            [
+              14,
+              10938611
+            ],
+            [
+              14,
+              11153621
+            ],
+            [
+              14,
+              448312
+            ],
+            [
+              14,
+              12685427
+            ],
+            [
+              14,
+              12505350
+            ],
+            [
+              14,
+              10424828
+            ],
+            [
+              14,
+              10903299
+            ],
+            [
+              14,
+              10005621
+            ],
+            [
+              14,
+              10583744
+            ],
+            [
+              14,
+              10150940
+            ],
+            [
+              14,
+              13746515
+            ],
+            [
+              14,
+              12481197
+            ],
+            [
+              14,
+              14290631
+            ],
+            [
+              14,
+              14336663
+            ],
+            [
+              14,
+              11674014
+            ],
+            [
+              14,
+              13024045
+            ],
+            [
+              14,
+              8019325
+            ]
+          ],
+          "median_window": 64
+        },
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 34667,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "round": 0,
+      "torrent": "archlinux-2026.11.01-x86_64.iso.torrent",
+      "policy": "neural",
+      "position": 0,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 41.152,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 40.99617752100312,
+        "elapsed_seconds": 40.99617752100312,
+        "cpu_seconds": 19.598690023,
+        "verified_bytes": 1317568512,
+        "payload_received_bytes": 1317945344,
+        "wasted_payload_bytes": 376832,
+        "wire_sent_bytes": 1410479,
+        "wire_received_bytes": 1319011979,
+        "protocol_overhead_bytes": 2477114,
+        "uploaded_bytes": 0,
+        "connections": 111,
+        "peer_failures": 81,
+        "peer_retries": 0,
+        "hash_failures": 0,
+        "peers_banned": 1,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_requests": 43,
+        "dht_failures": 7,
+        "dht_peers": 200,
+        "pex_peers": 0,
+        "policy_seconds": 0.026147066004341468,
+        "peer_failure_phases": {
+          "unchoke": 3,
+          "connect": 72,
+          "handshake": 2,
+          "piece": 4
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 16,
+          "accepted_slots": 16,
+          "deferrals": 41,
+          "abandons": 8,
+          "explorer_cuts": 4,
+          "tail_stalls": 0,
+          "evictions": 6,
+          "tail_stops": 11,
+          "rotations": 10,
+          "learned_peers": 25,
+          "net_updates": 1072,
+          "window_updates": 700,
+          "hazard_updates": 1073,
+          "net_ema_log_error": 0.62,
+          "connect_timeout_s": 2.16,
+          "epochs": [
+            [
+              10,
+              1125829
+            ],
+            [
+              15,
+              5313703
+            ],
+            [
+              16,
+              11815881
+            ],
+            [
+              16,
+              15043453
+            ],
+            [
+              16,
+              33540508
+            ],
+            [
+              16,
+              31993692
+            ],
+            [
+              16,
+              30809280
+            ],
+            [
+              16,
+              43072694
+            ],
+            [
+              16,
+              43263013
+            ],
+            [
+              16,
+              41119851
+            ],
+            [
+              16,
+              30675823
+            ],
+            [
+              16,
+              26187912
+            ],
+            [
+              16,
+              46288696
+            ],
+            [
+              16,
+              44104449
+            ],
+            [
+              16,
+              48786006
+            ],
+            [
+              16,
+              35163558
+            ],
+            [
+              16,
+              39241584
+            ],
+            [
+              16,
+              36090531
+            ],
+            [
+              16,
+              47091904
+            ],
+            [
+              16,
+              45840285
+            ],
+            [
+              16,
+              34116770
+            ],
+            [
+              16,
+              33363402
+            ],
+            [
+              16,
+              43419693
+            ],
+            [
+              16,
+              54547315
+            ],
+            [
+              16,
+              52595069
+            ],
+            [
+              16,
+              38993796
+            ],
+            [
+              16,
+              46873441
+            ],
+            [
+              16,
+              46936273
+            ],
+            [
+              16,
+              47508101
+            ],
+            [
+              16,
+              48205118
+            ],
+            [
+              16,
+              46815420
+            ],
+            [
+              16,
+              49353008
+            ],
+            [
+              16,
+              49448196
+            ],
+            [
+              16,
+              36226924
+            ],
+            [
+              16,
+              29337075
+            ]
+          ],
+          "median_window": 120
+        },
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "announce_peer <address>: no reply within 2s",
+          "announce_peer <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 40907,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "round": 0,
+      "torrent": "archlinux-2026.11.01-x86_64.iso.torrent",
+      "policy": "learned",
+      "position": 1,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 168.946,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 168.7888019159982,
+        "elapsed_seconds": 168.7888019159982,
+        "cpu_seconds": 19.571139728000002,
+        "verified_bytes": 1317568512,
+        "payload_received_bytes": 1317781504,
+        "wasted_payload_bytes": 212992,
+        "wire_sent_bytes": 1393271,
+        "wire_received_bytes": 1318833927,
+        "protocol_overhead_bytes": 2445694,
+        "uploaded_bytes": 0,
+        "connections": 110,
+        "peer_failures": 97,
+        "peer_retries": 61,
+        "hash_failures": 0,
+        "peers_banned": 0,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_requests": 43,
+        "dht_failures": 9,
+        "dht_peers": 200,
+        "pex_peers": 0,
+        "policy_seconds": 0.002566306015069131,
+        "peer_failure_phases": {
+          "connect": 88,
+          "handshake": 9
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 14,
+          "accepted_slots": 14,
+          "deferrals": 19,
+          "abandons": 2,
+          "tail_stops": 3,
+          "rotations": 0,
+          "learned_peers": 8,
+          "epochs": [
+            [
+              14,
+              4723821
+            ],
+            [
+              14,
+              5632918
+            ],
+            [
+              14,
+              6136264
+            ],
+            [
+              14,
+              6377296
+            ],
+            [
+              14,
+              6332767
+            ],
+            [
+              14,
+              5717950
+            ],
+            [
+              14,
+              6674002
+            ],
+            [
+              14,
+              7035499
+            ],
+            [
+              14,
+              6991595
+            ],
+            [
+              14,
+              6941583
+            ],
+            [
+              14,
+              7484574
+            ],
+            [
+              14,
+              7419707
+            ],
+            [
+              14,
+              7518841
+            ],
+            [
+              14,
+              7470501
+            ],
+            [
+              14,
+              7440186
+            ],
+            [
+              14,
+              6012660
+            ],
+            [
+              14,
+              4769343
+            ],
+            [
+              14,
+              4603790
+            ],
+            [
+              14,
+              5554106
+            ],
+            [
+              14,
+              5983451
+            ],
+            [
+              14,
+              8006189
+            ],
+            [
+              14,
+              7422877
+            ],
+            [
+              14,
+              8539908
+            ],
+            [
+              14,
+              9738425
+            ],
+            [
+              14,
+              8758098
+            ],
+            [
+              14,
+              9226530
+            ],
+            [
+              14,
+              8898957
+            ],
+            [
+              14,
+              9486096
+            ],
+            [
+              14,
+              8757435
+            ],
+            [
+              14,
+              9904529
+            ],
+            [
+              14,
+              7671451
+            ],
+            [
+              14,
+              7994108
+            ],
+            [
+              14,
+              7457085
+            ],
+            [
+              14,
+              7517559
+            ],
+            [
+              14,
+              7976826
+            ],
+            [
+              14,
+              7860683
+            ],
+            [
+              14,
+              7607341
+            ],
+            [
+              14,
+              8188914
+            ],
+            [
+              14,
+              8748605
+            ],
+            [
+              14,
+              8820452
+            ],
+            [
+              14,
+              7477625
+            ],
+            [
+              14,
+              7309543
+            ],
+            [
+              14,
+              9055958
+            ],
+            [
+              14,
+              9318413
+            ],
+            [
+              14,
+              9938978
+            ],
+            [
+              14,
+              9164060
+            ],
+            [
+              14,
+              9123850
+            ],
+            [
+              14,
+              8845640
+            ],
+            [
+              14,
+              8775580
+            ],
+            [
+              14,
+              9188326
+            ],
+            [
+              14,
+              8934426
+            ],
+            [
+              14,
+              9950594
+            ],
+            [
+              14,
+              9969221
+            ],
+            [
+              14,
+              9748714
+            ],
+            [
+              14,
+              9109112
+            ],
+            [
+              14,
+              9055482
+            ],
+            [
+              14,
+              12496855
+            ],
+            [
+              14,
+              18117284
+            ],
+            [
+              14,
+              20277849
+            ],
+            [
+              14,
+              20262834
+            ],
+            [
+              14,
+              18328921
+            ],
+            [
+              14,
+              18874731
+            ],
+            [
+              14,
+              19366764
+            ],
+            [
+              14,
+              11715418
+            ]
+          ],
+          "median_window": 64
+        },
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "announce_peer <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 42425,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "round": 0,
+      "torrent": "kali-linux-2026.3-installer-netinst-amd64.iso.torrent",
+      "policy": "learned",
+      "position": 0,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 30.646,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 30.141827781000757,
+        "elapsed_seconds": 30.141827781000757,
+        "cpu_seconds": 13.439325567000001,
+        "verified_bytes": 746586112,
+        "payload_received_bytes": 746602496,
+        "wasted_payload_bytes": 16384,
+        "wire_sent_bytes": 803714,
+        "wire_received_bytes": 747204745,
+        "protocol_overhead_bytes": 1405963,
+        "uploaded_bytes": 0,
+        "connections": 73,
+        "peer_failures": 56,
+        "peer_retries": 4,
+        "hash_failures": 0,
+        "peers_banned": 0,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 4,
+        "tracker_failures": 0,
+        "dht_requests": 43,
+        "dht_failures": 13,
+        "dht_peers": 134,
+        "pex_peers": 0,
+        "policy_seconds": 0.001397203996020835,
+        "peer_failure_phases": {
+          "handshake": 2,
+          "connect": 53,
+          "unchoke": 1
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 14,
+          "accepted_slots": 14,
+          "deferrals": 0,
+          "abandons": 1,
+          "tail_stops": 5,
+          "rotations": 0,
+          "learned_peers": 13,
+          "epochs": [
+            [
+              8,
+              12658719
+            ],
+            [
+              14,
+              16219575
+            ],
+            [
+              14,
+              18662187
+            ],
+            [
+              14,
+              18104663
+            ],
+            [
+              14,
+              23994318
+            ],
+            [
+              14,
+              27044747
+            ],
+            [
+              14,
+              22427218
+            ],
+            [
+              14,
+              28610812
+            ],
+            [
+              14,
+              33080137
+            ],
+            [
+              14,
+              33059077
+            ],
+            [
+              14,
+              32804957
+            ],
+            [
+              14,
+              33812340
+            ],
+            [
+              14,
+              33996560
+            ],
+            [
+              14,
+              37303564
+            ]
+          ],
+          "median_window": 64
+        },
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 45559,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "round": 0,
+      "torrent": "kali-linux-2026.3-installer-netinst-amd64.iso.torrent",
+      "policy": "neural",
+      "position": 1,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 25.781,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 25.262663753997913,
+        "elapsed_seconds": 25.262663753997913,
+        "cpu_seconds": 18.023964215000003,
+        "verified_bytes": 746586112,
+        "payload_received_bytes": 746586112,
+        "wasted_payload_bytes": 0,
+        "wire_sent_bytes": 806956,
+        "wire_received_bytes": 747194088,
+        "protocol_overhead_bytes": 1414932,
+        "uploaded_bytes": 0,
+        "connections": 99,
+        "peer_failures": 80,
+        "peer_retries": 0,
+        "hash_failures": 0,
+        "peers_banned": 1,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 4,
+        "tracker_failures": 0,
+        "dht_requests": 43,
+        "dht_failures": 13,
+        "dht_peers": 133,
+        "pex_peers": 1,
+        "policy_seconds": 0.002173287997720763,
+        "peer_failure_phases": {
+          "connect": 70,
+          "unchoke": 2,
+          "handshake": 6,
+          "piece": 2
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 16,
+          "accepted_slots": 16,
+          "deferrals": 0,
+          "abandons": 0,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "evictions": 6,
+          "tail_stops": 13,
+          "rotations": 7,
+          "learned_peers": 19,
+          "net_updates": 1032,
+          "window_updates": 505,
+          "hazard_updates": 1032,
+          "net_ema_log_error": 0.6546,
+          "connect_timeout_s": 2.0,
+          "epochs": [
+            [
+              10,
+              4579829
+            ],
+            [
+              15,
+              15604594
+            ],
+            [
+              16,
+              18208854
+            ],
+            [
+              16,
+              13673318
+            ],
+            [
+              16,
+              21421317
+            ],
+            [
+              16,
+              22509748
+            ],
+            [
+              16,
+              14281744
+            ],
+            [
+              16,
+              20859603
+            ],
+            [
+              16,
+              38031442
+            ],
+            [
+              16,
+              35840287
+            ],
+            [
+              16,
+              34536757
+            ],
+            [
+              16,
+              29613246
+            ],
+            [
+              16,
+              39740712
+            ],
+            [
+              16,
+              39513526
+            ],
+            [
+              16,
+              38952524
+            ],
+            [
+              16,
+              39102526
+            ],
+            [
+              16,
+              39629266
+            ],
+            [
+              16,
+              44115067
+            ],
+            [
+              16,
+              44648033
+            ],
+            [
+              16,
+              41970006
+            ],
+            [
+              16,
+              33773146
+            ],
+            [
+              16,
+              38897928
+            ],
+            [
+              16,
+              42747792
+            ],
+            [
+              16,
+              30788721
+            ]
+          ],
+          "median_window": 31
+        },
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 39355,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "round": 1,
+      "torrent": "debian-13.8.0-amd64-netinst.iso.torrent",
+      "policy": "learned",
+      "position": 0,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 118.117,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 117.96161430199936,
+        "elapsed_seconds": 117.96161430199936,
+        "cpu_seconds": 13.746595275,
+        "verified_bytes": 794820608,
+        "payload_received_bytes": 794820608,
+        "wasted_payload_bytes": 0,
+        "wire_sent_bytes": 853767,
+        "wire_received_bytes": 795453456,
+        "protocol_overhead_bytes": 1486615,
+        "uploaded_bytes": 0,
+        "connections": 83,
+        "peer_failures": 72,
+        "peer_retries": 47,
+        "hash_failures": 0,
+        "peers_banned": 0,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 2,
+        "tracker_failures": 2,
+        "dht_requests": 43,
+        "dht_failures": 19,
+        "dht_peers": 200,
+        "pex_peers": 0,
+        "policy_seconds": 0.00027961500381934457,
+        "peer_failure_phases": {
+          "connect": 54,
+          "handshake": 18
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 14,
+          "accepted_slots": 14,
+          "deferrals": 0,
+          "abandons": 0,
+          "tail_stops": 1,
+          "rotations": 0,
+          "learned_peers": 3,
+          "epochs": [
+            [
+              8,
+              6283040
+            ],
+            [
+              14,
+              7061774
+            ],
+            [
+              14,
+              7805785
+            ],
+            [
+              14,
+              7516837
+            ],
+            [
+              14,
+              7048203
+            ],
+            [
+              14,
+              8723079
+            ],
+            [
+              14,
+              8667578
+            ],
+            [
+              14,
+              7721061
+            ],
+            [
+              14,
+              8768886
+            ],
+            [
+              14,
+              8793178
+            ],
+            [
+              14,
+              8886097
+            ],
+            [
+              14,
+              8899066
+            ],
+            [
+              14,
+              8491210
+            ],
+            [
+              14,
+              8626000
+            ],
+            [
+              14,
+              8365093
+            ],
+            [
+              14,
+              8656120
+            ],
+            [
+              14,
+              8620864
+            ],
+            [
+              14,
+              8664281
+            ],
+            [
+              14,
+              8978320
+            ],
+            [
+              14,
+              8749304
+            ],
+            [
+              14,
+              8741321
+            ],
+            [
+              14,
+              8656725
+            ],
+            [
+              14,
+              8439742
+            ],
+            [
+              14,
+              8837890
+            ],
+            [
+              14,
+              8377110
+            ],
+            [
+              14,
+              8888009
+            ],
+            [
+              14,
+              8669023
+            ],
+            [
+              14,
+              8498056
+            ],
+            [
+              14,
+              8879177
+            ],
+            [
+              14,
+              8903072
+            ],
+            [
+              14,
+              8831053
+            ],
+            [
+              14,
+              8852246
+            ],
+            [
+              14,
+              7833725
+            ],
+            [
+              14,
+              9043700
+            ],
+            [
+              14,
+              8814364
+            ],
+            [
+              14,
+              8757023
+            ],
+            [
+              14,
+              8560111
+            ],
+            [
+              14,
+              9288549
+            ],
+            [
+              14,
+              9434279
+            ],
+            [
+              14,
+              9414724
+            ],
+            [
+              14,
+              9330606
+            ],
+            [
+              14,
+              9274392
+            ],
+            [
+              14,
+              9262746
+            ],
+            [
+              14,
+              9428190
+            ],
+            [
+              14,
+              9356628
+            ]
+          ],
+          "median_window": 64
+        },
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 43363,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "round": 1,
+      "torrent": "debian-13.8.0-amd64-netinst.iso.torrent",
+      "policy": "neural",
+      "position": 1,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 47.38,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 47.21778001399798,
+        "elapsed_seconds": 47.21778001399798,
+        "cpu_seconds": 19.075354572,
+        "verified_bytes": 794820608,
+        "payload_received_bytes": 794869760,
+        "wasted_payload_bytes": 49152,
+        "wire_sent_bytes": 859202,
+        "wire_received_bytes": 795515591,
+        "protocol_overhead_bytes": 1505033,
+        "uploaded_bytes": 0,
+        "connections": 117,
+        "peer_failures": 98,
+        "peer_retries": 0,
+        "hash_failures": 0,
+        "peers_banned": 0,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 1,
+        "tracker_failures": 1,
+        "dht_requests": 43,
+        "dht_failures": 17,
+        "dht_peers": 200,
+        "pex_peers": 0,
+        "policy_seconds": 0.02312790798896458,
+        "peer_failure_phases": {
+          "handshake": 15,
+          "connect": 79,
+          "unchoke": 2,
+          "piece": 2
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 16,
+          "accepted_slots": 16,
+          "deferrals": 36,
+          "abandons": 0,
+          "explorer_cuts": 0,
+          "tail_stalls": 1,
+          "evictions": 2,
+          "tail_stops": 14,
+          "rotations": 3,
+          "learned_peers": 17,
+          "net_updates": 906,
+          "window_updates": 408,
+          "hazard_updates": 906,
+          "net_ema_log_error": 0.2867,
+          "connect_timeout_s": 2.15,
+          "epochs": [
+            [
+              10,
+              138864
+            ],
+            [
+              15,
+              154984
+            ],
+            [
+              16,
+              808143
+            ],
+            [
+              16,
+              6646507
+            ],
+            [
+              16,
+              6763594
+            ],
+            [
+              16,
+              4801918
+            ],
+            [
+              16,
+              3959937
+            ],
+            [
+              16,
+              2171615
+            ],
+            [
+              16,
+              1482760
+            ],
+            [
+              16,
+              2591451
+            ],
+            [
+              16,
+              12447636
+            ],
+            [
+              16,
+              11866235
+            ],
+            [
+              16,
+              11603611
+            ],
+            [
+              16,
+              11765869
+            ],
+            [
+              16,
+              11493031
+            ],
+            [
+              16,
+              12170322
+            ],
+            [
+              16,
+              13899112
+            ],
+            [
+              16,
+              26348130
+            ],
+            [
+              16,
+              27395158
+            ],
+            [
+              16,
+              29060798
+            ],
+            [
+              16,
+              24566291
+            ],
+            [
+              16,
+              21691262
+            ],
+            [
+              16,
+              31512534
+            ],
+            [
+              16,
+              32402838
+            ],
+            [
+              16,
+              29636391
+            ],
+            [
+              16,
+              38275167
+            ],
+            [
+              16,
+              34043172
+            ],
+            [
+              16,
+              45397494
+            ],
+            [
+              16,
+              45053137
+            ],
+            [
+              16,
+              45476520
+            ],
+            [
+              16,
+              46133174
+            ],
+            [
+              16,
+              46152805
+            ],
+            [
+              16,
+              50723792
+            ],
+            [
+              16,
+              48809901
+            ],
+            [
+              16,
+              37255781
+            ],
+            [
+              16,
+              17640751
+            ]
+          ],
+          "median_window": 22
+        },
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 41023,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "round": 1,
+      "torrent": "archlinux-2026.11.01-x86_64.iso.torrent",
+      "policy": "learned",
+      "position": 0,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 198.167,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 198.0206302530023,
+        "elapsed_seconds": 198.0206302530023,
+        "cpu_seconds": 17.040249559,
+        "verified_bytes": 1317568512,
+        "payload_received_bytes": 1317617664,
+        "wasted_payload_bytes": 49152,
+        "wire_sent_bytes": 1391736,
+        "wire_received_bytes": 1318668073,
+        "protocol_overhead_bytes": 2442145,
+        "uploaded_bytes": 0,
+        "connections": 117,
+        "peer_failures": 107,
+        "peer_retries": 68,
+        "hash_failures": 0,
+        "peers_banned": 0,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_requests": 43,
+        "dht_failures": 11,
+        "dht_peers": 200,
+        "pex_peers": 0,
+        "policy_seconds": 0.0008878549961082172,
+        "peer_failure_phases": {
+          "connect": 104,
+          "handshake": 3
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 14,
+          "accepted_slots": 14,
+          "deferrals": 7,
+          "abandons": 1,
+          "tail_stops": 1,
+          "rotations": 0,
+          "learned_peers": 4,
+          "epochs": [
+            [
+              14,
+              5164670
+            ],
+            [
+              14,
+              5308822
+            ],
+            [
+              14,
+              5768628
+            ],
+            [
+              14,
+              4650503
+            ],
+            [
+              14,
+              5042343
+            ],
+            [
+              14,
+              10014515
+            ],
+            [
+              14,
+              8992810
+            ],
+            [
+              14,
+              7995970
+            ],
+            [
+              14,
+              9328112
+            ],
+            [
+              14,
+              9286614
+            ],
+            [
+              14,
+              8142509
+            ],
+            [
+              14,
+              7479850
+            ],
+            [
+              14,
+              7803517
+            ],
+            [
+              14,
+              8634151
+            ],
+            [
+              14,
+              7919539
+            ],
+            [
+              14,
+              7586770
+            ],
+            [
+              14,
+              7780030
+            ],
+            [
+              14,
+              8148466
+            ],
+            [
+              14,
+              8055585
+            ],
+            [
+              14,
+              7765201
+            ],
+            [
+              14,
+              7329793
+            ],
+            [
+              14,
+              9002861
+            ],
+            [
+              14,
+              7556109
+            ],
+            [
+              14,
+              7469328
+            ],
+            [
+              14,
+              7546819
+            ],
+            [
+              14,
+              7438175
+            ],
+            [
+              14,
+              8619238
+            ],
+            [
+              14,
+              7290625
+            ],
+            [
+              14,
+              8130549
+            ],
+            [
+              14,
+              7806975
+            ],
+            [
+              14,
+              6692569
+            ],
+            [
+              14,
+              7576688
+            ],
+            [
+              14,
+              6479422
+            ],
+            [
+              14,
+              6760153
+            ],
+            [
+              14,
+              7680716
+            ],
+            [
+              14,
+              7880615
+            ],
+            [
+              14,
+              6910300
+            ],
+            [
+              14,
+              7636304
+            ],
+            [
+              14,
+              8232905
+            ],
+            [
+              14,
+              7590042
+            ],
+            [
+              14,
+              8119143
+            ],
+            [
+              14,
+              7386451
+            ],
+            [
+              14,
+              7298712
+            ],
+            [
+              14,
+              7737746
+            ],
+            [
+              14,
+              7404535
+            ],
+            [
+              14,
+              7683556
+            ],
+            [
+              14,
+              8368399
+            ],
+            [
+              14,
+              8461053
+            ],
+            [
+              14,
+              7893735
+            ],
+            [
+              14,
+              7263731
+            ],
+            [
+              14,
+              7471117
+            ],
+            [
+              14,
+              7783779
+            ],
+            [
+              14,
+              8612146
+            ],
+            [
+              14,
+              7585579
+            ],
+            [
+              14,
+              7131303
+            ],
+            [
+              14,
+              7253453
+            ],
+            [
+              14,
+              8129506
+            ],
+            [
+              14,
+              8216085
+            ],
+            [
+              14,
+              6716911
+            ],
+            [
+              14,
+              7107924
+            ],
+            [
+              14,
+              6744614
+            ],
+            [
+              14,
+              7766451
+            ],
+            [
+              14,
+              8594686
+            ],
+            [
+              14,
+              6816762
+            ]
+          ],
+          "median_window": 64
+        },
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 46557,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "round": 1,
+      "torrent": "archlinux-2026.11.01-x86_64.iso.torrent",
+      "policy": "neural",
+      "position": 1,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 50.719,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 50.60025112299991,
+        "elapsed_seconds": 50.60025112299991,
+        "cpu_seconds": 16.068571131,
+        "verified_bytes": 1317568512,
+        "payload_received_bytes": 1318109184,
+        "wasted_payload_bytes": 540672,
+        "wire_sent_bytes": 1410349,
+        "wire_received_bytes": 1319169598,
+        "protocol_overhead_bytes": 2470763,
+        "uploaded_bytes": 0,
+        "connections": 156,
+        "peer_failures": 130,
+        "peer_retries": 0,
+        "hash_failures": 0,
+        "peers_banned": 0,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_requests": 43,
+        "dht_failures": 12,
+        "dht_peers": 200,
+        "pex_peers": 0,
+        "policy_seconds": 0.030462813971098512,
+        "peer_failure_phases": {
+          "connect": 125,
+          "handshake": 4,
+          "unchoke": 1
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 16,
+          "accepted_slots": 16,
+          "deferrals": 82,
+          "abandons": 8,
+          "explorer_cuts": 5,
+          "tail_stalls": 0,
+          "evictions": 3,
+          "tail_stops": 10,
+          "rotations": 5,
+          "learned_peers": 21,
+          "net_updates": 1087,
+          "window_updates": 734,
+          "hazard_updates": 1087,
+          "net_ema_log_error": 0.5106,
+          "connect_timeout_s": 2.0,
+          "epochs": [
+            [
+              10,
+              41215
+            ],
+            [
+              15,
+              116270
+            ],
+            [
+              16,
+              96880
+            ],
+            [
+              15,
+              298151
+            ],
+            [
+              15,
+              299680
+            ],
+            [
+              16,
+              334252
+            ],
+            [
+              16,
+              3626921
+            ],
+            [
+              16,
+              6971944
+            ],
+            [
+              16,
+              7372023
+            ],
+            [
+              16,
+              9501394
+            ],
+            [
+              16,
+              14678522
+            ],
+            [
+              16,
+              18765717
+            ],
+            [
+              16,
+              18763163
+            ],
+            [
+              16,
+              21438286
+            ],
+            [
+              16,
+              17296226
+            ],
+            [
+              16,
+              18985865
+            ],
+            [
+              16,
+              24581974
+            ],
+            [
+              16,
+              27393702
+            ],
+            [
+              16,
+              25251197
+            ],
+            [
+              16,
+              28576987
+            ],
+            [
+              16,
+              27639527
+            ],
+            [
+              16,
+              33249814
+            ],
+            [
+              16,
+              35205418
+            ],
+            [
+              16,
+              40761020
+            ],
+            [
+              16,
+              38663305
+            ],
+            [
+              16,
+              40530356
+            ],
+            [
+              16,
+              38543529
+            ],
+            [
+              16,
+              43909603
+            ],
+            [
+              16,
+              42676643
+            ],
+            [
+              16,
+              46651345
+            ],
+            [
+              16,
+              49361754
+            ],
+            [
+              16,
+              50573782
+            ],
+            [
+              16,
+              54327093
+            ],
+            [
+              16,
+              67494027
+            ],
+            [
+              16,
+              73493439
+            ],
+            [
+              16,
+              48379979
+            ],
+            [
+              16,
+              48469307
+            ],
+            [
+              16,
+              45350441
+            ],
+            [
+              16,
+              36682674
+            ],
+            [
+              16,
+              46257450
+            ],
+            [
+              16,
+              55471033
+            ],
+            [
+              16,
+              44759727
+            ],
+            [
+              16,
+              45202637
+            ]
+          ],
+          "median_window": 120
+        },
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 35039,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "round": 1,
+      "torrent": "kali-linux-2026.3-installer-netinst-amd64.iso.torrent",
+      "policy": "neural",
+      "position": 0,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 34.081,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 33.5538452710025,
+        "elapsed_seconds": 33.5538452710025,
+        "cpu_seconds": 14.419753276,
+        "verified_bytes": 746586112,
+        "payload_received_bytes": 746766336,
+        "wasted_payload_bytes": 180224,
+        "wire_sent_bytes": 809350,
+        "wire_received_bytes": 747379358,
+        "protocol_overhead_bytes": 1422372,
+        "uploaded_bytes": 0,
+        "connections": 70,
+        "peer_failures": 45,
+        "peer_retries": 0,
+        "hash_failures": 0,
+        "peers_banned": 0,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 4,
+        "tracker_failures": 0,
+        "dht_requests": 42,
+        "dht_failures": 12,
+        "dht_peers": 140,
+        "pex_peers": 0,
+        "policy_seconds": 0.058343023985798936,
+        "peer_failure_phases": {
+          "handshake": 4,
+          "connect": 34,
+          "piece": 2,
+          "unchoke": 5
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 16,
+          "accepted_slots": 16,
+          "deferrals": 108,
+          "abandons": 2,
+          "explorer_cuts": 1,
+          "tail_stalls": 1,
+          "evictions": 6,
+          "tail_stops": 13,
+          "rotations": 6,
+          "learned_peers": 23,
+          "net_updates": 1030,
+          "window_updates": 619,
+          "hazard_updates": 1032,
+          "net_ema_log_error": 0.8252,
+          "connect_timeout_s": 2.0,
+          "epochs": [
+            [
+              10,
+              6398753
+            ],
+            [
+              15,
+              8830362
+            ],
+            [
+              16,
+              4767130
+            ],
+            [
+              15,
+              3472921
+            ],
+            [
+              15,
+              11311248
+            ],
+            [
+              16,
+              10563252
+            ],
+            [
+              15,
+              7889777
+            ],
+            [
+              15,
+              5597337
+            ],
+            [
+              16,
+              6093219
+            ],
+            [
+              15,
+              9677729
+            ],
+            [
+              15,
+              21382767
+            ],
+            [
+              16,
+              30094221
+            ],
+            [
+              16,
+              22036851
+            ],
+            [
+              16,
+              15941952
+            ],
+            [
+              16,
+              13646949
+            ],
+            [
+              16,
+              18628141
+            ],
+            [
+              16,
+              26078567
+            ],
+            [
+              16,
+              40502168
+            ],
+            [
+              16,
+              40422443
+            ],
+            [
+              16,
+              42462611
+            ],
+            [
+              16,
+              40775484
+            ],
+            [
+              16,
+              36942635
+            ],
+            [
+              16,
+              39709649
+            ],
+            [
+              16,
+              28589160
+            ],
+            [
+              16,
+              26947680
+            ],
+            [
+              16,
+              24751299
+            ],
+            [
+              16,
+              15292626
+            ],
+            [
+              16,
+              13776322
+            ],
+            [
+              16,
+              25515409
+            ],
+            [
+              16,
+              48429288
+            ],
+            [
+              16,
+              44632255
+            ],
+            [
+              16,
+              42654960
+            ]
+          ],
+          "median_window": 16
+        },
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 42783,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "round": 1,
+      "torrent": "kali-linux-2026.3-installer-netinst-amd64.iso.torrent",
+      "policy": "learned",
+      "position": 1,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 81.323,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 80.84435415499684,
+        "elapsed_seconds": 80.84435415499684,
+        "cpu_seconds": 12.206102479,
+        "verified_bytes": 746586112,
+        "payload_received_bytes": 746602496,
+        "wasted_payload_bytes": 16384,
+        "wire_sent_bytes": 807379,
+        "wire_received_bytes": 747205888,
+        "protocol_overhead_bytes": 1410771,
+        "uploaded_bytes": 0,
+        "connections": 217,
+        "peer_failures": 200,
+        "peer_retries": 132,
+        "hash_failures": 0,
+        "peers_banned": 0,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 4,
+        "tracker_failures": 0,
+        "dht_requests": 43,
+        "dht_failures": 12,
+        "dht_peers": 142,
+        "pex_peers": 0,
+        "policy_seconds": 0.000935507003305247,
+        "peer_failure_phases": {
+          "connect": 181,
+          "handshake": 16,
+          "unchoke": 1,
+          "piece": 2
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 14,
+          "accepted_slots": 14,
+          "deferrals": 0,
+          "abandons": 1,
+          "tail_stops": 5,
+          "rotations": 0,
+          "learned_peers": 12,
+          "epochs": [
+            [
+              8,
+              43676
+            ],
+            [
+              14,
+              647392
+            ],
+            [
+              14,
+              1455339
+            ],
+            [
+              14,
+              2579922
+            ],
+            [
+              14,
+              2030846
+            ],
+            [
+              14,
+              1834900
+            ],
+            [
+              14,
+              2992629
+            ],
+            [
+              14,
+              10558005
+            ],
+            [
+              14,
+              8862447
+            ],
+            [
+              14,
+              11400804
+            ],
+            [
+              14,
+              11835879
+            ],
+            [
+              14,
+              11065401
+            ],
+            [
+              14,
+              12112981
+            ],
+            [
+              14,
+              10769374
+            ],
+            [
+              14,
+              9361307
+            ],
+            [
+              14,
+              9901664
+            ],
+            [
+              14,
+              9009506
+            ],
+            [
+              14,
+              10510048
+            ],
+            [
+              14,
+              9595049
+            ],
+            [
+              14,
+              10649410
+            ],
+            [
+              14,
+              10354356
+            ],
+            [
+              14,
+              9772270
+            ],
+            [
+              14,
+              10421060
+            ],
+            [
+              14,
+              11303682
+            ],
+            [
+              14,
+              7570141
+            ],
+            [
+              14,
+              7298512
+            ],
+            [
+              14,
+              7143783
+            ],
+            [
+              14,
+              6800884
+            ],
+            [
+              14,
+              6680405
+            ],
+            [
+              14,
+              6957514
+            ],
+            [
+              14,
+              8341877
+            ],
+            [
+              14,
+              9716293
+            ],
+            [
+              14,
+              13889158
+            ],
+            [
+              14,
+              17168209
+            ],
+            [
+              14,
+              17197034
+            ],
+            [
+              14,
+              16684796
+            ],
+            [
+              14,
+              17750278
+            ],
+            [
+              14,
+              25329348
+            ],
+            [
+              14,
+              12976360
+            ]
+          ],
+          "median_window": 64
+        },
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 45159,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "round": 2,
+      "torrent": "debian-13.8.0-amd64-netinst.iso.torrent",
+      "policy": "neural",
+      "position": 0,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 48.951,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 48.8378600319993,
+        "elapsed_seconds": 48.8378600319993,
+        "cpu_seconds": 15.983581004,
+        "verified_bytes": 794820608,
+        "payload_received_bytes": 794853376,
+        "wasted_payload_bytes": 32768,
+        "wire_sent_bytes": 859860,
+        "wire_received_bytes": 795500002,
+        "protocol_overhead_bytes": 1506486,
+        "uploaded_bytes": 0,
+        "connections": 112,
+        "peer_failures": 94,
+        "peer_retries": 0,
+        "hash_failures": 0,
+        "peers_banned": 0,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 1,
+        "tracker_failures": 1,
+        "dht_requests": 43,
+        "dht_failures": 17,
+        "dht_peers": 200,
+        "pex_peers": 0,
+        "policy_seconds": 0.03023369600850856,
+        "peer_failure_phases": {
+          "handshake": 13,
+          "connect": 75,
+          "unchoke": 4,
+          "piece": 2
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 16,
+          "accepted_slots": 16,
+          "deferrals": 66,
+          "abandons": 2,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "evictions": 0,
+          "tail_stops": 12,
+          "rotations": 0,
+          "learned_peers": 13,
+          "net_updates": 827,
+          "window_updates": 420,
+          "hazard_updates": 828,
+          "net_ema_log_error": 0.6103,
+          "connect_timeout_s": 2.0,
+          "epochs": [
+            [
+              10,
+              348857
+            ],
+            [
+              15,
+              334084
+            ],
+            [
+              10,
+              317721
+            ],
+            [
+              10,
+              309939
+            ],
+            [
+              15,
+              974771
+            ],
+            [
+              16,
+              5529881
+            ],
+            [
+              16,
+              6478909
+            ],
+            [
+              16,
+              4819641
+            ],
+            [
+              16,
+              5929004
+            ],
+            [
+              16,
+              9489272
+            ],
+            [
+              16,
+              8876147
+            ],
+            [
+              16,
+              4472377
+            ],
+            [
+              16,
+              3850196
+            ],
+            [
+              16,
+              5152222
+            ],
+            [
+              16,
+              25490228
+            ],
+            [
+              16,
+              27751762
+            ],
+            [
+              16,
+              28920752
+            ],
+            [
+              16,
+              31371489
+            ],
+            [
+              16,
+              30670465
+            ],
+            [
+              16,
+              29813686
+            ],
+            [
+              16,
+              30242946
+            ],
+            [
+              16,
+              28687440
+            ],
+            [
+              16,
+              27959400
+            ],
+            [
+              16,
+              30789083
+            ],
+            [
+              16,
+              31090516
+            ],
+            [
+              16,
+              28637319
+            ],
+            [
+              16,
+              30210307
+            ],
+            [
+              16,
+              33650752
+            ],
+            [
+              16,
+              31454216
+            ],
+            [
+              16,
+              32897340
+            ],
+            [
+              16,
+              31173463
+            ],
+            [
+              16,
+              31708872
+            ],
+            [
+              16,
+              40775382
+            ],
+            [
+              16,
+              33060077
+            ],
+            [
+              16,
+              37652238
+            ],
+            [
+              16,
+              35910912
+            ],
+            [
+              16,
+              37125794
+            ]
+          ],
+          "median_window": 32
+        },
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 35883,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "round": 2,
+      "torrent": "debian-13.8.0-amd64-netinst.iso.torrent",
+      "policy": "learned",
+      "position": 1,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 88.467,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 88.35494165800264,
+        "elapsed_seconds": 88.35494165800264,
+        "cpu_seconds": 12.348193873,
+        "verified_bytes": 794820608,
+        "payload_received_bytes": 794869760,
+        "wasted_payload_bytes": 49152,
+        "wire_sent_bytes": 855991,
+        "wire_received_bytes": 795506257,
+        "protocol_overhead_bytes": 1492488,
+        "uploaded_bytes": 0,
+        "connections": 66,
+        "peer_failures": 50,
+        "peer_retries": 35,
+        "hash_failures": 0,
+        "peers_banned": 0,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 2,
+        "tracker_failures": 2,
+        "dht_requests": 43,
+        "dht_failures": 20,
+        "dht_peers": 200,
+        "pex_peers": 0,
+        "policy_seconds": 0.0006958349949854892,
+        "peer_failure_phases": {
+          "handshake": 12,
+          "connect": 37,
+          "piece": 1
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 14,
+          "accepted_slots": 14,
+          "deferrals": 0,
+          "abandons": 0,
+          "tail_stops": 3,
+          "rotations": 0,
+          "learned_peers": 6,
+          "epochs": [
+            [
+              8,
+              4826456
+            ],
+            [
+              14,
+              9860340
+            ],
+            [
+              14,
+              7765444
+            ],
+            [
+              14,
+              9560477
+            ],
+            [
+              14,
+              9150347
+            ],
+            [
+              14,
+              9929008
+            ],
+            [
+              14,
+              10769872
+            ],
+            [
+              14,
+              10723136
+            ],
+            [
+              14,
+              11567661
+            ],
+            [
+              14,
+              13057557
+            ],
+            [
+              14,
+              11756248
+            ],
+            [
+              14,
+              12484766
+            ],
+            [
+              14,
+              12028238
+            ],
+            [
+              14,
+              11804493
+            ],
+            [
+              14,
+              8543320
+            ],
+            [
+              14,
+              9832355
+            ],
+            [
+              14,
+              10163481
+            ],
+            [
+              14,
+              9730756
+            ],
+            [
+              14,
+              10152475
+            ],
+            [
+              14,
+              9916802
+            ],
+            [
+              14,
+              10301435
+            ],
+            [
+              14,
+              9023578
+            ],
+            [
+              14,
+              9029258
+            ],
+            [
+              14,
+              9165601
+            ],
+            [
+              14,
+              8634889
+            ],
+            [
+              14,
+              8773598
+            ],
+            [
+              14,
+              9988929
+            ],
+            [
+              14,
+              12050318
+            ],
+            [
+              14,
+              10182515
+            ],
+            [
+              14,
+              12147566
+            ],
+            [
+              14,
+              11867611
+            ],
+            [
+              14,
+              12354989
+            ],
+            [
+              14,
+              11596036
+            ],
+            [
+              14,
+              11612355
+            ],
+            [
+              14,
+              12694301
+            ],
+            [
+              14,
+              12480334
+            ],
+            [
+              14,
+              11334817
+            ],
+            [
+              14,
+              8784755
+            ]
+          ],
+          "median_window": 64
+        },
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 36351,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "round": 2,
+      "torrent": "archlinux-2026.11.01-x86_64.iso.torrent",
+      "policy": "learned",
+      "position": 0,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 150.186,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 150.07244608100154,
+        "elapsed_seconds": 150.07244608100154,
+        "cpu_seconds": 15.183436046999999,
+        "verified_bytes": 1317568512,
+        "payload_received_bytes": 1317568512,
+        "wasted_payload_bytes": 0,
+        "wire_sent_bytes": 1391940,
+        "wire_received_bytes": 1318620334,
+        "protocol_overhead_bytes": 2443762,
+        "uploaded_bytes": 0,
+        "connections": 96,
+        "peer_failures": 80,
+        "peer_retries": 53,
+        "hash_failures": 0,
+        "peers_banned": 1,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_requests": 43,
+        "dht_failures": 6,
+        "dht_peers": 200,
+        "pex_peers": 0,
+        "policy_seconds": 0.0007993099970917683,
+        "peer_failure_phases": {
+          "connect": 75,
+          "unchoke": 1,
+          "handshake": 4
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 14,
+          "accepted_slots": 14,
+          "deferrals": 0,
+          "abandons": 0,
+          "tail_stops": 2,
+          "rotations": 0,
+          "learned_peers": 9,
+          "epochs": [
+            [
+              14,
+              2783795
+            ],
+            [
+              14,
+              2131126
+            ],
+            [
+              14,
+              1571940
+            ],
+            [
+              14,
+              1709127
+            ],
+            [
+              14,
+              1526912
+            ],
+            [
+              14,
+              1565178
+            ],
+            [
+              14,
+              1020251
+            ],
+            [
+              14,
+              1363494
+            ],
+            [
+              14,
+              1564595
+            ],
+            [
+              14,
+              1618266
+            ],
+            [
+              14,
+              2097578
+            ],
+            [
+              14,
+              1999936
+            ],
+            [
+              14,
+              2096660
+            ],
+            [
+              14,
+              1596287
+            ],
+            [
+              14,
+              2192107
+            ],
+            [
+              14,
+              1679928
+            ],
+            [
+              14,
+              1906131
+            ],
+            [
+              14,
+              1657501
+            ],
+            [
+              14,
+              1576231
+            ],
+            [
+              14,
+              2291946
+            ],
+            [
+              14,
+              1677388
+            ],
+            [
+              14,
+              1710555
+            ],
+            [
+              14,
+              1614333
+            ],
+            [
+              14,
+              1832238
+            ],
+            [
+              14,
+              1507726
+            ],
+            [
+              14,
+              1424752
+            ],
+            [
+              14,
+              2309494
+            ],
+            [
+              14,
+              2725401
+            ],
+            [
+              14,
+              2316144
+            ],
+            [
+              14,
+              2390593
+            ],
+            [
+              14,
+              2055044
+            ],
+            [
+              14,
+              2279054
+            ],
+            [
+              14,
+              2619140
+            ],
+            [
+              14,
+              3314938
+            ],
+            [
+              14,
+              2931807
+            ],
+            [
+              14,
+              3292078
+            ],
+            [
+              14,
+              10890076
+            ],
+            [
+              14,
+              10749460
+            ],
+            [
+              14,
+              10290182
+            ],
+            [
+              14,
+              10988892
+            ],
+            [
+              14,
+              10929234
+            ],
+            [
+              14,
+              10910444
+            ],
+            [
+              14,
+              11769867
+            ],
+            [
+              14,
+              21007126
+            ],
+            [
+              14,
+              22472547
+            ],
+            [
+              14,
+              21418374
+            ],
+            [
+              14,
+              22875461
+            ],
+            [
+              14,
+              21938279
+            ],
+            [
+              14,
+              21294860
+            ],
+            [
+              14,
+              24141090
+            ],
+            [
+              14,
+              23928061
+            ],
+            [
+              14,
+              22944925
+            ],
+            [
+              14,
+              24722038
+            ],
+            [
+              14,
+              23187307
+            ],
+            [
+              14,
+              24772738
+            ],
+            [
+              14,
+              24212461
+            ],
+            [
+              14,
+              23677875
+            ],
+            [
+              14,
+              25109858
+            ],
+            [
+              14,
+              26443723
+            ],
+            [
+              14,
+              26904781
+            ],
+            [
+              14,
+              28803620
+            ],
+            [
+              14,
+              31105382
+            ],
+            [
+              14,
+              27662349
+            ],
+            [
+              14,
+              16145127
+            ]
+          ],
+          "median_window": 64
+        },
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "announce_peer <address>: no reply within 2s",
+          "announce_peer <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 33855,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "round": 2,
+      "torrent": "archlinux-2026.11.01-x86_64.iso.torrent",
+      "policy": "neural",
+      "position": 1,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 51.284,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 51.16601463100233,
+        "elapsed_seconds": 51.16601463100233,
+        "cpu_seconds": 17.724687752999998,
+        "verified_bytes": 1317568512,
+        "payload_received_bytes": 1318535168,
+        "wasted_payload_bytes": 966656,
+        "wire_sent_bytes": 1412128,
+        "wire_received_bytes": 1319602543,
+        "protocol_overhead_bytes": 2479503,
+        "uploaded_bytes": 0,
+        "connections": 121,
+        "peer_failures": 95,
+        "peer_retries": 0,
+        "hash_failures": 0,
+        "peers_banned": 0,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_requests": 44,
+        "dht_failures": 11,
+        "dht_peers": 200,
+        "pex_peers": 0,
+        "policy_seconds": 0.022321994991216343,
+        "peer_failure_phases": {
+          "connect": 80,
+          "piece": 5,
+          "unchoke": 4,
+          "handshake": 6
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 16,
+          "accepted_slots": 16,
+          "deferrals": 49,
+          "abandons": 7,
+          "explorer_cuts": 4,
+          "tail_stalls": 0,
+          "evictions": 6,
+          "tail_stops": 12,
+          "rotations": 6,
+          "learned_peers": 24,
+          "net_updates": 1431,
+          "window_updates": 919,
+          "hazard_updates": 1432,
+          "net_ema_log_error": 0.4145,
+          "connect_timeout_s": 2.16,
+          "epochs": [
+            [
+              10,
+              2020169
+            ],
+            [
+              15,
+              9096813
+            ],
+            [
+              16,
+              8160988
+            ],
+            [
+              15,
+              4975897
+            ],
+            [
+              15,
+              6761480
+            ],
+            [
+              16,
+              7006102
+            ],
+            [
+              15,
+              17610886
+            ],
+            [
+              15,
+              30868954
+            ],
+            [
+              16,
+              24313777
+            ],
+            [
+              15,
+              30850473
+            ],
+            [
+              15,
+              40965706
+            ],
+            [
+              16,
+              34046110
+            ],
+            [
+              15,
+              22674227
+            ],
+            [
+              15,
+              18628342
+            ],
+            [
+              16,
+              26457078
+            ],
+            [
+              15,
+              41383659
+            ],
+            [
+              15,
+              41332248
+            ],
+            [
+              16,
+              21700218
+            ],
+            [
+              15,
+              28495965
+            ],
+            [
+              15,
+              17570566
+            ],
+            [
+              16,
+              14985094
+            ],
+            [
+              15,
+              26213709
+            ],
+            [
+              15,
+              18672584
+            ],
+            [
+              16,
+              37828700
+            ],
+            [
+              16,
+              42734543
+            ],
+            [
+              16,
+              30502589
+            ],
+            [
+              16,
+              32317314
+            ],
+            [
+              16,
+              19265922
+            ],
+            [
+              16,
+              24968147
+            ],
+            [
+              16,
+              29928205
+            ],
+            [
+              16,
+              17816490
+            ],
+            [
+              16,
+              18802179
+            ],
+            [
+              16,
+              28147550
+            ],
+            [
+              16,
+              42293822
+            ],
+            [
+              16,
+              27115438
+            ],
+            [
+              16,
+              24373128
+            ],
+            [
+              16,
+              16718523
+            ],
+            [
+              16,
+              33195472
+            ],
+            [
+              16,
+              39121842
+            ],
+            [
+              16,
+              34985451
+            ],
+            [
+              16,
+              42461183
+            ],
+            [
+              16,
+              40553971
+            ],
+            [
+              16,
+              43649134
+            ],
+            [
+              16,
+              42008280
+            ],
+            [
+              16,
+              37474193
+            ],
+            [
+              16,
+              37716119
+            ],
+            [
+              16,
+              37418935
+            ],
+            [
+              16,
+              32359434
+            ]
+          ],
+          "median_window": 53
+        },
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 34607,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "round": 2,
+      "torrent": "kali-linux-2026.3-installer-netinst-amd64.iso.torrent",
+      "policy": "neural",
+      "position": 0,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 23.13,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 22.699892919001286,
+        "elapsed_seconds": 22.699892919001286,
+        "cpu_seconds": 14.399891885,
+        "verified_bytes": 746586112,
+        "payload_received_bytes": 746700800,
+        "wasted_payload_bytes": 114688,
+        "wire_sent_bytes": 810114,
+        "wire_received_bytes": 747312551,
+        "protocol_overhead_bytes": 1421865,
+        "uploaded_bytes": 0,
+        "connections": 90,
+        "peer_failures": 65,
+        "peer_retries": 0,
+        "hash_failures": 0,
+        "peers_banned": 0,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 4,
+        "tracker_failures": 0,
+        "dht_requests": 43,
+        "dht_failures": 10,
+        "dht_peers": 139,
+        "pex_peers": 0,
+        "policy_seconds": 0.04606049297217396,
+        "peer_failure_phases": {
+          "connect": 52,
+          "handshake": 8,
+          "piece": 3,
+          "unchoke": 2
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 16,
+          "accepted_slots": 16,
+          "deferrals": 104,
+          "abandons": 4,
+          "explorer_cuts": 2,
+          "tail_stalls": 0,
+          "evictions": 5,
+          "tail_stops": 15,
+          "rotations": 6,
+          "learned_peers": 20,
+          "net_updates": 837,
+          "window_updates": 407,
+          "hazard_updates": 837,
+          "net_ema_log_error": 0.5638,
+          "connect_timeout_s": 2.0,
+          "epochs": [
+            [
+              10,
+              1725734
+            ],
+            [
+              15,
+              13734361
+            ],
+            [
+              16,
+              15922051
+            ],
+            [
+              16,
+              29333774
+            ],
+            [
+              16,
+              39099069
+            ],
+            [
+              16,
+              24901293
+            ],
+            [
+              16,
+              26739748
+            ],
+            [
+              16,
+              25288536
+            ],
+            [
+              16,
+              32714097
+            ],
+            [
+              16,
+              40305605
+            ],
+            [
+              16,
+              45351648
+            ],
+            [
+              16,
+              44510536
+            ],
+            [
+              16,
+              47166348
+            ],
+            [
+              16,
+              42376950
+            ],
+            [
+              16,
+              46971926
+            ],
+            [
+              16,
+              49786880
+            ],
+            [
+              16,
+              42723266
+            ],
+            [
+              16,
+              51708091
+            ],
+            [
+              16,
+              46742404
+            ],
+            [
+              16,
+              43888431
+            ],
+            [
+              16,
+              33370175
+            ]
+          ],
+          "median_window": 13
+        },
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "announce_peer <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 44709,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "round": 2,
+      "torrent": "kali-linux-2026.3-installer-netinst-amd64.iso.torrent",
+      "policy": "learned",
+      "position": 1,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 91.873,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 91.1513308829999,
+        "elapsed_seconds": 91.1513308829999,
+        "cpu_seconds": 11.014971847,
+        "verified_bytes": 746586112,
+        "payload_received_bytes": 746700800,
+        "wasted_payload_bytes": 114688,
+        "wire_sent_bytes": 805295,
+        "wire_received_bytes": 747301210,
+        "protocol_overhead_bytes": 1405705,
+        "uploaded_bytes": 0,
+        "connections": 96,
+        "peer_failures": 80,
+        "peer_retries": 55,
+        "hash_failures": 0,
+        "peers_banned": 0,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 4,
+        "tracker_failures": 0,
+        "dht_requests": 43,
+        "dht_failures": 10,
+        "dht_peers": 136,
+        "pex_peers": 0,
+        "policy_seconds": 0.000966831994446693,
+        "peer_failure_phases": {
+          "connect": 62,
+          "handshake": 16,
+          "unchoke": 1,
+          "piece": 1
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 14,
+          "accepted_slots": 14,
+          "deferrals": 0,
+          "abandons": 0,
+          "tail_stops": 2,
+          "rotations": 0,
+          "learned_peers": 11,
+          "epochs": [
+            [
+              8,
+              360432
+            ],
+            [
+              14,
+              776470
+            ],
+            [
+              14,
+              695278
+            ],
+            [
+              14,
+              953621
+            ],
+            [
+              14,
+              5247366
+            ],
+            [
+              14,
+              5868317
+            ],
+            [
+              14,
+              5760280
+            ],
+            [
+              14,
+              6451921
+            ],
+            [
+              14,
+              7951052
+            ],
+            [
+              14,
+              7635193
+            ],
+            [
+              14,
+              6631618
+            ],
+            [
+              14,
+              6382052
+            ],
+            [
+              14,
+              6363489
+            ],
+            [
+              14,
+              6098444
+            ],
+            [
+              14,
+              7371513
+            ],
+            [
+              14,
+              7586010
+            ],
+            [
+              14,
+              6870408
+            ],
+            [
+              14,
+              7208676
+            ],
+            [
+              14,
+              1039288
+            ],
+            [
+              14,
+              4833
+            ],
+            [
+              14,
+              6631091
+            ],
+            [
+              14,
+              6058178
+            ],
+            [
+              14,
+              6549639
+            ],
+            [
+              14,
+              6185412
+            ],
+            [
+              14,
+              7129324
+            ],
+            [
+              14,
+              6857368
+            ],
+            [
+              14,
+              6356193
+            ],
+            [
+              14,
+              7541217
+            ],
+            [
+              14,
+              6569777
+            ],
+            [
+              14,
+              6497122
+            ],
+            [
+              14,
+              7748807
+            ],
+            [
+              14,
+              6776057
+            ],
+            [
+              14,
+              7263083
+            ],
+            [
+              14,
+              15858692
+            ],
+            [
+              14,
+              28158278
+            ],
+            [
+              14,
+              31028873
+            ],
+            [
+              14,
+              19322876
+            ],
+            [
+              14,
+              28759995
+            ],
+            [
+              14,
+              31937930
+            ],
+            [
+              14,
+              24797494
+            ]
+          ],
+          "median_window": 64
+        },
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 38771,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    }
+  ]
+}
