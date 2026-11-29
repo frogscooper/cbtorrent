@@ -640,15 +640,18 @@ the first 8 unique tracker URLs. Incoming clients use a separate cap equal to
 Not present: uTP, encryption, v2 torrents, PCP and IPv6 port mapping,
 classic tit-for-tat upload slots. Outbound connections
 are download-oriented; uploads use the incoming listener. Peer recovery is bounded
-within one run; bans and policy state do not persist across restarts. Storage and hashing run on the event loop. Publication uses an
+within one run; bans and policy state do not persist across restarts. Piece SHA-1 verification and disk writes run on a single serialized background I/O worker off the event loop. Publication uses an
 exclusive hard link in the same directory when the filesystem supports it; otherwise the
 completed `.part` file remains. Local fixtures and basic qBittorrent TCP transfers
 are validated; public-swarm interoperability remains open work.
 
-DHT state is scoped to the running download/seed session. Persistent routing tables,
-full bucket refresh/replacement probing, BEP 42 node-ID hardening, IPv6 DHT, and TCP
-DHT `PORT` exchange are not implemented. This is a bounded discovery implementation,
-not a complete long-lived DHT router.
+CLI and GUI runs persist confirmed public IPv4 DHT routing contacts in
+`~/.cbtorrent/dht_nodes.json` (at most 128 global contacts, 24-hour TTL,
+atomic replacement, `--no-dht-cache` to disable; Python APIs opt in with
+`dht_cache=DhtCache(path)`). Stale caches fall back automatically to bootstrap
+routers; private torrents never read or write the cache. Full bucket
+refresh/replacement probing, BEP 42 node-ID hardening, IPv6 DHT, and TCP
+DHT `PORT` exchange are not implemented.
 
 ## Contributing
 

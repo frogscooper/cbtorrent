@@ -30,6 +30,12 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   adaptive connect/unchoke timeouts, tail silence watchdog, and Pandora's Box
   connection-cap eviction. `heuristic` stays the default; `run_live.py` now
   retains `policy_diagnostics`. See `benchmarks/NEURAL_EXPERIMENT.md`.
+- Offloaded piece SHA-1 verification, disk writes, and single-file `fsync`
+  publication onto a single serialized background I/O thread in `Storage`
+  (removing duplicate piece hashing from the event loop), plus a bounded
+  persistent IPv4 DHT routing-table cache (`cbtorrent/dht_cache.py`,
+  `~/.cbtorrent/dht_nodes.json`, `--no-dht-cache`) with automatic fallback to
+  bootstrap routers when cached nodes go stale.
 
 ## 0.3.1
 

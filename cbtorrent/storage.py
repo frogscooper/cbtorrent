@@ -1,7 +1,9 @@
 """Verified partial-file storage. Resume trusts hashes, never saved flags."""
+from concurrent.futures import ThreadPoolExecutor
 import os
 import asyncio
 import tempfile
+import threading
 import stat
 from hashlib import sha1
 from pathlib import Path
@@ -15,6 +17,8 @@ class Storage:
         self.part = self.output.with_name(self.output.name + ".part")
         self.verified = set()
         self.stream = None
+        self._io_lock = threading.Lock()
+        self._executor = None
         if torrent.multi_file:
             reject_symlinks(self.output)
             reject_symlinks(self.part)
@@ -39,43 +43,68 @@ class Storage:
             self.close()
             raise
 
+    def _pool(self):
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cbtorrent-io")
+        return self._executor
+
     def write(self, index, data):
+        # Run SHA-1 outside the I/O lock so hashing never blocks concurrent reads.
         if len(data) != self.torrent.piece_size(index) or sha1(data).digest() != self.torrent.hashes[index]:
             raise ValueError("cannot commit an unverified piece")
-        self.stream.seek(index * self.torrent.piece_length)
-        view = memoryview(data)
-        while view:
-            written = self.stream.write(view)
-            if not written:
-                raise OSError("short disk write")
-            view = view[written:]
-        self.verified.add(index)
+        with self._io_lock:
+            if self.stream is None:
+                raise OSError("storage is closed")
+            self.stream.seek(index * self.torrent.piece_length)
+            view = memoryview(data)
+            while view:
+                written = self.stream.write(view)
+                if not written:
+                    raise OSError("short disk write")
+                view = view[written:]
+            self.verified.add(index)
+
+    async def write_async(self, index, data):
+        """Verify SHA-1 and write one piece on a single serialized background thread."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._pool(), self.write, index, data)
 
     def read(self, index, offset, length):
         if index not in self.verified or offset < 0 or not 0 < length <= 16384:
             raise ValueError("invalid or unavailable block")
         if offset + length > self.torrent.piece_size(index):
             raise ValueError("block crosses piece boundary")
-        self.stream.seek(index * self.torrent.piece_length + offset)
-        data = self.stream.read(length)
+        with self._io_lock:
+            if self.stream is None:
+                raise OSError("storage is closed")
+            self.stream.seek(index * self.torrent.piece_length + offset)
+            data = self.stream.read(length)
         if len(data) != length:
             raise OSError("short disk read")
         return data
+
+    def _close_stream(self):
+        with self._io_lock:
+            if self.stream is not None:
+                self.stream.close()
+                self.stream = None
 
     def publish(self):
         if self.torrent.multi_file:
             raise ValueError("multi-file publication requires publish_async")
         if len(self.verified) != len(self.torrent.hashes):
             raise ValueError("download is incomplete")
-        self.stream.flush()
-        os.fsync(self.stream.fileno())
-        self.close()
+        with self._io_lock:
+            self.stream.flush()
+            os.fsync(self.stream.fileno())
+        self._close_stream()
         os.link(self.part, self.output)
         self.part.unlink()
 
     async def publish_async(self):
         if not self.torrent.multi_file:
-            self.publish()
+            await asyncio.get_running_loop().run_in_executor(self._pool(), self.publish)
+            self.close()
             return
         if len(self.verified) != len(self.torrent.hashes):
             raise ValueError("download is incomplete")
@@ -134,6 +163,8 @@ class Storage:
         self.part.unlink()
 
     def close(self):
-        if self.stream is not None:
-            self.stream.close()
-            self.stream = None
+        # Drain any in-flight background write before closing the OS file handle.
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
+        self._close_stream()

@@ -56,12 +56,13 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                    pipeline=8, policy=None, concurrency=4, max_connections=16,
                    resume=False, use_trackers=True, listen_host="127.0.0.1",
                    listen_port=0, progress=None, observe=None,
-                   use_dht=False, dht_bootstrap=None, peer_retries=2, retry_delay=0.5,
+                   use_dht=False, dht_bootstrap=None, dht_cache=None, peer_retries=2, retry_delay=0.5,
                    endgame=True, endgame_delay=1.0, endgame_budget=128 * 1024,
                    use_pex=True, port_mapping=False):
     """Each task owns one connection. Endgame can share one piece assembly.
 
-    Storage operations run on the event loop, preventing shared seek races.
+    Piece SHA-1 verification and disk writes run on a single serialized I/O
+    worker thread off the event loop, preventing seek races and event-loop stalls.
     Verified partial pieces are available through the incoming TCP listener.
     With port_mapping, the listener is mapped on the LAN gateway in the
     background (NAT-PMP, then UPnP) so peers behind NAT can connect to us.
@@ -112,6 +113,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     retired, claimed = set(), set()
     retry_at, failures = {}, {}
     pieces, isolated, endgame_pending = {}, set(), set()
+    committing = set()
     stalled_tasks = set()
     endgame_reserved = 0
     schedule_changed = asyncio.Event()
@@ -376,10 +378,13 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                                                   endgame=duplicate is not None,
                                                   stall_delay=endgame_delay)
                 transfer_seconds = perf_counter() - transfer_started
-                if work.invalid or index not in remaining:
+                if work.invalid or index not in remaining or index in committing:
                     return
                 step[0] = "verify"
-                if sha1(data).digest() != torrent.hashes[index]:
+                committing.add(index)
+                try:
+                    await storage.write_async(index, data)
+                except ValueError:
                     metrics.hash_failures += 1
                     work.invalid = True
                     for other_task, owner in tuple(tasks.items()):
@@ -389,10 +394,10 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         isolated.add(index)
                         raise MixedPieceError("mixed-source piece hash mismatch; retrying without endgame")
                     raise ValueError("piece hash mismatch")
-                try:
-                    storage.write(index, data)
                 except OSError as error:
                     raise DownloadError(str(error), report()) from error
+                finally:
+                    committing.discard(index)
                 remaining.remove(index)
                 metrics.verified_bytes += len(data)
                 completed = True
@@ -580,11 +585,14 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 async def on_piece(index, data):
                     nonlocal raced
                     work = owned[index]
-                    if work.invalid or index not in remaining:
+                    if work.invalid or index not in remaining or index in committing:
                         release(index)
                         return
                     step[0] = "verify"
-                    if sha1(data).digest() != torrent.hashes[index]:
+                    committing.add(index)
+                    try:
+                        await storage.write_async(index, data)
+                    except ValueError:
                         metrics.hash_failures += 1
                         work.invalid = True
                         for other_task, owner in tuple(tasks.items()):
@@ -595,10 +603,10 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                             isolated.add(index)
                             raise MixedPieceError("mixed-source piece hash mismatch; retrying without endgame")
                         raise ValueError("piece hash mismatch")
-                    try:
-                        storage.write(index, data)
                     except OSError as error:
                         raise DownloadError(str(error), report()) from error
+                    finally:
+                        committing.discard(index)
                     remaining.remove(index)
                     metrics.verified_bytes += len(data)
                     if work.raced:
@@ -712,7 +720,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         schedule_changed.set()
             discovery = DhtDiscovery(torrent, port, metrics, bootstrap=dht_bootstrap,
                                      timeout=min(timeout, 15.0), on_peers=found_peers,
-                                     bind_host=listen_host)
+                                     bind_host=listen_host, cache=dht_cache)
             discovery.start()
         if remaining and tracker_urls:
             await asyncio.gather(*(tracker_update(url, "started") for url in tracker_urls))

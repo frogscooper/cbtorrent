@@ -452,35 +452,48 @@ class DhtNode:
         try:
             async with asyncio.timeout(timeout):
                 async with self._lookup_lock:
+                    bootstrapped = False
                     if not candidates:
                         seeds.update(await self._resolve())
                         for address in seeds:
                             candidates.setdefault(address, None)
-                    # Keep ALPHA responsive queries in flight. A dead node holds
-                    # its slot for SLOW_QUERY, not for a whole lockstep round.
-                    while True:
-                        now = loop.time()
-                        fresh = [launched[t] + SLOW_QUERY - now for t in in_flight
-                                 if now - launched[t] < SLOW_QUERY]
-                        while (len(fresh) < ALPHA and len(in_flight) < MAX_IN_FLIGHT
-                               and len(queried) < MAX_QUERIES):
-                            waiting = [a for a in candidates if a not in queried]
-                            if not waiting:
+                        bootstrapped = True
+
+                    async def run_queries():
+                        nonlocal in_flight
+                        # Keep ALPHA responsive queries in flight. A dead node holds
+                        # its slot for SLOW_QUERY, not for a whole lockstep round.
+                        while True:
+                            now = loop.time()
+                            fresh = [launched[t] + SLOW_QUERY - now for t in in_flight
+                                     if now - launched[t] < SLOW_QUERY]
+                            while (len(fresh) < ALPHA and len(in_flight) < MAX_IN_FLIGHT
+                                   and len(queried) < MAX_QUERIES):
+                                waiting = [a for a in candidates if a not in queried]
+                                if not waiting:
+                                    break
+                                address = min(waiting, key=distance)
+                                queried.add(address)
+                                task = asyncio.create_task(probe(address))
+                                in_flight.add(task)
+                                launched[task] = now
+                                fresh.append(SLOW_QUERY)
+                            if not in_flight:
                                 break
-                            address = min(waiting, key=distance)
-                            queried.add(address)
-                            task = asyncio.create_task(probe(address))
-                            in_flight.add(task)
-                            launched[task] = now
-                            fresh.append(SLOW_QUERY)
-                        if not in_flight:
-                            break
-                        done, in_flight = await asyncio.wait(
-                            in_flight, timeout=max(0.001, min(fresh)) if fresh else None,
-                            return_when=asyncio.FIRST_COMPLETED)
-                        for task in done:
-                            del launched[task]
-                            task.result()  # a failing on_peers callback ends the lookup
+                            done, in_flight = await asyncio.wait(
+                                in_flight, timeout=max(0.001, min(fresh)) if fresh else None,
+                                return_when=asyncio.FIRST_COMPLETED)
+                            for task in done:
+                                del launched[task]
+                                task.result()  # a failing on_peers callback ends the lookup
+
+                    await run_queries()
+                    # If warm-cached contacts were all stale/offline, fall back cleanly to bootstrap DNS.
+                    if not replies and not bootstrapped and self.bootstrap_hosts:
+                        seeds.update(await self._resolve())
+                        for address in seeds:
+                            candidates.setdefault(address, None)
+                        await run_queries()
                     if not peers:
                         self.note(f"lookup found no peers: {len(queried)} queries, {replies} replies"
                                   + (f", closest node shares {shared_prefix_bits(closest, info_hash)} "
@@ -510,13 +523,14 @@ class DhtNode:
 
 
 class DhtDiscovery:
-    """Own the node, periodic refresh, first-lookup signal, and cleanup."""
+    """Own the node, periodic refresh, first-lookup signal, optional node cache, and cleanup."""
     def __init__(self, torrent, port, metrics, *, bootstrap=None, timeout=15.0,
-                 on_peers=None, bind_host="0.0.0.0"):
+                 on_peers=None, bind_host="0.0.0.0", cache=None):
         self.node = DhtNode(bootstrap=(torrent.nodes or DEFAULT_BOOTSTRAP) if bootstrap is None else bootstrap,
                             bind_host=bind_host, query_timeout=min(2.0, timeout), metrics=metrics)
         self.torrent, self.port, self.timeout = torrent, port, timeout
         self.on_peers = on_peers
+        self.cache = cache
         self.first_done = asyncio.Event()
         self.changed = asyncio.Event()
         self.setup_errors = []
@@ -537,11 +551,21 @@ class DhtDiscovery:
             self.changed.set()
         try:
             await self.node.start()
+            if self.cache is not None and not self.torrent.private:
+                for node_id, address in await self.cache.load_async():
+                    try:
+                        self.node.table.add(node_id, address)
+                    except ValueError:
+                        continue
             while True:
                 peers = await self.node.discover(self.torrent.info_hash, port=self.port,
                                                  timeout=self.timeout, on_peers=found)
                 self.first_done.set()
                 self.changed.set()
+                if self.cache is not None and not self.torrent.private:
+                    contacts = self.node.table.closest(self.node.node_id, 128)
+                    if contacts:
+                        await self.cache.save_async(contacts)
                 # An empty lookup is retried sooner; the table now holds nodes
                 # that replied, so the next lookup starts closer to the hash.
                 await asyncio.sleep(REFRESH_SECONDS if peers else RETRY_SECONDS)
@@ -558,3 +582,12 @@ class DhtDiscovery:
         if self.task is not None:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
+        if self.cache is not None:
+            if not self.torrent.private:
+                contacts = self.node.table.closest(self.node.node_id, 128)
+                if contacts:
+                    try:
+                        await self.cache.save_async(contacts)
+                    except OSError:
+                        pass
+            self.cache.close()

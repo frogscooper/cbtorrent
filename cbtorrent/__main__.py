@@ -7,6 +7,7 @@ from pathlib import Path
 from .benchmark import run_benchmark
 from .client import DownloadError, download, loopback_host
 from .dht import DhtDiscovery
+from .dht_cache import DhtCache, default_dht_cache_path
 from .diagnostics import describe_error, install_reset_filter
 from .metainfo import Torrent, create
 from .magnet import Magnet, load_source, download_magnet
@@ -63,8 +64,10 @@ async def seed_file(args):
             mapper = PortMapper(port, on_mapped=mapped)
             mapper.start()
         if not args.no_dht and not torrent.private:
+            dht_cache = None if args.no_dht_cache else DhtCache(default_dht_cache_path())
             discovery = DhtDiscovery(torrent, port, metrics,
-                                     bootstrap=args.dht_bootstrap, bind_host=args.listen_host)
+                                     bootstrap=args.dht_bootstrap, bind_host=args.listen_host,
+                                     cache=dht_cache)
             discovery.start()
         print(f"Seeding {torrent.name} on {args.listen_host}:{port}", flush=True)
         urls = torrent.trackers[:8] if not args.no_trackers else ()
@@ -184,6 +187,7 @@ def build_parser():
         command.add_argument("--no-port-mapping", action="store_true",
                              help="do not ask the router (NAT-PMP/UPnP) to forward the listen port")
         command.add_argument("--no-dht", action="store_true", help="disable IPv4 DHT discovery and announcements")
+        command.add_argument("--no-dht-cache", action="store_true", help="do not read or save persistent DHT routing contacts")
         command.add_argument("--dht-bootstrap", type=endpoint, action="append", default=None,
                              help="DHT bootstrap HOST:PORT (repeatable; replaces built-in bootstrap nodes)")
     return parser
@@ -231,6 +235,8 @@ def main(argv=None):
             if isinstance(torrent, Magnet) and not args.no_metadata_cache:
                 from .metadata_cache import MetadataCache, default_cache_path
                 extra["metadata_cache"] = MetadataCache(args.metadata_cache_dir or default_cache_path())
+            if not args.no_dht and not args.no_dht_cache and not isinstance(torrent, Magnet):
+                extra["dht_cache"] = DhtCache(default_dht_cache_path())
             report = asyncio.run(runner(
                 torrent, args.peer, args.output, timeout=args.timeout, piece_timeout=args.piece_timeout,
                 pipeline=args.pipeline, concurrency=args.concurrency, max_connections=args.max_connections,
