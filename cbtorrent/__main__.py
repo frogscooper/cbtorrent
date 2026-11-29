@@ -14,6 +14,7 @@ from .magnet import Magnet, load_source, download_magnet
 from .metrics import Metrics
 from .policy import (AdaptivePolicy, BanditPolicy, OptimisticPolicy, RecoveryPolicy,
                      ThroughputPolicy, TimeBudgetPolicy, LearnedPolicy, NeuralPolicy)
+from .priors import NetworkPriors, default_network_priors_path
 from .seeder import FileSource, SeedServer
 from .portmap import PortMapper
 from .tracker import announce
@@ -137,6 +138,10 @@ def build_parser():
     get.add_argument("--endgame-budget", type=int, default=131072,
                      help="maximum reserved helper-request bytes per download")
     get.add_argument("--policy", choices=("heuristic", "bandit", "adaptive", "optimistic", "recovery", "timed", "learned", "neural"), default="heuristic")
+    get.add_argument("--network-priors", action="store_true",
+                     help="load and save opt-in non-identifying local link priors for --policy neural")
+    get.add_argument("--network-priors-path", type=Path,
+                     help="custom JSON file for --network-priors")
     get.add_argument("--resume", action="store_true")
     get.add_argument("--no-trackers", action="store_true")
     get.add_argument("--listen-host", default="0.0.0.0")
@@ -224,10 +229,13 @@ def main(argv=None):
         if args.command == "download":
             torrent = load_source(args.torrent)
             args.output.parent.mkdir(parents=True, exist_ok=True)
-            policy = {"heuristic": ThroughputPolicy, "bandit": BanditPolicy,
-                      "adaptive": AdaptivePolicy, "optimistic": OptimisticPolicy,
-                      "recovery": RecoveryPolicy, "timed": TimeBudgetPolicy,
-                      "learned": LearnedPolicy, "neural": NeuralPolicy}[args.policy]()
+            priors = (NetworkPriors(args.network_priors_path or default_network_priors_path())
+                      if args.network_priors or args.network_priors_path else None)
+            policy_cls = {"heuristic": ThroughputPolicy, "bandit": BanditPolicy,
+                          "adaptive": AdaptivePolicy, "optimistic": OptimisticPolicy,
+                          "recovery": RecoveryPolicy, "timed": TimeBudgetPolicy,
+                          "learned": LearnedPolicy, "neural": NeuralPolicy}[args.policy]
+            policy = policy_cls(priors=priors) if args.policy == "neural" else policy_cls()
             def progress(done, total):
                 print(f"{done}/{total} verified bytes", file=sys.stderr)
             runner = download_magnet if isinstance(torrent, Magnet) else download

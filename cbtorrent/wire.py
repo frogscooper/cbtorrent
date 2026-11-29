@@ -45,18 +45,39 @@ def message(kind: int, payload: bytes = b"") -> bytes:
 
 
 class Peer:
-    def __init__(self, reader, writer, torrent, metrics: Metrics, timeout: float, *, pex=None):
+    def __init__(self, reader, writer, torrent, metrics: Metrics, timeout: float, *,
+                 pex=None, upload_source=None, on_upload_interest=None):
         self.reader, self.writer = reader, writer
         self.torrent, self.metrics, self.timeout = torrent, metrics, timeout
         self.available = set()
         self.choked = True
+        self.peer_interested = False
+        self.am_choking = True
         self.seen_message = False
         self.sent_bytes = 0
         self.received_bytes = 0
         self.pending = {}
         self.extensions = MetadataServer(torrent) if hasattr(torrent, "info_bytes") else None
         self.pex = pex
+        self.upload_source = upload_source
+        self.on_upload_interest = on_upload_interest
+        self.handshake_done = False
         self.handshaken = False
+        self._advertised = set()
+
+    async def set_choking(self, choke: bool):
+        if self.am_choking == choke:
+            return
+        self.am_choking = choke
+        await self.send(message(0 if choke else 1))
+
+    async def advertise_have(self, index: int):
+        if (not self.handshake_done or not self.seen_message
+                or self.writer.is_closing()
+                or index in self.available or index in self._advertised):
+            return
+        self._advertised.add(index)
+        await self.send(message(4, struct.pack("!I", index)))
 
     async def read(self, size):
         try:
@@ -91,6 +112,7 @@ class Peer:
         if reply[25] & 0x10:
             await self.send(extension_handshake(self.extensions.info, pex=self.pex is not None))
         await self.send(message(2))
+        self.handshake_done = True
 
     async def receive(self):
         size = struct.unpack("!I", await self.read(4))[0]
@@ -121,6 +143,12 @@ class Peer:
                 raise ValueError("invalid control message")
             if kind in (0, 1):
                 self.choked = kind == 0
+            elif kind == 2:
+                self.peer_interested = True
+                if self.on_upload_interest is not None:
+                    self.on_upload_interest()
+            else:
+                self.peer_interested = False
         elif kind == 4:
             if len(payload) != 4:
                 raise ValueError("invalid have message")
@@ -134,6 +162,23 @@ class Peer:
             if count % 8 and payload[-1] & ((1 << (8 - count % 8)) - 1):
                 raise ValueError("nonzero spare bitfield bits")
             self.available = {i for i in range(count) if payload[i // 8] & (128 >> (i % 8))}
+            if self.upload_source is not None and self.upload_source.verified:
+                offer = sorted(self.upload_source.verified - self.available - self._advertised)
+                if offer:
+                    # Only advertise pieces this peer lacks; zero overhead against full seeds.
+                    for idx in offer[:32]:
+                        self._advertised.add(idx)
+                        await self.send(message(4, struct.pack("!I", idx)))
+        elif kind == 6 and self.upload_source is not None:
+            if len(payload) != 12:
+                raise ValueError("invalid request message")
+            index, offset, length = struct.unpack("!III", payload)
+            if (not self.am_choking and self.peer_interested
+                    and 0 < length <= BLOCK_SIZE and index in self.upload_source.verified
+                    and offset >= 0 and offset + length <= self.torrent.piece_size(index)):
+                block = self.upload_source.read(index, offset, length)
+                await self.send(message(7, struct.pack("!II", index, offset) + block))
+                self.metrics.uploaded_bytes += len(block)
         elif kind not in (6, 7, 8):
             raise ValueError("unsupported peer message")
         self.seen_message = True

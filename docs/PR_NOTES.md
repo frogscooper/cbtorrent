@@ -356,3 +356,34 @@ and consistent live public-swarm gains with ~2 s extra CPU per GiB.
 `test_tail_silence_watchdog_rescues_stalled_peer_well_before_io_timeout` with
 `stall_timeout` returning `None` and watch how long a silent tail peer stalls
 the download.
+
+## Async disk I/O, DHT cache, bufferbloat control, outbound Tit-for-Tat & network priors
+
+**What changed:** Piece SHA-1 verification and disk writes now run on a single
+serialized background I/O thread; DHT caches up to 128 public IPv4 routing
+contacts across runs; `FlowNet` detects shared-link bufferbloat; outbound peers
+reciprocate with bounded Tit-for-Tat uploading; and `--network-priors` saves
+opt-in, non-identifying link statistics.
+
+**How it works:** `Storage.write_async` hashes pieces off the event loop and
+serializes file seeks under `_io_lock`. `DhtCache` atomically persists global
+IPv4 contacts (24 h TTL, never for private torrents) and falls back to bootstrap
+DNS when stale. `NeuralPolicy._check_shared_bottleneck` watches for correlated
+RTT inflation (`>= 60%` of active peers rising `> 15 ms` and `> 1.35×`
+`min_rtt`), scaling down BDP windows (`congestion_scale`) and pausing slot
+growth. `ChokeController` unchokes up to 4 interested outbound peers (3 top
+uploaders + 1 rotating optimistic slot) while `Peer` only advertises `HAVE` for
+pieces a peer lacks and only serves SHA-1-verified blocks. `NetworkPriors`
+decays prior weight (`<= 6.0`) and strips all IPs, peer IDs, and info hashes.
+
+**Correctness & tradeoff:** Unverified blocks are never served or advertised;
+full seeds see zero extra `HAVE` bytes. Bufferbloat backoff sacrifices a bit of
+queue depth to prevent local ISP stalls and tail spikes.
+
+**Read first:** `cbtorrent/storage.py`, `cbtorrent/dht_cache.py`,
+`cbtorrent/titfortat.py`, `cbtorrent/priors.py`, then `tests/test_engine_perf.py`
+and `tests/test_milestone2.py`.
+
+**Try yourself:** In `tests/test_milestone2.py`, remove `notify_have` in
+`client.py` and re-run `test_outbound_tit_for_tat_reciprocates_with_strict_leecher`
+to watch how reciprocity deadlocks without outbound `HAVE` and unchoking.

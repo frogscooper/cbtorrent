@@ -637,13 +637,7 @@ the first 8 unique tracker URLs. Incoming clients use a separate cap equal to
 
 ## Limits
 
-Not present: uTP, encryption, v2 torrents, PCP and IPv6 port mapping,
-classic tit-for-tat upload slots. Outbound connections
-are download-oriented; uploads use the incoming listener. Peer recovery is bounded
-within one run; bans and policy state do not persist across restarts. Piece SHA-1 verification and disk writes run on a single serialized background I/O worker off the event loop. Publication uses an
-exclusive hard link in the same directory when the filesystem supports it; otherwise the
-completed `.part` file remains. Local fixtures and basic qBittorrent TCP transfers
-are validated; public-swarm interoperability remains open work.
+Not present: uTP, encryption, v2 torrents, PCP and IPv6 port mapping. Outbound connections now participate in bounded Tit-for-Tat reciprocity (`ChokeController`: up to 4 upload slots, 3 ranked by recent verified download bytes plus 1 rotating optimistic slot, serving only hash-verified pieces and advertising `HAVE` only to peers missing that piece), alongside the incoming upload listener. Peer recovery is bounded within one run; bans do not persist across restarts, while `--policy neural` optionally loads/saves non-identifying aggregate link priors (`--network-priors`, zero IPs/info-hashes/filenames) and applies cross-peer bufferbloat control (`congestion_scale`). Piece SHA-1 verification and disk writes run on a single serialized background I/O worker off the event loop. Publication uses an exclusive hard link in the same directory when the filesystem supports it; otherwise the completed `.part` file remains. Local fixtures and basic qBittorrent TCP transfers are validated; public-swarm interoperability remains open work.
 
 CLI and GUI runs persist confirmed public IPv4 DHT routing contacts in
 `~/.cbtorrent/dht_nodes.json` (at most 128 global contacts, 24-hour TTL,

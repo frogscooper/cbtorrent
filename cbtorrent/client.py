@@ -17,6 +17,7 @@ from .pex import PexSession
 from .portmap import PortMapper
 from .seeder import SeedServer
 from .storage import Storage
+from .titfortat import ChokeController
 from .tracker import announce
 from .wire import Peer, PieceBuffer, message
 
@@ -124,6 +125,9 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     pex_referrers = {}
     pex_sources, pex_hosts = {}, set()
     pex_task = None
+    choker = ChokeController()
+    choke_wake = asyncio.Event()
+    choke_task = None
     storage = server = tracker_task = None
     discovery = None
     mapper = None
@@ -157,6 +161,24 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 metrics.pex_peers += 1
                 schedule_changed.set()
         return PexSession(remote, discover=discovered, connected=connected_peers)
+
+    async def refresh_chokes():
+        while True:
+            try:
+                async with asyncio.timeout(choker.rechoke_interval):
+                    await choke_wake.wait()
+                choke_wake.clear()
+                await choker.rebalance(sessions, observations, force=False)
+            except asyncio.TimeoutError:
+                await choker.rebalance(sessions, observations, force=True)
+
+    async def notify_have(index, exclude=None):
+        targets = [other for other in tuple(sessions.values())
+                   if other is not exclude and other.handshake_done and other.seen_message
+                   and not other.writer.is_closing() and index not in other.available]
+        if targets:
+            await asyncio.gather(*(other.advertise_have(index) for other in targets),
+                                 return_exceptions=True)
 
     async def refresh_pex():
         while True:
@@ -273,7 +295,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         if hasattr(policy, "observe_connect"):
             policy.observe_connect(address, perf_counter() - connect_started,
                                    source=peer_sources.get(address, "unknown"))
-        peer = Peer(reader, writer, torrent, metrics, timeout, pex=make_pex(writer))
+        peer = Peer(reader, writer, torrent, metrics, timeout, pex=make_pex(writer),
+                    upload_source=storage, on_upload_interest=choke_wake.set)
         sessions[address] = peer
         step[0] = "handshake"
         await peer.handshake(peer_id)
@@ -411,6 +434,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 step[0] = "have"
                 await server.have(index)
                 await peer.send(message(4, index.to_bytes(4, "big")))
+                await notify_have(index, exclude=peer)
                 if progress is not None:
                     progress(metrics.resumed_bytes + metrics.verified_bytes, torrent.length)
                 emit()
@@ -637,6 +661,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     step[0] = "have"
                     await server.have(index)
                     await peer.send(message(4, index.to_bytes(4, "big")))
+                    await notify_have(index, exclude=peer)
                     if progress is not None:
                         progress(metrics.resumed_bytes + metrics.verified_bytes, torrent.length)
                     emit()
@@ -711,6 +736,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             mapper.start()
         if use_pex and not torrent.private:
             pex_task = asyncio.create_task(refresh_pex())
+        choke_task = asyncio.create_task(refresh_chokes())
         if remaining and use_dht and not torrent.private:
             def found_peers(addresses):
                 for address in addresses:
@@ -936,6 +962,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             await discovery.close()
         await server.close()
         await storage.publish_async()
+        if hasattr(policy, "finish"):
+            policy.finish()
         result = report(complete=True)
         emit(status="complete")
         if started_trackers:
@@ -956,6 +984,9 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         if pex_task is not None:
             pex_task.cancel()
             await asyncio.gather(pex_task, return_exceptions=True)
+        if choke_task is not None:
+            choke_task.cancel()
+            await asyncio.gather(choke_task, return_exceptions=True)
         for task in (*tasks, *dialing):
             task.cancel()
         await asyncio.gather(*tasks, *dialing, return_exceptions=True)

@@ -36,6 +36,13 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   persistent IPv4 DHT routing-table cache (`cbtorrent/dht_cache.py`,
   `~/.cbtorrent/dht_nodes.json`, `--no-dht-cache`) with automatic fallback to
   bootstrap routers when cached nodes go stale.
+- Shared-bottleneck / bufferbloat controller in `NeuralPolicy` (detects
+  correlated cross-peer RTT queuing inflation, backs off `congestion_scale`
+  and slot expansion, and recovers once queuing clears), bounded outbound
+  Tit-for-Tat reciprocity (`cbtorrent/titfortat.py`, `ChokeController`,
+  zero-overhead `HAVE` offers only to peers lacking a piece, serving only
+  verified blocks), and opt-in privacy-safe aggregate network priors
+  (`cbtorrent/priors.py`, `--network-priors`, `--network-priors-path`).
 
 ## 0.3.1
 

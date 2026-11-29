@@ -480,7 +480,7 @@ class NeuralPolicy:
 
     def __init__(self, *, start_slots=10, max_slots=16, epoch_seconds=1.0, min_gain=0.05,
                  initial_window=16, max_window=120, exploration_beta=0.35,
-                 pandora_margin=1.5, seed=2026, clock=None):
+                 pandora_margin=1.5, priors=None, seed=2026, clock=None):
         if not 1 <= start_slots <= max_slots <= 64:
             raise ValueError("require 1 <= start_slots <= max_slots <= 64")
         if not math.isfinite(epoch_seconds) or epoch_seconds <= 0:
@@ -503,6 +503,7 @@ class NeuralPolicy:
         self.max_window = max_window
         self.exploration_beta = exploration_beta
         self.pandora_margin = pandora_margin
+        self.priors = priors
 
         self.net = OnlineFlowNet(seed=seed)
         self.discovery = DiscoveryBandit()
@@ -514,7 +515,7 @@ class NeuralPolicy:
         self.goodput_bytes = 0
         self.recent_goodput: float | None = None
 
-        # Concurrency controller state.
+        # Concurrency & shared-bottleneck / bufferbloat controller state.
         self.slots = start_slots
         self.accepted = start_slots
         self.reference: float | None = None
@@ -526,6 +527,9 @@ class NeuralPolicy:
         self._last_context_unexplored = 0
         self._last_max_connections = max_slots
         self._last_remaining_bytes = 0
+        self.congestion_scale = 1.0
+        self.bufferbloat_events = 0
+        self._active_peers_snapshot: tuple = ()
 
         # Swarm statistics for Pandora's Box option pricing.
         self.live_peers_seen: set = set()
@@ -542,6 +546,20 @@ class NeuralPolicy:
         self.evictions = 0
         self.explorer_cuts = 0
         self.tail_stalls = 0
+
+        # Apply opt-in non-identifying local network priors if provided.
+        if self.priors is not None:
+            loaded = self.priors.load()
+            cp90 = loaded.get("connect_p90_s")
+            if cp90 is not None:
+                for _ in range(3):
+                    self.connect_times.append(cp90)
+            saved_slots = loaded.get("accepted_slots")
+            if saved_slots is not None:
+                self.slots = self.accepted = max(1, min(self.max_slots, saved_slots))
+            for key, pair in loaded.get("source_yield", {}).items():
+                self.discovery.buckets[key] = list(pair)
+                self.discovery.total_attempts += int(pair[1])
 
     # Internal helpers --------------------------------------------------------------
 
@@ -756,6 +774,34 @@ class NeuralPolicy:
         self.epoch_bytes += size
         self._maybe_end_epoch(now)
 
+    def _check_shared_bottleneck(self) -> bool:
+        """Detect correlated cross-peer queuing delay (local ISP downlink saturation)."""
+        checked = bloated = 0
+        candidates = self._active_peers_snapshot or tuple(self.peers)
+        for peer in candidates:
+            st = self.peers.get(peer)
+            if st is None or st.min_rtt is None or st.ewma_rtt is None or st.blocks_seen < 4:
+                continue
+            checked += 1
+            if (st.ewma_rtt - st.min_rtt > 0.015
+                    and st.ewma_rtt / max(st.min_rtt, 0.005) > 1.35):
+                bloated += 1
+        if checked < 3:
+            return False
+        frac = bloated / checked
+        if frac >= 0.60:
+            self.bufferbloat_events += 1
+            self.congestion_scale = max(0.65, self.congestion_scale * 0.85)
+            # Invalidate window caches so active streams drain excess queues promptly.
+            for peer in candidates:
+                st = self.peers.get(peer)
+                if st is not None:
+                    st.cached_window = None
+            return True
+        if frac < 0.25 and self.congestion_scale < 1.0:
+            self.congestion_scale = min(1.0, self.congestion_scale + 0.05)
+        return False
+
     def _maybe_end_epoch(self, now):
         if self.epoch_start is None or now - self.epoch_start < self.epoch_seconds:
             return
@@ -765,8 +811,9 @@ class NeuralPolicy:
         if len(self.history) > 64:
             del self.history[0]
         self.epoch_start, self.epoch_bytes = now, 0
+        congested = self._check_shared_bottleneck()
         if self.trial:
-            if self.reference is not None and goodput > self.reference * (1.0 + self.min_gain):
+            if not congested and self.reference is not None and goodput > self.reference * (1.0 + self.min_gain):
                 self.accepted, self.reference = self.slots, goodput
             else:
                 self.slots, self.cooldown = self.accepted, 2
@@ -774,12 +821,32 @@ class NeuralPolicy:
         elif self.reference is None or self.slots == self.accepted:
             self.reference = goodput if self.reference is None else max(
                 goodput, 0.5 * self.reference + 0.5 * goodput)
-        if self.cooldown:
+        if congested:
+            # Local link is bufferbloated: avoid adding slots and ease concurrency if wide.
+            if self.slots > 4 and (self.reference is None or goodput <= self.reference * (1.0 + self.min_gain)):
+                self.slots = max(4, self.slots - 2)
+                self.accepted = min(self.accepted, self.slots)
+            self.cooldown = max(self.cooldown, 2)
+        elif self.cooldown:
             self.cooldown -= 1
         elif not self.trial and self.slots < self.max_slots:
             step = max(2, self.slots // 2)
             self.slots = min(self.max_slots, self.slots + step)
             self.trial = True
+
+    def finish(self):
+        """Persist opt-in privacy-safe aggregate local link priors on completion."""
+        if self.priors is None:
+            return
+        cp90 = None
+        if len(self.connect_times) >= 3:
+            ordered = sorted(self.connect_times)
+            cp90 = ordered[min(len(ordered) - 1, int(0.9 * len(ordered)))]
+        self.priors.save(
+            connect_p90_s=cp90,
+            accepted_slots=self.accepted if self.history else None,
+            source_yield=self.discovery.buckets if self.discovery.total_attempts >= 4 else None,
+        )
 
     def observe(self, peer, size, seconds):
         """Train both per-peer telemetry and shared FlowNet strictly on verified pieces.
@@ -926,7 +993,7 @@ class NeuralPolicy:
             win = max(4, min(self.max_window, self.initial_window))
         else:
             bdp = rate * min_rtt / BLOCK_SIZE
-            mult = self.net.predict_window_multiplier(phi)
+            mult = self.net.predict_window_multiplier(phi) * self.congestion_scale
             win = max(2, min(self.max_window, math.ceil(bdp * mult) + 1))
         st.last_window = win
         st.cached_window = win
@@ -1010,6 +1077,7 @@ class NeuralPolicy:
         self._last_context_unexplored = context.unexplored_count
         self._last_max_connections = context.max_connections
         self._last_remaining_bytes = self._remaining_bytes(context)
+        self._active_peers_snapshot = tuple(context.active)
         now = context.now if context.now > 0 else self.clock()
 
         known = [p for p in peers if p in self.peers and self.peers[p].prior_rate() is not None]
@@ -1219,6 +1287,8 @@ class NeuralPolicy:
             abandons=self.abandons,
             explorer_cuts=self.explorer_cuts,
             tail_stalls=self.tail_stalls,
+            bufferbloat_events=self.bufferbloat_events,
+            congestion_scale=round(self.congestion_scale, 3),
             evictions=self.evictions,
             tail_stops=self.stops,
             rotations=self.rotations,
