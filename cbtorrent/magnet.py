@@ -110,6 +110,7 @@ async def fetch_metadata(magnet, address, metrics, *, timeout=10.0):
             if (reply[:20] != PROTOCOL or reply[28:48] != magnet.info_hash
                     or reply[48:] == peer_id or not reply[25] & 0x10):
                 raise ValueError("peer does not support metadata for this magnet")
+            fast_ext = bool(reply[27] & 0x04)
             await peer.send(handshake())
             remote_id, size, result = None, None, None
             pending, received, cursor = set(), set(), 0
@@ -133,7 +134,9 @@ async def fetch_metadata(magnet, address, metrics, *, timeout=10.0):
                 payload = await peer.read(length - 1)
                 if kind != 20:
                     if ((kind in (0, 1, 2, 3) and not payload)
-                            or (kind == 4 and len(payload) == 4) or kind == 5):
+                            or (kind == 4 and len(payload) == 4) or kind == 5
+                            or (fast_ext and ((kind in (14, 15) and not payload)
+                                              or (kind in (13, 17) and len(payload) == 4)))):
                         continue
                     raise ValueError("unexpected message during metadata exchange")
                 if not payload:

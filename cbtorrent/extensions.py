@@ -3,7 +3,7 @@ import struct
 
 from .bencode import decode, decode_prefix, encode
 
-RESERVED = b"\x00\x00\x00\x00\x00\x10\x00\x00"
+RESERVED = b"\x00\x00\x00\x00\x00\x10\x00\x04"  # BEP 10 (0x10 at byte 5) + BEP 6 Fast (0x04 at byte 7)
 BLOCK = 16 * 1024
 MAX_METADATA = 8 * 1024 * 1024
 MAX_EXTENDED = BLOCK + 1024

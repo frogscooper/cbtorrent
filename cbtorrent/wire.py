@@ -8,6 +8,7 @@ from .extensions import MAX_EXTENDED, RESERVED, MetadataServer, handshake as ext
 
 PROTOCOL = b"\x13BitTorrent protocol"
 BLOCK_SIZE = 16 * 1024
+MAX_FAST_PIECES = 64  # Bounded BEP 6 allowed-fast / suggest sets per peer.
 
 
 class PieceBuffer:
@@ -50,10 +51,14 @@ class Peer:
         self.reader, self.writer = reader, writer
         self.torrent, self.metrics, self.timeout = torrent, metrics, timeout
         self.available = set()
+        self.allowed_fast = set()
+        self.suggested = set()
+        self.fast_ext = False
         self.choked = True
         self.peer_interested = False
         self.am_choking = True
         self.seen_message = False
+        self._got_bitfield = False
         self.sent_bytes = 0
         self.received_bytes = 0
         self.pending = {}
@@ -64,6 +69,14 @@ class Peer:
         self.handshake_done = False
         self.handshaken = False
         self._advertised = set()
+
+    def requestable(self):
+        """Pieces currently legal to request from this peer (includes BEP 6 allowed-fast)."""
+        if not self.choked:
+            return self.available
+        if self.allowed_fast:
+            return self.available & self.allowed_fast
+        return set()
 
     async def set_choking(self, choke: bool):
         if self.am_choking == choke:
@@ -109,6 +122,7 @@ class Peer:
             raise ValueError("peer handshake does not match torrent")
         if reply[48:] == peer_id:
             raise ValueError("self connection")
+        self.fast_ext = bool(reply[27] & 0x04)
         if reply[25] & 0x10:
             await self.send(extension_handshake(self.extensions.info, pex=self.pex is not None))
         await self.send(message(2))
@@ -157,18 +171,13 @@ class Peer:
             self.available.add(index)
         elif kind == 5:
             count = len(self.torrent.hashes)
-            if self.seen_message or len(payload) != (count + 7) // 8:
+            if self._got_bitfield or self.seen_message or len(payload) != (count + 7) // 8:
                 raise ValueError("invalid bitfield")
             if count % 8 and payload[-1] & ((1 << (8 - count % 8)) - 1):
                 raise ValueError("nonzero spare bitfield bits")
+            self._got_bitfield = True
             self.available = {i for i in range(count) if payload[i // 8] & (128 >> (i % 8))}
-            if self.upload_source is not None and self.upload_source.verified:
-                offer = sorted(self.upload_source.verified - self.available - self._advertised)
-                if offer:
-                    # Only advertise pieces this peer lacks; zero overhead against full seeds.
-                    for idx in offer[:32]:
-                        self._advertised.add(idx)
-                        await self.send(message(4, struct.pack("!I", idx)))
+            await self._offer_missing_pieces()
         elif kind == 6 and self.upload_source is not None:
             if len(payload) != 12:
                 raise ValueError("invalid request message")
@@ -179,10 +188,54 @@ class Peer:
                 block = self.upload_source.read(index, offset, length)
                 await self.send(message(7, struct.pack("!II", index, offset) + block))
                 self.metrics.uploaded_bytes += len(block)
+            elif self.fast_ext:
+                await self.send(message(16, payload))
+        elif kind in (13, 14, 15, 16, 17):
+            if not self.fast_ext:
+                raise ValueError("BEP 6 fast message from peer without fast extension")
+            if kind == 13:  # SUGGEST_PIECE
+                if len(payload) != 4:
+                    raise ValueError("invalid suggest piece message")
+                index = struct.unpack("!I", payload)[0]
+                self.torrent.piece_size(index)
+                if len(self.suggested) < MAX_FAST_PIECES:
+                    self.suggested.add(index)
+                return kind, payload
+            if kind == 14:  # HAVE_ALL
+                if payload or self._got_bitfield or self.seen_message:
+                    raise ValueError("invalid have_all message")
+                self._got_bitfield = True
+                self.available = set(range(len(self.torrent.hashes)))
+            elif kind == 15:  # HAVE_NONE
+                if payload or self._got_bitfield or self.seen_message:
+                    raise ValueError("invalid have_none message")
+                self._got_bitfield = True
+                self.available = set()
+                await self._offer_missing_pieces()
+            elif kind == 16:  # REJECT_REQUEST
+                if len(payload) != 12:
+                    raise ValueError("invalid reject request message")
+            elif kind == 17:  # ALLOWED_FAST
+                if len(payload) != 4:
+                    raise ValueError("invalid allowed_fast message")
+                index = struct.unpack("!I", payload)[0]
+                self.torrent.piece_size(index)
+                if len(self.allowed_fast) < MAX_FAST_PIECES:
+                    self.allowed_fast.add(index)
+                return kind, payload
         elif kind not in (6, 7, 8):
             raise ValueError("unsupported peer message")
         self.seen_message = True
         return kind, payload
+
+    async def _offer_missing_pieces(self):
+        if self.upload_source is not None and self.upload_source.verified:
+            offer = sorted(self.upload_source.verified - self.available - self._advertised)
+            if offer:
+                # Only advertise pieces this peer lacks; zero overhead against full seeds.
+                for idx in offer[:32]:
+                    self._advertised.add(idx)
+                    await self.send(message(4, struct.pack("!I", idx)))
 
     async def pex_update(self):
         if self.pex is not None:
@@ -193,7 +246,7 @@ class Peer:
                 await self.send(data)
 
     async def ready(self):
-        while self.choked or not self.available:
+        while not self.requestable():
             await self.receive()
 
     def cancel_block(self, index, offset):
@@ -230,7 +283,8 @@ class Peer:
                         continue
                     probing = False
                 limit = 0 if probing and probe_sent else (1 if probing else pipeline)
-                while not self.choked and cursor < len(blocks) and len(self.pending) < limit:
+                can_request = not self.choked or index in self.allowed_fast
+                while can_request and cursor < len(blocks) and len(self.pending) < limit:
                     offset, length = blocks[cursor]
                     cursor += 1
                     # Check again just before asking: another owner may have
@@ -243,8 +297,15 @@ class Peer:
                         self.metrics.endgame_requested_bytes += length
                     await self.send(message(6, struct.pack("!III", index, offset, length)))
                 kind, payload = await self.receive()
-                if kind == 0:
+                if kind == 0 and index not in self.allowed_fast:
                     raise ConnectionError("peer choked during piece transfer")
+                if kind == 16:
+                    r_piece, r_offset, r_len = struct.unpack("!III", payload)
+                    if self.pending.get((r_piece, r_offset)) == r_len:
+                        del self.pending[r_piece, r_offset]
+                        if r_piece == index and r_offset not in buffer.received:
+                            raise ConnectionError("peer rejected block request")
+                    continue
                 if kind == 7:
                     if len(payload) < 8:
                         raise ValueError("truncated piece message")
@@ -292,11 +353,15 @@ class Peer:
         try:
             while True:
                 limit = window()
-                while not self.choked and len(self.pending) < limit:
-                    entry = next((e for e in hand if e[2] < len(e[1].blocks)), None)
+                while len(self.pending) < limit:
+                    entry = next(
+                        (e for e in hand if e[2] < len(e[1].blocks)
+                         and (not self.choked or e[0] in self.allowed_fast)),
+                        None,
+                    )
                     if entry is None:
                         piece_cap = max_pieces() if callable(max_pieces) else max_pieces
-                        if exhausted or len(hand) >= piece_cap:
+                        if exhausted or len(hand) >= piece_cap or (self.choked and not self.allowed_fast):
                             break
                         claimed = claim()
                         if claimed is None:
@@ -317,7 +382,20 @@ class Peer:
                     return
                 kind, payload = await self.receive()
                 if kind == 0:
-                    raise ConnectionError("peer choked during piece transfer")
+                    if any(e[0] not in self.allowed_fast for e in hand):
+                        raise ConnectionError("peer choked during piece transfer")
+                    continue
+                if kind == 1:
+                    exhausted = False
+                    continue
+                if kind == 16:
+                    r_piece, r_offset, r_len = struct.unpack("!III", payload)
+                    if self.pending.get((r_piece, r_offset)) == r_len:
+                        del self.pending[r_piece, r_offset]
+                        sent_at.pop((r_piece, r_offset), None)
+                        if any(e[0] == r_piece and r_offset not in e[1].received for e in hand):
+                            raise ConnectionError("peer rejected block request")
+                    continue
                 if kind != 7:
                     continue
                 if len(payload) < 8:

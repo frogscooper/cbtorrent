@@ -158,15 +158,21 @@ class SeedServer:
             reply = await peer.read(68)
             if reply[:20] != PROTOCOL or reply[28:48] != self.torrent.info_hash or reply[48:] == self.peer_id:
                 raise ValueError("invalid incoming handshake")
+            peer.fast_ext = bool(reply[27] & 0x04)
             await peer.send(PROTOCOL + RESERVED + self.torrent.info_hash + self.peer_id)
             peer.handshaken = True
             self.metrics.incoming_peers += 1
             if reply[25] & 0x10:
                 await peer.send(extension_handshake(peer.extensions.info, pex=peer.pex is not None))
-            bitfield = bytearray((len(self.torrent.hashes) + 7) // 8)
-            for index in self.source.verified:
-                bitfield[index // 8] |= 128 >> (index % 8)
-            await peer.send(message(5, bitfield))
+            if peer.fast_ext and len(self.source.verified) == len(self.torrent.hashes):
+                await peer.send(message(14))  # BEP 6 HAVE_ALL
+            elif peer.fast_ext and not self.source.verified:
+                await peer.send(message(15))  # BEP 6 HAVE_NONE
+            else:
+                bitfield = bytearray((len(self.torrent.hashes) + 7) // 8)
+                for index in self.source.verified:
+                    bitfield[index // 8] |= 128 >> (index % 8)
+                await peer.send(message(5, bitfield))
             self.peers.add(peer)
 
             arrived = {}
@@ -204,6 +210,9 @@ class SeedServer:
                         await peer.send(message(1))
                     elif kind == 3:
                         interested = False
+                        if peer.fast_ext:
+                            for req in tuple(queue):
+                                await peer.send(message(16, struct.pack("!III", *req)))
                         queue.clear()
                         arrived.clear()
                     elif kind in (6, 8):
@@ -219,6 +228,9 @@ class SeedServer:
                                 queue.remove(request)
                             except ValueError:
                                 pass
+                            else:
+                                if peer.fast_ext:
+                                    await peer.send(message(16, payload))
                         elif interested and index in self.source.verified:
                             if len(queue) >= 128:
                                 raise ValueError("peer exceeded request queue limit")
@@ -227,6 +239,8 @@ class SeedServer:
                                 if self.delay:
                                     arrived[request] = asyncio.get_running_loop().time()
                                 wake.set()
+                        elif peer.fast_ext:
+                            await peer.send(message(16, payload))
                     elif kind == 7:
                         raise ValueError("unsolicited upload to seed")
 

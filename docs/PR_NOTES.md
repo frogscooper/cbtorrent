@@ -441,3 +441,33 @@ comparison reports stay in `benchmarks/` and Git history if ever needed.
 **Try yourself:** Run `python -m cbtorrent download --help` and
 `python -m unittest discover -s tests -v` to confirm FlowNet is the default and
 the smoke suite passes in under two seconds.
+
+## BEP 6 Fast Extension and direct sparse multi-file storage
+
+**What changed:** Added BEP 6 Fast Extension support (`HAVE_ALL`, `HAVE_NONE`,
+`SUGGEST_PIECE`, `REJECT_REQUEST`, `ALLOWED_FAST`) across the wire engine,
+seeder, client, and magnet resolver, and replaced the monolithic `.part` copy
+pass for multi-file torrents with direct sparse-file writes and O(1) rename
+publication.
+
+**How it works:** `extensions.py` sets reserved bit `0x04` on byte 7. `Peer`
+exposes `requestable()` so choked peers that grant `ALLOWED_FAST` pieces can be
+downloaded immediately, while `REJECT_REQUEST` immediately frees rejected blocks
+for reassignment instead of stalling until timeout. `SeedServer` sends
+`HAVE_ALL`/`HAVE_NONE` and explicit `REJECT_REQUEST` replies to fast peers. In
+`storage.py`, multi-file downloads stage sparse files directly inside
+`<output>.part/` via a bounded 64-FD LRU cache (fsyncing dirty handles on
+eviction and publish), rehash directly from those files on `--resume`, and
+publish atomically with `os.rename`.
+
+**Correctness & tradeoff:** Fast messages from non-BEP-6 peers are rejected as
+protocol errors; symlinks and hard-linked files in `.part/` are rejected before
+every open. Direct multi-file storage cuts temporary disk overhead from 2× to
+0% and makes completion instant.
+
+**Read first:** `cbtorrent/wire.py` (`requestable`, `receive`),
+`cbtorrent/storage.py`, and `tests/test_smoke.py`.
+
+**Try yourself:** Create a multi-file torrent spanning three files (including an
+empty file), write only piece 0 into `Storage`, inspect `<output>.part/`, then
+resume the download and observe instant completion.

@@ -1,13 +1,24 @@
-"""Verified partial-file storage. Resume trusts hashes, never saved flags."""
-from concurrent.futures import ThreadPoolExecutor
-import os
+"""Verified partial-file & direct sparse multi-file storage.
+
+Resume trusts SHA-1 piece hashes, never saved flags. Single-file torrents write
+into `<output>.part` and publish via hard link + unlink; multi-file torrents
+write verified pieces directly into sparse files inside `<output>.part/` using a
+bounded LRU FD cache and publish atomically in O(1) via `os.rename` with zero
+extra disk space or copy pass.
+"""
 import asyncio
-import tempfile
-import threading
-import stat
+from bisect import bisect_right
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha1
+import os
 from pathlib import Path
+import stat
+import threading
+
 from .filepaths import reject_symlinks
+
+MAX_OPEN_FILES = 64
 
 
 class Storage:
@@ -17,51 +28,183 @@ class Storage:
         self.part = self.output.with_name(self.output.name + ".part")
         self.verified = set()
         self.stream = None
+        self._fds: OrderedDict[int, object] = OrderedDict()
+        self._dirty_files: set[int] = set()
+        self._ends = tuple(f.offset + f.length for f in torrent.files) if torrent.multi_file else ()
+        self._closed = False
         self._io_lock = threading.Lock()
         self._executor = None
-        if torrent.multi_file:
-            reject_symlinks(self.output)
-            reject_symlinks(self.part)
-            if self.part.exists():
-                saved = self.part.stat()
-                if not stat.S_ISREG(saved.st_mode) or saved.st_nlink != 1:
-                    raise ValueError("partial payload must be a regular file with no hard links")
-        if self.output.exists():
+
+        reject_symlinks(self.output)
+        reject_symlinks(self.part)
+        if self.output.exists() or self.output.is_symlink():
             raise FileExistsError(self.output)
         if self.part.is_symlink():
-            raise ValueError("partial file must not be a symbolic link")
-        self.stream = self.part.open("r+b" if resume and self.part.exists() else "x+b", buffering=0)
+            raise ValueError("partial path must not be a symbolic link")
+
         try:
-            if resume:
-                for index, expected in enumerate(torrent.hashes):
-                    self.stream.seek(index * torrent.piece_length)
-                    data = self.stream.read(torrent.piece_size(index))
-                    if len(data) == torrent.piece_size(index) and sha1(data).digest() == expected:
-                        self.verified.add(index)
-            self.stream.truncate(torrent.length)
+            if torrent.multi_file:
+                self._init_multifile(resume=resume)
+            else:
+                self._init_singlefile(resume=resume)
         except BaseException:
             self.close()
             raise
+
+    def _init_singlefile(self, *, resume: bool):
+        if self.part.exists():
+            saved = self.part.stat()
+            if not stat.S_ISREG(saved.st_mode) or saved.st_nlink != 1:
+                raise ValueError("partial payload must be a regular file with no hard links")
+        self.stream = self.part.open("r+b" if resume and self.part.exists() else "x+b", buffering=0)
+        if resume:
+            for index, expected in enumerate(self.torrent.hashes):
+                self.stream.seek(index * self.torrent.piece_length)
+                data = self.stream.read(self.torrent.piece_size(index))
+                if len(data) == self.torrent.piece_size(index) and sha1(data).digest() == expected:
+                    self.verified.add(index)
+        self.stream.truncate(self.torrent.length)
+
+    def _init_multifile(self, *, resume: bool):
+        if self.part.exists():
+            if not resume:
+                raise FileExistsError(self.part)
+            if not self.part.is_dir():
+                raise ValueError("partial multi-file staging path must be a directory")
+        else:
+            self.part.mkdir()
+
+        created_dirs = set()
+        for file in self.torrent.files:
+            parent = self.part
+            for part_name in file.path[:-1]:
+                parent = parent / part_name
+                if parent not in created_dirs:
+                    reject_symlinks(parent)
+                    if parent.exists():
+                        if not parent.is_dir() or parent.is_symlink():
+                            raise ValueError("partial directory component is not a real directory")
+                    else:
+                        parent.mkdir()
+                    created_dirs.add(parent)
+            target = self.part.joinpath(*file.path)
+            reject_symlinks(target)
+            if target.exists():
+                if not resume:
+                    raise FileExistsError(target)
+                saved = target.stat()
+                if not stat.S_ISREG(saved.st_mode) or saved.st_nlink != 1:
+                    raise ValueError("partial payload file must be a regular file with no hard links")
+                with target.open("r+b", buffering=0) as fh:
+                    fh.truncate(file.length)
+            else:
+                with target.open("x+b", buffering=0) as fh:
+                    if file.length:
+                        fh.truncate(file.length)
+
+        if resume:
+            with self._io_lock:
+                for index, expected in enumerate(self.torrent.hashes):
+                    size = self.torrent.piece_size(index)
+                    data = self._read_at_locked(index * self.torrent.piece_length, size)
+                    if len(data) == size and sha1(data).digest() == expected:
+                        self.verified.add(index)
 
     def _pool(self):
         if self._executor is None:
             self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cbtorrent-io")
         return self._executor
 
-    def write(self, index, data):
-        # Run SHA-1 outside the I/O lock so hashing never blocks concurrent reads.
-        if len(data) != self.torrent.piece_size(index) or sha1(data).digest() != self.torrent.hashes[index]:
-            raise ValueError("cannot commit an unverified piece")
-        with self._io_lock:
+    def _get_fd_locked(self, file_idx: int):
+        if self._closed:
+            raise OSError("storage is closed")
+        fh = self._fds.get(file_idx)
+        if fh is not None:
+            self._fds.move_to_end(file_idx)
+            return fh
+        if len(self._fds) >= MAX_OPEN_FILES:
+            old_idx, old_fh = self._fds.popitem(last=False)
+            try:
+                if old_idx in self._dirty_files:
+                    old_fh.flush()
+                    os.fsync(old_fh.fileno())
+                    self._dirty_files.discard(old_idx)
+            finally:
+                old_fh.close()
+        file = self.torrent.files[file_idx]
+        target = self.part.joinpath(*file.path)
+        reject_symlinks(target)
+        fh = target.open("r+b", buffering=0)
+        self._fds[file_idx] = fh
+        return fh
+
+    def _write_at_locked(self, start: int, data: bytes):
+        if not self.torrent.multi_file:
             if self.stream is None:
                 raise OSError("storage is closed")
-            self.stream.seek(index * self.torrent.piece_length)
+            self.stream.seek(start)
             view = memoryview(data)
             while view:
                 written = self.stream.write(view)
                 if not written:
                     raise OSError("short disk write")
                 view = view[written:]
+            return
+        if self._closed:
+            raise OSError("storage is closed")
+        pos = 0
+        total = len(data)
+        view = memoryview(data)
+        index = bisect_right(self._ends, start)
+        while pos < total and index < len(self.torrent.files):
+            file = self.torrent.files[index]
+            take = min(total - pos, file.offset + file.length - start)
+            if take:
+                fh = self._get_fd_locked(index)
+                fh.seek(start - file.offset)
+                sub = view[pos:pos + take]
+                while sub:
+                    written = fh.write(sub)
+                    if not written:
+                        raise OSError("short disk write")
+                    sub = sub[written:]
+                self._dirty_files.add(index)
+                pos += take
+                start += take
+            index += 1
+        if pos != total:
+            raise OSError("write exceeded multi-file manifest bounds")
+
+    def _read_at_locked(self, start: int, length: int) -> bytes:
+        if not self.torrent.multi_file:
+            if self.stream is None:
+                raise OSError("storage is closed")
+            self.stream.seek(start)
+            return self.stream.read(length)
+        if self._closed:
+            raise OSError("storage is closed")
+        out = bytearray()
+        index = bisect_right(self._ends, start)
+        while len(out) < length and index < len(self.torrent.files):
+            file = self.torrent.files[index]
+            take = min(length - len(out), file.offset + file.length - start)
+            if take:
+                fh = self._get_fd_locked(index)
+                fh.seek(start - file.offset)
+                chunk = fh.read(take)
+                if len(chunk) != take:
+                    raise OSError("short disk read")
+                out.extend(chunk)
+                start += take
+            index += 1
+        return bytes(out)
+
+    def write(self, index, data):
+        # Run SHA-1 outside the I/O lock so hashing never blocks concurrent reads.
+        if len(data) != self.torrent.piece_size(index) or sha1(data).digest() != self.torrent.hashes[index]:
+            raise ValueError("cannot commit an unverified piece")
+        with self._io_lock:
+            self._write_at_locked(index * self.torrent.piece_length, data)
             self.verified.add(index)
 
     async def write_async(self, index, data):
@@ -75,95 +218,64 @@ class Storage:
         if offset + length > self.torrent.piece_size(index):
             raise ValueError("block crosses piece boundary")
         with self._io_lock:
-            if self.stream is None:
-                raise OSError("storage is closed")
-            self.stream.seek(index * self.torrent.piece_length + offset)
-            data = self.stream.read(length)
+            data = self._read_at_locked(index * self.torrent.piece_length + offset, length)
         if len(data) != length:
             raise OSError("short disk read")
         return data
 
     def _close_stream(self):
         with self._io_lock:
+            self._closed = True
             if self.stream is not None:
                 self.stream.close()
                 self.stream = None
+            while self._fds:
+                _, fh = self._fds.popitem(last=False)
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+
+    def _fsync_and_close_locked(self):
+        if not self.torrent.multi_file:
+            if self.stream is not None:
+                self.stream.flush()
+                os.fsync(self.stream.fileno())
+                self.stream.close()
+                self.stream = None
+        else:
+            while self._fds:
+                idx, fh = self._fds.popitem(last=False)
+                try:
+                    if idx in self._dirty_files:
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                        self._dirty_files.discard(idx)
+                finally:
+                    fh.close()
+        self._closed = True
 
     def publish(self):
-        if self.torrent.multi_file:
-            raise ValueError("multi-file publication requires publish_async")
         if len(self.verified) != len(self.torrent.hashes):
             raise ValueError("download is incomplete")
+        reject_symlinks(self.output)
+        if self.output.exists() or self.output.is_symlink():
+            raise FileExistsError(self.output)
         with self._io_lock:
-            self.stream.flush()
-            os.fsync(self.stream.fileno())
-        self._close_stream()
-        os.link(self.part, self.output)
-        self.part.unlink()
+            self._fsync_and_close_locked()
+        if not self.torrent.multi_file:
+            os.link(self.part, self.output)
+            self.part.unlink()
+        else:
+            # Atomic O(1) directory publication: zero extra disk space and zero copy pass.
+            os.rename(self.part, self.output)
 
     async def publish_async(self):
-        if not self.torrent.multi_file:
-            await asyncio.get_running_loop().run_in_executor(self._pool(), self.publish)
-            self.close()
-            return
-        if len(self.verified) != len(self.torrent.hashes):
-            raise ValueError("download is incomplete")
-        self.stream.flush()
-        os.fsync(self.stream.fileno())
-        reject_symlinks(self.output)
-        # Build a complete directory privately. Keep the verified spool until
-        # every destination has been exclusively linked, so failures can resume.
-        with tempfile.TemporaryDirectory(dir=self.output.parent,
-                                         prefix=".cbtorrent-publish-") as temporary:
-            stage = Path(temporary)
-            for file in self.torrent.files:
-                target = stage.joinpath(*file.path)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                self.stream.seek(file.offset)
-                with target.open("xb") as destination:
-                    remaining = file.length
-                    while remaining:
-                        data = self.stream.read(min(remaining, 1024 * 1024))
-                        if not data:
-                            raise OSError("short disk read during publication")
-                        destination.write(data)
-                        remaining -= len(data)
-                        await asyncio.sleep(0)
-                    destination.flush()
-                    os.fsync(destination.fileno())
-                await asyncio.sleep(0)
-            reject_symlinks(self.output)
-            self.output.mkdir()  # Exclusive, including an existing empty folder.
-            linked, directories = [], [self.output]
-            try:
-                for file in self.torrent.files:
-                    target = self.output.joinpath(*file.path)
-                    parent = self.output
-                    for part in file.path[:-1]:
-                        parent = parent / part
-                        if not parent.exists():
-                            parent.mkdir()
-                            directories.append(parent)
-                        reject_symlinks(parent)
-                    reject_symlinks(target)
-                    os.link(stage.joinpath(*file.path), target)
-                    linked.append(target)
-                    await asyncio.sleep(0)
-            except BaseException:
-                # Remove only entries created here, never unrelated user data.
-                for target in reversed(linked):
-                    target.unlink()
-                for directory in reversed(directories):
-                    try:
-                        directory.rmdir()
-                    except OSError:
-                        pass
-                raise
+        await asyncio.get_running_loop().run_in_executor(self._pool(), self.publish)
         self.close()
-        self.part.unlink()
 
     def close(self):
-        # Drain any in-flight background write before closing the OS file handle.
+        # Drain any in-flight background write before closing OS file handles.
         if self._executor is not None:
             self._executor.shutdown(wait=True)
             self._executor = None

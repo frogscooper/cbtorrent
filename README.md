@@ -622,8 +622,8 @@ size and failure counts before the medians. First results:
 - Bounded bencoding; single-file and multi-file v1 metainfo; canonical info hashing
 - TCP and BEP 29 uTP (`cbtorrent/utp.py`, LEDBAT delay congestion control, SACK/retransmit, `--transport tcp|auto|utp`)
 - MSE/PE protocol encryption (`cbtorrent/mse.py`, 768-bit DH + RC4 with bounded padding and deadlines, `--encryption off|auto|prefer|require`)
-- Handshake, bitfield/have, choke, pipelined 16 KiB requests, and bounded outbound Tit-for-Tat reciprocity (`ChokeController`)
-- Concurrent pieces, rarest-first among known peers, bounded connection cache, safe resume
+- Handshake, bitfield/have, BEP 6 Fast Extension (`HAVE_ALL`, `HAVE_NONE`, `SUGGEST_PIECE`, `REJECT_REQUEST`, `ALLOWED_FAST`), choke, pipelined 16 KiB requests, and bounded outbound Tit-for-Tat reciprocity (`ChokeController`)
+- Concurrent pieces, rarest-first among known peers, bounded connection cache, safe hash-verified resume, and direct sparse multi-file storage with instant O(1) directory publication (zero 2× disk space copy)
 - Incoming upload listener during downloads; standalone seed server (TCP + optional uTP and MSE)
 - HTTP(S) and IPv4 UDP trackers; explicit IPv4/IPv6 peers
 - Bounded IPv4 DHT discovery, announcements, KRPC query responses, and persistent routing-table cache

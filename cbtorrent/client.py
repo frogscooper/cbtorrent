@@ -418,7 +418,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     peer = await open_peer(address, step)
                 step[0] = "wait"
                 if duplicate is not None:
-                    if (duplicate not in remaining or duplicate not in peer.available
+                    if (duplicate not in remaining or duplicate not in peer.requestable()
                             or duplicate not in pieces or pieces[duplicate].invalid):
                         return
                     index = duplicate
@@ -427,7 +427,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         missing = remaining - claimed
                         if not missing:
                             return
-                        useful = peer.available & missing
+                        useful = peer.requestable() & missing
                         if useful:
                             break
                         await peer.receive()
@@ -568,7 +568,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         wanted = remaining - claimed
         now = perf_counter()
         return [p for p, s in sessions.items() if p not in busy and p not in retired
-                and retry_at.get(p, 0) <= now and s.handshaken and s.available & wanted]
+                and retry_at.get(p, 0) <= now and s.handshaken and s.requestable() & wanted]
 
     async def stream(address):
         """Like transfer(), but keep one connection busy across consecutive pieces.
@@ -606,7 +606,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     missing = remaining - claimed
                     if not missing:
                         return
-                    if peer.available & missing:
+                    if peer.requestable() & missing:
                         break
                     await peer.receive()
                 state = ActiveTransfer(-1, 0, 0, perf_counter())
@@ -621,7 +621,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     # pieces need the policy's consent.
                     if claims[0] and not policy.continue_stream(address, make_context(), idle_ready_peers()):
                         return None
-                    useful = peer.available & (remaining - claimed)
+                    useful = peer.requestable() & (remaining - claimed)
                     if not useful:
                         return None
                     if hasattr(policy, "prefer_abundant") and policy.prefer_abundant(address, make_context()):
@@ -878,13 +878,13 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 # Offer the policy connected, unchoked peers with wanted pieces.
                 # While dials are pending, a slot never waits on a dead address.
                 ready = [p for p in candidates if p in sessions and sessions[p].handshaken
-                         and sessions[p].available & (remaining - claimed)]
+                         and sessions[p].requestable() & (remaining - claimed)]
                 if ready:
                     candidates = ready
                 elif dialing:
                     break
                 useful_candidates = [p for p in candidates if p not in sessions
-                                     or sessions[p].available & (remaining - claimed)]
+                                     or sessions[p].requestable() & (remaining - claimed)]
                 if useful_candidates:
                     candidates = useful_candidates
                 started = perf_counter()
@@ -914,7 +914,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     and remaining <= claimed and len(remaining) <= slots[0]):
                 now = perf_counter()
                 idle_tail = [p for p, s in sessions.items() if p not in busy and p not in retired
-                             and retry_at.get(p, 0) <= now and s.handshaken and s.available & remaining]
+                             and retry_at.get(p, 0) <= now and s.handshaken and s.requestable() & remaining]
                 ctx_tail = make_context()
                 for task, owner in tuple(tasks.items()):
                     if task in stalled_tasks:
@@ -946,7 +946,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     if state is None:
                         continue
                     candidates = [p for p in candidates_for(busy) if p not in sessions
-                                  or index in sessions[p].available]
+                                  or index in sessions[p].requestable()]
                     if not candidates:
                         continue
                     delay = endgame_delay - (perf_counter() - state.last_progress)

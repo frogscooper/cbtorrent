@@ -133,25 +133,125 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(rep["uploaded_bytes"], 32768)
         self.assertEqual(out.read_bytes(), payload)
 
-    async def test_multifile_download(self):
+    async def test_multifile_download_direct_storage_and_resume(self):
         folder = self.root / "album"
         (folder / "sub").mkdir(parents=True)
-        f1 = b"alpha-track-" * 3000
-        f2 = b"beta-track-" * 3000
+        # Boundary falls mid-piece across 3 files including a 0-byte empty file.
+        f1 = b"alpha-track-" * 1500
+        f2 = b"beta-track-" * 4000
         (folder / "a.bin").write_bytes(f1)
+        (folder / "empty.txt").write_bytes(b"")
         (folder / "sub" / "b.bin").write_bytes(f2)
         torrent = create(folder, self.root / "album.torrent", piece_length=32768)
+
+        # Direct sparse multi-file staging directory + hash-verified resume.
+        out = self.root / "album_out"
+        part_dir = out.with_name(out.name + ".part")
+        raw = f1 + f2
+        st1 = Storage(torrent, out)
+        try:
+            self.assertTrue(part_dir.is_dir())
+            await st1.write_async(0, raw[:32768])
+        finally:
+            st1.close()
+
         source = FileSource(torrent, folder)
         self.addCleanup(source.close)
         seeder = SeedServer(torrent, source)
         port = await seeder.start("127.0.0.1", 0)
         self.addAsyncCleanup(seeder.close)
 
-        out = self.root / "album_out"
-        rep = await download(torrent, [("127.0.0.1", port)], out, timeout=5.0, piece_timeout=10.0)
+        rep = await download(torrent, [("127.0.0.1", port)], out, resume=True, timeout=5.0, piece_timeout=10.0)
         self.assertTrue(rep["complete"])
+        self.assertEqual(rep["resumed_bytes"], 32768)
+        self.assertFalse(part_dir.exists())
         self.assertEqual((out / "a.bin").read_bytes(), f1)
+        self.assertEqual((out / "empty.txt").read_bytes(), b"")
         self.assertEqual((out / "sub" / "b.bin").read_bytes(), f2)
+
+    async def test_bep6_fast_extension_have_all_allowed_fast_and_reject(self):
+        src, payload, torrent = self._make_torrent(size=2 * 32768)
+        fast_reserved = b"\x00\x00\x00\x00\x00\x00\x00\x04"
+
+        # Peer 1: stays CHOKED forever, sends HAVE_ALL + ALLOWED_FAST(0), serves piece 0 only.
+        async def handle_allowed_fast(reader, writer):
+            try:
+                hs = await reader.readexactly(68)
+                if hs[:20] != PROTOCOL or hs[28:48] != torrent.info_hash:
+                    return
+                writer.write(PROTOCOL + fast_reserved + torrent.info_hash + b"-FA0001-allowedfast!")
+                writer.write(message(14))  # HAVE_ALL
+                writer.write(message(17, struct.pack("!I", 0)))  # ALLOWED_FAST(0)
+                await writer.drain()
+                while True:
+                    size = struct.unpack("!I", await reader.readexactly(4))[0]
+                    if size == 0:
+                        continue
+                    body = await reader.readexactly(size)
+                    kind, data = body[0], body[1:]
+                    if kind == 6:
+                        idx, off, length = struct.unpack("!III", data)
+                        if idx == 0:
+                            writer.write(message(7, struct.pack("!II", 0, off) + payload[off:off + length]))
+                        else:
+                            writer.write(message(16, data))  # REJECT_REQUEST for non-allowed piece
+                        await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionError, OSError):
+                pass
+            finally:
+                writer.close()
+
+        # Peer 2: rejects piece 1 immediately on first connect (tests fast REJECT_REQUEST failover),
+        # while Peer 3 (normal SeedServer) serves piece 1 cleanly.
+        rejected_once = [False]
+
+        async def handle_rejector(reader, writer):
+            try:
+                hs = await reader.readexactly(68)
+                if hs[:20] != PROTOCOL or hs[28:48] != torrent.info_hash:
+                    return
+                writer.write(PROTOCOL + fast_reserved + torrent.info_hash + b"-FA0002-rejectorpeer")
+                writer.write(message(14))  # HAVE_ALL
+                writer.write(message(1))   # UNCHOKE
+                await writer.drain()
+                while True:
+                    size = struct.unpack("!I", await reader.readexactly(4))[0]
+                    if size == 0:
+                        continue
+                    body = await reader.readexactly(size)
+                    if body[0] == 6:
+                        rejected_once[0] = True
+                        writer.write(message(16, body[1:]))  # REJECT_REQUEST immediately!
+                        await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionError, OSError):
+                pass
+            finally:
+                writer.close()
+
+        srv_fast = await asyncio.start_server(handle_allowed_fast, "127.0.0.1", 0)
+        srv_rej = await asyncio.start_server(handle_rejector, "127.0.0.1", 0)
+        self.addAsyncCleanup(srv_fast.close)
+        self.addAsyncCleanup(srv_rej.close)
+
+        partial = FileSource(torrent, src)
+        self.addCleanup(partial.close)
+        partial.verified = {1}
+        seed1 = SeedServer(torrent, partial)
+        p_seed1 = await seed1.start("127.0.0.1", 0)
+        self.addAsyncCleanup(seed1.close)
+
+        out = self.root / "bep6.bin"
+        rep = await download(
+            torrent,
+            [
+                ("127.0.0.1", srv_fast.sockets[0].getsockname()[1]),
+                ("127.0.0.1", srv_rej.sockets[0].getsockname()[1]),
+                ("127.0.0.1", p_seed1),
+            ],
+            out, timeout=5.0, piece_timeout=10.0,
+        )
+        self.assertTrue(rep["complete"])
+        self.assertEqual(out.read_bytes(), payload)
 
     async def test_magnet_metadata_exchange(self):
         src, payload, torrent = self._make_torrent(size=2 * 32768)

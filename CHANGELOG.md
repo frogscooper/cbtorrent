@@ -43,6 +43,14 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   zero-overhead `HAVE` offers only to peers lacking a piece, serving only
   verified blocks), and opt-in privacy-safe aggregate network priors
   (`cbtorrent/priors.py`, `--network-priors`, `--network-priors-path`).
+- BEP 6 Fast Extension (`HAVE_ALL`, `HAVE_NONE`, `SUGGEST_PIECE`,
+  `REJECT_REQUEST`, `ALLOWED_FAST`) across `extensions.py`, `wire.py`,
+  `seeder.py`, `client.py`, and `magnet.py` (enabling zero-bitfield seeds,
+  choked `ALLOWED_FAST` downloads, and immediate failover on rejected blocks).
+- Direct sparse multi-file storage in `cbtorrent/storage.py`: verified pieces
+  write directly into sparse files inside `<output>.part/` through a bounded
+  LRU file-descriptor cache (max 64 open FDs) and publish atomically in O(1)
+  via `os.rename`, eliminating the 2× temporary disk space and final copy pass.
 - Made FlowNet (`--policy flownet`, `FlowNetPolicy`) the default and sole peer
   policy across CLI, GUI, `download()`, and benchmarks, removing the earlier
   experimental policies (`heuristic`, `bandit`, `adaptive`, `optimistic`,
