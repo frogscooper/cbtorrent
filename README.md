@@ -635,11 +635,12 @@ size and failure counts before the medians. First results:
 - JSON metrics and per-peer observations
 - Desktop GUI as the default launch path with multi-torrent queue and session persistence; headless subcommands for scripts and CI
 
-Defaults for downloads: 4 concurrent pieces, up to 16 outbound connections (8 half-open
-attempts ahead of transfers), 8 pipelined requests per peer, 15 s I/O timeout, 120 s
-piece deadline. Up to 200 peer candidates and
-the first 8 unique tracker URLs. Incoming clients use a separate cap equal to
-`--max-connections`. Run `python -m cbtorrent download --help` for the full flag list.
+Defaults for downloads: 4 initial concurrency, up to 48 outbound connections (FlowNet
+adapts active slots up to `--max-connections`, up to 24 half-open dial-ahead attempts),
+8 initial pipelined requests per peer (FlowNet BDP-scales up to 120), 15 s I/O timeout,
+120 s piece deadline. Up to 500 peer candidates and the first 8 unique tracker URLs.
+Incoming clients use a separate cap equal to `--max-connections`. Run
+`python -m cbtorrent download --help` for the full flag list.
 
 ## Limits
 

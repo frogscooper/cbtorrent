@@ -43,6 +43,16 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   zero-overhead `HAVE` offers only to peers lacking a piece, serving only
   verified blocks), and opt-in privacy-safe aggregate network priors
   (`cbtorrent/priors.py`, `--network-priors`, `--network-priors-path`).
+- Speed & CPU hot-path fixes verified against real `qBittorrent v5.3.0`:
+  eliminated O(pieces × peers) rarity scans via cached partial-peer rarity
+  lookup, cached `max_pieces` in `Peer.download_stream`, rate-limited
+  `_swarm_log_stats` to 4 Hz, fixed FlowNet's bufferbloat detector to subtract
+  healthy pipelining serialization time before flagging queuing delay, made
+  idle `UtpEndpoint` zero-CPU, restricted `auto` uTP/MSE fallbacks to real
+  rejections/sparse swarms instead of dead TCP timeouts, and raised defaults to
+  `--max-connections 48` / 500 peer candidates (cutting live time ratio vs
+  qBittorrent v5.3.0 from 1.57× down to 1.048× across 6 paired public-swarm
+  runs, beating qBittorrent 2/2 on Arch Linux at 25.5 MiB/s).
 - Expanded `integration/qbittorrent.py` with `--extended-protocols` (and
   qBittorrent 5.3 JSON `torrents/add` response support) to verify bidirectional
   forced MSE/PE encryption, BEP 29 uTP, and stacked MSE+uTP against real

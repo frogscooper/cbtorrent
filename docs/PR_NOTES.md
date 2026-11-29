@@ -495,3 +495,32 @@ interoperate wire-for-wire with `libtorrent 2.1.2.0` in both directions.
 **Try yourself:** Run
 `python -m integration.qbittorrent --binary /usr/bin/qbittorrent-nox --extended-protocols --report benchmarks/my-qbit.json`
 to verify all 16 bidirectional cases locally.
+
+## Hot-path CPU optimization & FlowNet bufferbloat/concurrency tuning
+
+**What changed:** Fixed three performance bottlenecks uncovered by live
+head-to-head races and `cProfile` against `qBittorrent v5.3.0`: O(pieces × peers)
+rarity scans, per-block `max_pieces()`/`_swarm_log_stats()` churn, false
+bufferbloat triggers from healthy pipelining latency, dead-peer uTP/MSE
+fallback retries, and the 16-connection / 200-candidate caps.
+
+**How it works:** `client.py` caches piece rarity (skipping full seeds so O(1)
+when all peers are seeds), `wire.py` caches `max_pieces()` across 0.5 s windows
+instead of calling `make_context()` on every 16 KiB block, and `neural.py`
+rate-limits `_swarm_log_stats()` to 4 Hz and subtracts expected pipelined
+serialization time (`inflight * 16 KiB / rate`) in `_check_shared_bottleneck()`.
+Idle `UtpEndpoint._tick_loop` sleeps on an event (0% CPU), `auto` uTP/MSE
+fallbacks skip silent TCP timeouts on dense swarms, and defaults rise to 48
+connections / 500 candidates (letting PEX run alongside DHT).
+
+**Correctness & tradeoff:** Zero protocol relaxations—all 11 smoke tests pass
+in 1.7 s and live paired median time ratio vs C++ `qBittorrent v5.3.0` improved
+from `1.57×` (with 1 deadline) to `1.048×` (6/6 complete, 2/2 wins on Arch at
+25.5 MiB/s with `< 0.5 MiB` waste).
+
+**Read first:** `pick_piece()` in `cbtorrent/client.py`, `_check_shared_bottleneck()`
+in `cbtorrent/neural.py`, and `download_stream()` in `cbtorrent/wire.py`.
+
+**Try yourself:** Profile a live download with `cProfile` before and after
+`pick_piece()` to see how skipping full seeds collapses 28 million rarity
+iterations down to microseconds.

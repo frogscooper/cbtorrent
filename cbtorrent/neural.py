@@ -24,8 +24,6 @@ import math
 import random
 from time import perf_counter
 
-from .policy import Observation
-
 BLOCK_SIZE = 16 * 1024
 FEATURE_DIM = 12
 HIDDEN_DIM = 16
@@ -478,11 +476,11 @@ class NeuralPolicy:
     abandon_min_elapsed = 0.25
     abandon_interval = 0.20
 
-    def __init__(self, *, start_slots=10, max_slots=16, epoch_seconds=1.0, min_gain=0.05,
+    def __init__(self, *, start_slots=16, max_slots=48, epoch_seconds=1.0, min_gain=0.05,
                  initial_window=16, max_window=120, exploration_beta=0.35,
                  pandora_margin=1.5, priors=None, seed=2026, clock=None):
-        if not 1 <= start_slots <= max_slots <= 64:
-            raise ValueError("require 1 <= start_slots <= max_slots <= 64")
+        if not 1 <= start_slots <= max_slots <= 128:
+            raise ValueError("require 1 <= start_slots <= max_slots <= 128")
         if not math.isfinite(epoch_seconds) or epoch_seconds <= 0:
             raise ValueError("epoch_seconds must be positive and finite")
         if not 0 <= min_gain < 1:
@@ -536,6 +534,7 @@ class NeuralPolicy:
         self.dead_peers_seen: set = set()
         self.evicted_peers: set = set()
         self._stats_dirty = True
+        self._stats_at = 0.0
         self._cached_stats = (math.log(256 * 1024), 1.0, 0)
 
         # Diagnostics.
@@ -577,7 +576,8 @@ class NeuralPolicy:
         variance collapse if the first few sampled peers happen to have similar
         slow speeds while unexplored faster peers remain in the swarm.
         """
-        if not self._stats_dirty:
+        now = self.clock()
+        if not self._stats_dirty or (self._stats_at > 0.0 and now - self._stats_at < 0.25):
             return self._cached_stats
         logs = []
         for st in self.peers.values():
@@ -597,6 +597,7 @@ class NeuralPolicy:
             res = (mu, pred_sigma, n)
         self._cached_stats = res
         self._stats_dirty = False
+        self._stats_at = now
         return res
 
     def _p_live(self) -> float:
@@ -774,31 +775,39 @@ class NeuralPolicy:
         self.epoch_bytes += size
         self._maybe_end_epoch(now)
 
-    def _check_shared_bottleneck(self) -> bool:
-        """Detect correlated cross-peer queuing delay (local ISP downlink saturation)."""
+    def _check_shared_bottleneck(self, goodput: float) -> bool:
+        """Detect correlated unexplained cross-peer queuing delay (ISP bufferbloat).
+
+        Subtracts each peer's expected healthy pipelining serialization time
+        (inflight * BLOCK_SIZE / rate) so full BDP pipelines never false-trigger.
+        """
         checked = bloated = 0
         candidates = self._active_peers_snapshot or tuple(self.peers)
         for peer in candidates:
             st = self.peers.get(peer)
             if st is None or st.min_rtt is None or st.ewma_rtt is None or st.blocks_seen < 4:
                 continue
+            rate = max(st.drain_rate or 0.0, st.short_rate or 0.0)
+            if rate <= 0.0:
+                continue
             checked += 1
-            if (st.ewma_rtt - st.min_rtt > 0.015
-                    and st.ewma_rtt / max(st.min_rtt, 0.005) > 1.35):
+            expected_rtt = st.min_rtt + (max(0, st.last_inflight - 1) * BLOCK_SIZE) / max(rate, 32768.0)
+            excess = st.ewma_rtt - expected_rtt
+            if excess > 0.080 and st.ewma_rtt / max(expected_rtt, 0.01) > 1.50:
                 bloated += 1
-        if checked < 3:
+        if checked < 4:
             return False
         frac = bloated / checked
-        if frac >= 0.60:
+        if frac >= 0.70 and (self.reference is None or goodput <= self.reference * 0.98):
             self.bufferbloat_events += 1
-            self.congestion_scale = max(0.65, self.congestion_scale * 0.85)
+            self.congestion_scale = max(0.75, self.congestion_scale * 0.90)
             # Invalidate window caches so active streams drain excess queues promptly.
             for peer in candidates:
                 st = self.peers.get(peer)
                 if st is not None:
                     st.cached_window = None
             return True
-        if frac < 0.25 and self.congestion_scale < 1.0:
+        if frac < 0.30 and self.congestion_scale < 1.0:
             self.congestion_scale = min(1.0, self.congestion_scale + 0.05)
         return False
 
@@ -811,7 +820,7 @@ class NeuralPolicy:
         if len(self.history) > 64:
             del self.history[0]
         self.epoch_start, self.epoch_bytes = now, 0
-        congested = self._check_shared_bottleneck()
+        congested = self._check_shared_bottleneck(goodput)
         if self.trial:
             if not congested and self.reference is not None and goodput > self.reference * (1.0 + self.min_gain):
                 self.accepted, self.reference = self.slots, goodput
@@ -822,9 +831,10 @@ class NeuralPolicy:
             self.reference = goodput if self.reference is None else max(
                 goodput, 0.5 * self.reference + 0.5 * goodput)
         if congested:
-            # Local link is bufferbloated: avoid adding slots and ease concurrency if wide.
-            if self.slots > 4 and (self.reference is None or goodput <= self.reference * (1.0 + self.min_gain)):
-                self.slots = max(4, self.slots - 2)
+            # Local link is genuinely bufferbloated: pause expansion and gently trim excess slots.
+            floor_slots = min(self.accepted, max(8, self.start_slots // 2))
+            if self.slots > floor_slots and (self.reference is None or goodput <= self.reference * 0.98):
+                self.slots = max(floor_slots, self.slots - 2)
                 self.accepted = min(self.accepted, self.slots)
             self.cooldown = max(self.cooldown, 2)
         elif self.cooldown:
@@ -947,7 +957,7 @@ class NeuralPolicy:
     def dial_concurrency(self, max_connections: int) -> int:
         """Scale half-open dials with dead-peer rate, strictly within max_connections."""
         p_live = self._p_live()
-        target = 16 if p_live < 0.55 else (12 if p_live < 0.80 else 8)
+        target = 24 if p_live < 0.65 else 16
         return max(1, min(max_connections, target))
 
     def rank_dial_candidates(self, candidates, sources: dict, referrers: dict | None = None):
@@ -1058,7 +1068,8 @@ class NeuralPolicy:
         if pred is None:
             return 0.0
         rate, sigma, phi = pred
-        fails = observations.get(peer, Observation()).failures
+        obs = observations.get(peer)
+        fails = obs.failures if obs is not None else 0
         hazard = self.net.predict_hazard(phi)
         hazard_penalty = 0.55 if optimistic else 0.85
         reliability = max(0.15, 1.0 - hazard_penalty * hazard)

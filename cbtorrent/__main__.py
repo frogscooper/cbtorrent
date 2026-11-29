@@ -126,7 +126,7 @@ def build_parser():
     get.add_argument("--piece-timeout", type=float, default=120.0)
     get.add_argument("--pipeline", type=int, default=8)
     get.add_argument("--concurrency", type=int, default=4)
-    get.add_argument("--max-connections", type=int, default=16)
+    get.add_argument("--max-connections", type=int, default=48)
     get.add_argument("--peer-retries", type=int, default=2,
                      help="reconnections per peer after temporary failures (0..8)")
     get.add_argument("--retry-delay", type=float, default=0.5,

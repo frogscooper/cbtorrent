@@ -651,6 +651,7 @@ class UtpEndpoint:
         self.transport: asyncio.DatagramTransport | None = None
         self.sockname: tuple | None = None
         self._conns: dict[tuple, UtpConnection] = {}
+        self._has_conns = asyncio.Event()
         self._ticker: asyncio.Task | None = None
         self._closed = False
 
@@ -667,6 +668,10 @@ class UtpEndpoint:
     async def _tick_loop(self) -> None:
         try:
             while not self._closed:
+                if not self._conns:
+                    self._has_conns.clear()
+                    await self._has_conns.wait()
+                    continue
                 await asyncio.sleep(TICK_INTERVAL)
                 now = self.clock()
                 for conn in tuple(self._conns.values()):
@@ -715,6 +720,7 @@ class UtpEndpoint:
             conn.ack_nr = seq_nr
             conn.last_remote_ts_diff_us = (timestamp_us(self.clock()) - ts_us) & 0xFFFFFFFF
             self._conns[accept_key] = conn
+            self._has_conns.set()
             conn.send_state()
             self.on_accept(conn.reader, conn.writer)
 
@@ -742,6 +748,7 @@ class UtpEndpoint:
         send_id = (recv_id + 1) & 0xFFFF
         conn = UtpConnection(self, norm_addr, recv_id=recv_id, send_id=send_id, initiator=True)
         self._conns[(norm_addr, recv_id)] = conn
+        self._has_conns.set()
         conn.send_syn()
         try:
             async with asyncio.timeout(timeout):

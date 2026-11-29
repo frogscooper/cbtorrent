@@ -307,19 +307,22 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(rep["complete"])
         self.assertEqual(out.read_bytes(), payload)
 
-        # Verify shared-bottleneck detection & priors decay bounds.
+        # Verify true ISP bufferbloat detection (unexplained queuing >> expected pipelined RTT) & priors decay.
         clock = [0.0]
         p = NeuralPolicy(start_slots=8, max_slots=16, epoch_seconds=1.0, clock=lambda: clock[0])
         peers = [("127.0.0.1", 7000 + i) for i in range(4)]
         for peer in peers:
             p.stream_started(peer)
-            for _ in range(6):
-                p.record_telemetry(peer, 0, BLOCK_SIZE, 0.04, 8, clock[0])
+            for b in range(6):
+                p.record_telemetry(peer, 0, BLOCK_SIZE, 0.04, 4, clock[0] + b * 0.015)
         p._active_peers_snapshot = tuple(peers)
-        p.record_bytes(1024 * 1024)
+        p.record_bytes(2 * 1024 * 1024)
+        clock[0] += 1.2
+        p.record_bytes(2 * 1024 * 1024)  # establish reference goodput
+        # Now 3/4 (75% >= 70%) peers maintain 1 MiB/s drain rate while ISP queuing jumps to 300ms.
         for peer in peers[:3]:
-            for _ in range(12):
-                p.record_telemetry(peer, 1, BLOCK_SIZE, 0.10, 12, clock[0])
+            for b in range(16):
+                p.record_telemetry(peer, 1, BLOCK_SIZE, 0.30, 4, clock[0] + b * 0.015)
         clock[0] += 1.2
         p.record_bytes(1024 * 1024)
         self.assertGreaterEqual(p.bufferbloat_events, 1)

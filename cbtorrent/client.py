@@ -56,7 +56,7 @@ def loopback_host(host):
 
 
 async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=120.0,
-                   pipeline=8, policy=None, concurrency=4, max_connections=16,
+                   pipeline=8, policy=None, concurrency=4, max_connections=48,
                    resume=False, use_trackers=True, listen_host="127.0.0.1",
                    listen_port=0, progress=None, observe=None,
                    use_dht=False, dht_bootstrap=None, dht_cache=None, peer_retries=2, retry_delay=0.5,
@@ -72,8 +72,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     BEP 29 uTP transport (`transport`: tcp|auto|utp) are supported.
     """
     peers = list(dict.fromkeys(peers))
-    if len(peers) > 200:
-        raise ValueError("provide at most 200 distinct peers")
+    if len(peers) > 500:
+        raise ValueError("provide at most 500 distinct peers")
     if encryption not in ("off", "auto", "prefer", "require"):
         raise ValueError("encryption must be off, auto, prefer, or require")
     if transport not in ("tcp", "auto", "utp"):
@@ -81,8 +81,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     if (not math.isfinite(timeout) or not math.isfinite(piece_timeout)
             or timeout <= 0 or piece_timeout <= 0 or not 1 <= pipeline <= 128):
         raise ValueError("timeouts must be positive; pipeline must be 1..128")
-    if not 1 <= concurrency <= max_connections <= 64:
-        raise ValueError("require 1 <= concurrency <= max_connections <= 64")
+    if not 1 <= concurrency <= max_connections <= 128:
+        raise ValueError("require 1 <= concurrency <= max_connections <= 128")
     if (not isinstance(peer_retries, int) or not 0 <= peer_retries <= 8
             or not math.isfinite(retry_delay) or not 0.01 <= retry_delay <= 30):
         raise ValueError("peer_retries must be 0..8; retry_delay must be 0.01..30")
@@ -158,7 +158,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 return
             source_hosts = pex_sources.setdefault(remote[0], set())
             for address in addresses:
-                if len(peers) >= 200 or len(pex_hosts) >= 100 or len(source_hosts) >= 25:
+                if len(peers) >= 500 or len(pex_hosts) >= 200 or len(source_hosts) >= 25:
                     break
                 if address[0] in pex_hosts or address in peers:
                     continue
@@ -236,7 +236,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                                     event=event, timeout=min(timeout, 10.0))
             metrics.tracker_response_bytes += result.response_bytes
             for address in result.peers:
-                if address not in peers and len(peers) < 200:
+                if address not in peers and len(peers) < 500:
                     peers.append(address)
                     peer_sources.setdefault(address, "tracker")
                     schedule_changed.set()
@@ -315,9 +315,16 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             try:
                 async with asyncio.timeout(c_timeout):
                     reader, writer = await asyncio.open_connection(*address)
-            except (OSError, TimeoutError):
+            except ConnectionRefusedError:
                 if transport == "auto" and utp_endpoint is not None:
                     reader, writer = await utp_endpoint.connect(address, timeout=min(c_timeout, 2.0))
+                    utp_peers.add(address)
+                else:
+                    raise
+            except (OSError, TimeoutError):
+                # Only pay a uTP timeout probe on silent TCP timeouts when live peers are scarce.
+                if transport == "auto" and utp_endpoint is not None and len(sessions) < 4:
+                    reader, writer = await utp_endpoint.connect(address, timeout=min(c_timeout, 1.5))
                     utp_peers.add(address)
                 else:
                     raise
@@ -356,7 +363,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         step[0] = "handshake"
         try:
             await peer.handshake(peer_id)
-        except (ValueError, OSError, asyncio.TimeoutError, asyncio.IncompleteReadError) as exc:
+        except (ValueError, ConnectionResetError, asyncio.IncompleteReadError) as exc:
             if encryption == "auto" and not use_mse and address not in mse_peers:
                 mse_peers.add(address)
                 immediate_retry.add(address)
@@ -431,7 +438,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         if useful:
                             break
                         await peer.receive()
-                    index = min(useful, key=lambda i: (sum(i in p.available for p in sessions.values()), i))
+                    index = pick_piece(useful)
                 claimed.add(index)
                 work = pieces.get(index)
                 if work is None:
@@ -537,6 +544,28 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 policy.attempt_finished(address, perf_counter() - started)
                 metrics.policy_update_seconds += perf_counter() - update_started
 
+    num_pieces = len(torrent.hashes)
+    rarity_cache = [0.0, None, -1]  # [timestamp, counts_or_None_if_all_equal, session_count]
+
+    def pick_piece(useful, *, abundant=False):
+        """O(1) when all peers are full seeds; cached C-speed rarity lookup otherwise."""
+        now = perf_counter()
+        n_sess = len(sessions)
+        if rarity_cache[2] != n_sess or now - rarity_cache[0] >= 0.5:
+            partial = [s.available for s in sessions.values() if len(s.available) < num_pieces]
+            if not partial:
+                rarity_cache[:] = [now, None, n_sess]
+            else:
+                counts = [0] * num_pieces
+                for avail in partial:
+                    for idx in avail:
+                        counts[idx] += 1
+                rarity_cache[:] = [now, counts, n_sess]
+        counts = rarity_cache[1]
+        if counts is None:
+            return next(iter(useful))
+        return max(useful, key=counts.__getitem__) if abundant else min(useful, key=counts.__getitem__)
+
     def make_context():
         unscheduled = remaining - claimed
         # Tail planning needs at most `slots` piece sizes, not a full copied
@@ -619,15 +648,14 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 def claim():
                     # The scheduler chose this peer for the first piece; later
                     # pieces need the policy's consent.
-                    if claims[0] and not policy.continue_stream(address, make_context(), idle_ready_peers()):
+                    ctx = make_context()
+                    if claims[0] and not policy.continue_stream(address, ctx, idle_ready_peers()):
                         return None
                     useful = peer.requestable() & (remaining - claimed)
                     if not useful:
                         return None
-                    if hasattr(policy, "prefer_abundant") and policy.prefer_abundant(address, make_context()):
-                        index = max(useful, key=lambda i: (sum(i in p.available for p in sessions.values()), -i))
-                    else:
-                        index = min(useful, key=lambda i: (sum(i in p.available for p in sessions.values()), i))
+                    abundant = bool(hasattr(policy, "prefer_abundant") and policy.prefer_abundant(address, ctx))
+                    index = pick_piece(useful, abundant=abundant)
                     claimed.add(index)
                     work = pieces[index] = PieceBuffer(torrent.piece_size(index))
                     work.owners.add(address)
@@ -807,7 +835,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         if remaining and use_dht and not torrent.private:
             def found_peers(addresses):
                 for address in addresses:
-                    if address not in peers and len(peers) < 200:
+                    if address not in peers and len(peers) < 500:
                         peers.append(address)
                         peer_sources.setdefault(address, "dht")
                         schedule_changed.set()

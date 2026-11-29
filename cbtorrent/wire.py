@@ -350,6 +350,8 @@ class Peer:
         hand = []  # [index, buffer, next block position], in claim order
         sent_at = {}  # (index, offset) -> perf_counter() when request was queued
         exhausted = False
+        cached_cap = None
+        cap_checked_at = 0.0
         try:
             while True:
                 limit = window()
@@ -360,8 +362,17 @@ class Peer:
                         None,
                     )
                     if entry is None:
-                        piece_cap = max_pieces() if callable(max_pieces) else max_pieces
-                        if exhausted or len(hand) >= piece_cap or (self.choked and not self.allowed_fast):
+                        if exhausted or (self.choked and not self.allowed_fast):
+                            break
+                        if callable(max_pieces):
+                            now_cap = perf_counter()
+                            if cached_cap is None or now_cap - cap_checked_at >= 0.5:
+                                cached_cap = max_pieces()
+                                cap_checked_at = now_cap
+                            piece_cap = cached_cap
+                        else:
+                            piece_cap = max_pieces
+                        if len(hand) >= piece_cap:
                             break
                         claimed = claim()
                         if claimed is None:
@@ -424,6 +435,7 @@ class Peer:
                     self.metrics.endgame_duplicate_bytes += len(block)
                 if not buffer.missing_bytes:
                     hand.remove(entry)
+                    cached_cap = None
                     for key in [k for k in self.pending if k[0] == piece]:
                         self.cancel_block(*key)
                         del self.pending[key]
