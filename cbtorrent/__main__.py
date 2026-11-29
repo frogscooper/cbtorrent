@@ -36,7 +36,8 @@ async def seed_file(args):
     source = FileSource(torrent, args.file)
     metrics = Metrics()
     metrics.start()
-    server = SeedServer(torrent, source, metrics=metrics, max_clients=args.max_clients)
+    server = SeedServer(torrent, source, metrics=metrics, max_clients=args.max_clients,
+                        encryption=args.encryption, enable_utp=(args.transport != "tcp"))
     started = set()
     next_updates = {}
     port = 0
@@ -142,6 +143,10 @@ def build_parser():
                      help="load and save opt-in non-identifying local link priors for --policy neural")
     get.add_argument("--network-priors-path", type=Path,
                      help="custom JSON file for --network-priors")
+    get.add_argument("--encryption", choices=("off", "auto", "prefer", "require"), default="auto",
+                     help="MSE/PE protocol encryption mode (default: auto)")
+    get.add_argument("--transport", choices=("tcp", "auto", "utp"), default="auto",
+                     help="peer transport: tcp, auto (TCP with BEP 29 uTP fallback), or utp")
     get.add_argument("--resume", action="store_true")
     get.add_argument("--no-trackers", action="store_true")
     get.add_argument("--listen-host", default="0.0.0.0")
@@ -155,6 +160,10 @@ def build_parser():
     seed.add_argument("--listen-host", default="0.0.0.0")
     seed.add_argument("--port", type=int, default=6881)
     seed.add_argument("--max-clients", type=int, default=32)
+    seed.add_argument("--encryption", choices=("off", "auto", "require"), default="auto",
+                      help="inbound MSE/PE encryption policy (default: auto)")
+    seed.add_argument("--transport", choices=("tcp", "auto"), default="auto",
+                      help="listen on tcp only or tcp + BEP 29 uTP (default: auto)")
     seed.add_argument("--no-trackers", action="store_true")
     make = commands.add_parser("create", help="create v1 torrent metadata from a file or directory")
     make.add_argument("file", type=Path)
@@ -254,6 +263,7 @@ def main(argv=None):
                 endgame=not args.no_endgame, endgame_delay=args.endgame_delay,
                 endgame_budget=args.endgame_budget,
                 use_pex=not args.no_pex, port_mapping=not args.no_port_mapping,
+                encryption=args.encryption, transport=args.transport,
                 listen_host=args.listen_host, listen_port=args.port,
                 progress=progress if args.progress else None, **extra))
         elif args.command == "seed":

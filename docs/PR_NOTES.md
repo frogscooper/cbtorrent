@@ -387,3 +387,32 @@ and `tests/test_milestone2.py`.
 **Try yourself:** In `tests/test_milestone2.py`, remove `notify_have` in
 `client.py` and re-run `test_outbound_tit_for_tat_reciprocates_with_strict_leecher`
 to watch how reciprocity deadlocks without outbound `HAVE` and unchoking.
+
+## MSE/PE protocol encryption and BEP 29 uTP transport
+
+**What changed:** Added pure-stdlib BitTorrent MSE/PE protocol encryption
+(`cbtorrent/mse.py`, `--encryption off|auto|prefer|require`) and BEP 29 uTP
+UDP transport (`cbtorrent/utp.py`, `--transport tcp|auto|utp`), both wired into
+`client.py` and `SeedServer` and composable on the same connection.
+
+**How it works:** `mse.py` performs the standard 768-bit Diffie-Hellman exchange
+and RC4 stream cipher (with 1024-byte initial discard and C-speed big-int XOR),
+wrapping any `StreamReader`/`StreamWriter` so `Peer` speaks unchanged BitTorrent
+wire framing on top. Inbound listeners peek the first 20 bytes to detect
+plaintext vs MSE without stalling encryption-required handshakes. `utp.py`
+multiplexes up to `max_connections` reliable BEP 29 v1 streams over a single
+UDP `UtpEndpoint` with LEDBAT 100 ms queuing-delay congestion control, SACK
+selective ACKs, fast retransmit, RTO backoff, and half-close EOF, exposing a
+`StreamReader`/`StreamWriter`-compatible interface.
+
+**Correctness & tradeoff:** Both protocols enforce strict padding, extension,
+reorder-buffer, and deadline bounds; `encryption="require"` never silently
+downgrades to plaintext. Python APIs default to `encryption="off"` and
+`transport="tcp"` for deterministic tests while CLI defaults to `auto` fallback.
+
+**Read first:** `cbtorrent/mse.py`, `cbtorrent/utp.py`, `open_peer()` in
+`cbtorrent/client.py`, then `tests/test_mse.py` and `tests/test_utp.py`.
+
+**Try yourself:** In `tests/test_utp.py`, increase the `drop_some` drop rate
+from `1/7` to `1/4` and trace how SACK fast-retransmit and LEDBAT `cwnd`
+recover the full 128 KiB payload without corruption.

@@ -10,7 +10,9 @@ from pathlib import Path
 
 from .diagnostics import describe_error
 from .metrics import Metrics
+from .mse import accept_stream
 from .filepaths import open_payload, reject_symlinks
+from .utp import UtpEndpoint
 from .wire import BLOCK_SIZE, PROTOCOL, Peer, message
 from .extensions import RESERVED, handshake as extension_handshake
 
@@ -85,7 +87,8 @@ class FileSource:
 
 class SeedServer:
     def __init__(self, torrent, source, *, metrics=None, peer_id=None, max_clients=32,
-                 timeout=30.0, rate=0, latency=0.0, pex_factory=None, delay=0.0):
+                 timeout=30.0, rate=0, latency=0.0, pex_factory=None, delay=0.0,
+                 encryption="off", enable_utp=False, enable_tcp=True):
         """rate and latency serialize each block (a slow peer). delay is a pipelined
         network delay standing in for round-trip time: a reply is sent no earlier
         than delay after its request arrived, while rate still limits the link."""
@@ -93,20 +96,40 @@ class SeedServer:
             raise ValueError("invalid seed server limits")
         if not all(math.isfinite(x) for x in (timeout, rate, latency, delay)):
             raise ValueError("seed limits must be finite")
+        if encryption not in ("off", "auto", "require"):
+            raise ValueError("encryption must be off, auto, or require")
+        if not enable_tcp and not enable_utp:
+            raise ValueError("at least one of enable_tcp or enable_utp must be True")
         self.torrent, self.source = torrent, source
         self.metrics = metrics or Metrics()
         self.peer_id = peer_id or b"-CB0002-" + os.urandom(12)
         self.max_clients, self.timeout = max_clients, timeout
         self.rate, self.latency, self.delay = rate, latency, delay
+        self.encryption = encryption
+        self.enable_utp = enable_utp
+        self.enable_tcp = enable_tcp
         self.pex_factory = pex_factory if not torrent.private else None
         self.server = None
+        self.utp = None
         self.tasks = set()
         self.peers = set()
         self.errors = []
 
     async def start(self, host="127.0.0.1", port=0):
-        self.server = await asyncio.start_server(self._accept, host, port)
-        return self.server.sockets[0].getsockname()[1]
+        actual_port = port
+        if self.enable_tcp:
+            self.server = await asyncio.start_server(self._accept, host, port)
+            actual_port = self.server.sockets[0].getsockname()[1]
+        if self.enable_utp:
+            self.utp = UtpEndpoint(on_accept=self._accept, max_connections=self.max_clients)
+            try:
+                utp_port = await self.utp.start(host, actual_port if self.enable_tcp else port)
+            except BaseException:
+                await self.close()
+                raise
+            if not self.enable_tcp:
+                actual_port = utp_port
+        return actual_port
 
     def _accept(self, reader, writer):
         if len(self.tasks) >= self.max_clients:
@@ -117,13 +140,21 @@ class SeedServer:
         task.add_done_callback(self.tasks.discard)
 
     async def _serve(self, reader, writer):
-        peer = Peer(reader, writer, self.torrent, self.metrics, self.timeout,
-                    pex=self.pex_factory(writer) if self.pex_factory else None)
+        peer = None
         queue = deque()
         wake = asyncio.Event()
         interested = False
         uploader = None
         try:
+            if self.encryption != "off":
+                reader, writer, _enc, m_sent, m_recv = await accept_stream(
+                    reader, writer, self.torrent.info_hash,
+                    encryption=self.encryption, timeout=self.timeout,
+                )
+                self.metrics.wire_sent_bytes += m_sent
+                self.metrics.wire_received_bytes += m_recv
+            peer = Peer(reader, writer, self.torrent, self.metrics, self.timeout,
+                        pex=self.pex_factory(writer) if self.pex_factory else None)
             reply = await peer.read(68)
             if reply[:20] != PROTOCOL or reply[28:48] != self.torrent.info_hash or reply[48:] == self.peer_id:
                 raise ValueError("invalid incoming handshake")
@@ -213,8 +244,15 @@ class SeedServer:
             if len(self.errors) < 20:
                 self.errors.append(describe_error(error))
         finally:
-            self.peers.discard(peer)
-            await peer.close()
+            if peer is not None:
+                self.peers.discard(peer)
+                await peer.close()
+            else:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
 
     async def have(self, index):
         results = await asyncio.gather(*(peer.send(message(4, struct.pack("!I", index)))
@@ -225,6 +263,10 @@ class SeedServer:
         if self.server is not None:
             self.server.close()
             await self.server.wait_closed()
+            self.server = None
+        if self.utp is not None:
+            await self.utp.close()
+            self.utp = None
         tasks = tuple(self.tasks)
         for task in tasks:
             task.cancel()

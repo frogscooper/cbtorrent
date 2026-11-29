@@ -11,6 +11,7 @@ from time import perf_counter
 from .metrics import Metrics
 from .dht import DhtDiscovery
 from .diagnostics import describe_error, install_reset_filter
+from .mse import CRYPTO_PLAINTEXT, CRYPTO_RC4, MseError, handshake_initiator
 from .observe import build_snapshot
 from .policy import ActiveTransfer, Observation, SchedulingContext, ThroughputPolicy
 from .pex import PexSession
@@ -19,6 +20,7 @@ from .seeder import SeedServer
 from .storage import Storage
 from .titfortat import ChokeController
 from .tracker import announce
+from .utp import UtpEndpoint
 from .wire import Peer, PieceBuffer, message
 
 
@@ -59,18 +61,23 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                    listen_port=0, progress=None, observe=None,
                    use_dht=False, dht_bootstrap=None, dht_cache=None, peer_retries=2, retry_delay=0.5,
                    endgame=True, endgame_delay=1.0, endgame_budget=128 * 1024,
-                   use_pex=True, port_mapping=False):
+                   use_pex=True, port_mapping=False,
+                   encryption="off", transport="tcp"):
     """Each task owns one connection. Endgame can share one piece assembly.
 
     Piece SHA-1 verification and disk writes run on a single serialized I/O
     worker thread off the event loop, preventing seek races and event-loop stalls.
-    Verified partial pieces are available through the incoming TCP listener.
-    With port_mapping, the listener is mapped on the LAN gateway in the
-    background (NAT-PMP, then UPnP) so peers behind NAT can connect to us.
+    Verified partial pieces are available through the incoming listener.
+    Optional MSE/PE encryption (`encryption`: off|auto|prefer|require) and
+    BEP 29 uTP transport (`transport`: tcp|auto|utp) are supported.
     """
     peers = list(dict.fromkeys(peers))
     if len(peers) > 200:
         raise ValueError("provide at most 200 distinct peers")
+    if encryption not in ("off", "auto", "prefer", "require"):
+        raise ValueError("encryption must be off, auto, prefer, or require")
+    if transport not in ("tcp", "auto", "utp"):
+        raise ValueError("transport must be tcp, auto, or utp")
     if (not math.isfinite(timeout) or not math.isfinite(piece_timeout)
             or timeout <= 0 or piece_timeout <= 0 or not 1 <= pipeline <= 128):
         raise ValueError("timeouts must be positive; pipeline must be 1..128")
@@ -128,6 +135,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     choker = ChokeController()
     choke_wake = asyncio.Event()
     choke_task = None
+    mse_peers, plain_peers, utp_peers, immediate_retry = set(), set(), set(), set()
+    utp_endpoint = None
     storage = server = tracker_task = None
     discovery = None
     mapper = None
@@ -248,6 +257,15 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     await tracker_update(url, "" if url in started_trackers else "started")
 
     async def retire(address, error, phase, detail=None):
+        switching = address in immediate_retry
+        if switching:
+            immediate_retry.discard(address)
+            retry_at[address] = perf_counter()
+            peer = sessions.pop(address, None)
+            if peer is not None:
+                await peer.close()
+            schedule_changed.set()
+            return
         metrics.peer_failures += 1
         failure_phases[phase] = failure_phases.get(phase, 0) + 1
         failures[address] = failures.get(address, 0) + 1
@@ -290,16 +308,60 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         if hasattr(policy, "connect_timeout"):
             c_timeout = max(0.05, min(timeout, float(policy.connect_timeout(timeout))))
         connect_started = perf_counter()
-        async with asyncio.timeout(c_timeout):
-            reader, writer = await asyncio.open_connection(*address)
+        use_utp_now = transport == "utp" or address in utp_peers
+        if use_utp_now:
+            reader, writer = await utp_endpoint.connect(address, timeout=c_timeout)
+        else:
+            try:
+                async with asyncio.timeout(c_timeout):
+                    reader, writer = await asyncio.open_connection(*address)
+            except (OSError, TimeoutError):
+                if transport == "auto" and utp_endpoint is not None:
+                    reader, writer = await utp_endpoint.connect(address, timeout=min(c_timeout, 2.0))
+                    utp_peers.add(address)
+                else:
+                    raise
         if hasattr(policy, "observe_connect"):
             policy.observe_connect(address, perf_counter() - connect_started,
                                    source=peer_sources.get(address, "unknown"))
+        use_mse = (
+            encryption == "require"
+            or (encryption == "prefer" and address not in plain_peers)
+            or (encryption == "auto" and address in mse_peers)
+        )
+        if use_mse:
+            step[0] = "handshake"
+            provide = CRYPTO_RC4 if encryption == "require" else (CRYPTO_PLAINTEXT | CRYPTO_RC4)
+            try:
+                reader, writer, _sel, m_sent, m_recv = await handshake_initiator(
+                    reader, writer, torrent.info_hash,
+                    crypto_provide=provide, timeout=min(timeout, 10.0),
+                )
+                metrics.wire_sent_bytes += m_sent
+                metrics.wire_received_bytes += m_recv
+            except (MseError, OSError, asyncio.TimeoutError, asyncio.IncompleteReadError) as exc:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+                if encryption == "prefer" and address not in plain_peers:
+                    plain_peers.add(address)
+                    immediate_retry.add(address)
+                    raise ConnectionError("MSE handshake failed; retrying plaintext") from exc
+                raise
         peer = Peer(reader, writer, torrent, metrics, timeout, pex=make_pex(writer),
                     upload_source=storage, on_upload_interest=choke_wake.set)
         sessions[address] = peer
         step[0] = "handshake"
-        await peer.handshake(peer_id)
+        try:
+            await peer.handshake(peer_id)
+        except (ValueError, OSError, asyncio.TimeoutError, asyncio.IncompleteReadError) as exc:
+            if encryption == "auto" and not use_mse and address not in mse_peers:
+                mse_peers.add(address)
+                immediate_retry.add(address)
+                raise ConnectionError("plaintext handshake failed; retrying MSE") from exc
+            raise
         step[0] = "unchoke"
         schedule_changed.set()  # no longer half-open: the scheduler may dial another
         if hasattr(policy, "unchoke_timeout"):
@@ -723,9 +785,14 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         storage = Storage(torrent, output, resume=resume)
         remaining = set(range(len(torrent.hashes))) - storage.verified
         metrics.resumed_bytes = sum(torrent.piece_size(i) for i in storage.verified)
+        server_enc = "auto" if encryption in ("auto", "prefer") else encryption
         server = SeedServer(torrent, storage, metrics=metrics, peer_id=peer_id,
-                            timeout=timeout, max_clients=max_connections, pex_factory=make_pex)
+                            timeout=timeout, max_clients=max_connections, pex_factory=make_pex,
+                            encryption=server_enc, enable_utp=(transport != "tcp"))
         port = await server.start(listen_host, listen_port)
+        if transport in ("auto", "utp"):
+            utp_endpoint = UtpEndpoint(max_connections=max_connections)
+            await utp_endpoint.start(listen_host or "0.0.0.0", 0)
         if port_mapping and not loopback_host(listen_host):
             def mapped(mapping):
                 nonlocal port
@@ -995,6 +1062,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         if mapper is not None:
             await mapper.close()
         await asyncio.gather(*(peer.close() for peer in sessions.values()))
+        if utp_endpoint is not None:
+            await utp_endpoint.close()
         if storage is not None:
             storage.close()
         if started_trackers:
