@@ -581,7 +581,10 @@ personal session. qBittorrent is only a test dependency. Each case has a deadlin
 failure reports include diagnostics, and the owned process/profile are cleaned up.
 Use a new report filename each run. CI uploads the JSON report even on failure.
 Add `--enable-pex` to repeat the nine cases and a tenth discovery case: qBittorrent
-introduces a seed whose address cbtorrent was never given. The seed reveals its
+introduces a seed whose address cbtorrent was never given. Add `--extended-protocols`
+to also verify bidirectional forced MSE/PE encryption (`Session\Encryption=1`),
+BEP 29 uTP-only (`Session\BTProtocol=2`), and stacked MSE+uTP transfers (16 cases
+total; verified 16/16 against qBittorrent v5.3.0 / libtorrent 2.1.2.0). The seed reveals its
 verified pieces only after cbtorrent connects through that referral. This checks
 actual PEX traffic and scheduler admission, not only extension negotiation. CI
 runs both configurations with separate reports. The discovery case allows a

@@ -41,8 +41,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qbittorrent-nox
-      - name: Local TCP interoperability
-        run: python -m integration.qbittorrent --binary /usr/bin/qbittorrent-nox --report benchmarks/qbittorrent-ci.json
+      - name: Local TCP, MSE/PE, and BEP 29 uTP interoperability
+        run: python -m integration.qbittorrent --binary /usr/bin/qbittorrent-nox --extended-protocols --report benchmarks/qbittorrent-ci.json
       - name: Local TCP with peer exchange enabled
         run: python -m integration.qbittorrent --binary /usr/bin/qbittorrent-nox --enable-pex --report benchmarks/qbittorrent-pex-ci.json
       - uses: actions/upload-artifact@v4

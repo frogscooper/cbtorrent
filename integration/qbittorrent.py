@@ -23,7 +23,9 @@ from cbtorrent.client import download
 from cbtorrent.magnet import Magnet, download_magnet
 from cbtorrent.metainfo import create
 from cbtorrent.metrics import Metrics
+from cbtorrent.mse import CRYPTO_RC4, handshake_initiator
 from cbtorrent.seeder import FileSource, SeedServer
+from cbtorrent.utp import UtpEndpoint
 from cbtorrent.wire import PROTOCOL
 
 MAX_API_RESPONSE = 1024 * 1024
@@ -159,7 +161,17 @@ StartUpWindowState=1
             result = await self.api("torrents/add", fields)
         else:
             result = await self.api("torrents/add", fields, upload=torrent_path.read_bytes())
-        if result.strip() != "Ok.":
+        body = result.strip()
+        ok = body == "Ok."
+        if not ok and body.startswith("{"):
+            try:
+                parsed = json.loads(body)
+                ok = isinstance(parsed, dict) and parsed.get("failure_count", 1) == 0 and (
+                    parsed.get("success_count", 0) > 0 or parsed.get("pending_count", 0) > 0
+                )
+            except ValueError:
+                ok = False
+        if not ok:
             raise RuntimeError("qBittorrent rejected torrent: " + result)
         await self.wait(torrent, lambda row: True)
 
@@ -188,15 +200,33 @@ StartUpWindowState=1
                 raise TimeoutError("qBittorrent did not remove test torrent")
             await asyncio.sleep(0.1)
 
-    async def seed_ready(self, torrent, *, timeout=10):
+    async def set_transport_prefs(self, *, bittorrent_protocol=1, encryption=2):
+        prefs = dict(bittorrent_protocol=bittorrent_protocol, encryption=encryption)
+        await self.api("app/setPreferences", {"json": json.dumps(prefs)})
+        actual = json.loads(await self.api("app/preferences"))
+        for key, value in prefs.items():
+            if actual.get(key) != value:
+                raise RuntimeError(f"qBittorrent did not apply {key}={value} (got {actual.get(key)!r})")
+
+    async def seed_ready(self, torrent, *, timeout=10, encryption="off", transport="tcp"):
         """The API can report stalledUP before libtorrent accepts handshakes."""
         deadline = perf_counter() + timeout
         last_error = None
         while perf_counter() < deadline:
             writer = None
+            utp_ep = None
             try:
-                async with asyncio.timeout(min(1, deadline - perf_counter())):
-                    reader, writer = await asyncio.open_connection("127.0.0.1", self.peer_port)
+                async with asyncio.timeout(min(2, deadline - perf_counter())):
+                    if transport == "utp":
+                        utp_ep = UtpEndpoint(max_connections=2)
+                        await utp_ep.start("127.0.0.1", 0)
+                        reader, writer = await utp_ep.connect(("127.0.0.1", self.peer_port), timeout=2.0)
+                    else:
+                        reader, writer = await asyncio.open_connection("127.0.0.1", self.peer_port)
+                    if encryption == "require":
+                        reader, writer, *_ = await handshake_initiator(
+                            reader, writer, torrent.info_hash, crypto_provide=CRYPTO_RC4, timeout=2.0,
+                        )
                     writer.write(PROTOCOL + bytes(8) + torrent.info_hash + b"-CI0001-" + os.urandom(12))
                     await writer.drain()
                     reply = await reader.readexactly(68)
@@ -212,6 +242,8 @@ StartUpWindowState=1
                         await asyncio.wait_for(writer.wait_closed(), 1)
                     except (OSError, TimeoutError):
                         pass
+                if utp_ep is not None:
+                    await utp_ep.close()
             await asyncio.sleep(0.1)
         raise TimeoutError("qBittorrent seed did not accept fixture handshake: " + str(last_error))
 
@@ -249,14 +281,21 @@ def log_tail(path, size):
         return stream.read(size).decode("utf-8", errors="replace")
 
 
-async def run(binary, root, *, pex=False):
+async def run(binary, root, *, pex=False, extended_protocols=False):
     qbit = Qbittorrent(binary, root, pex=pex)
+    expected_cases = (10 if pex else 9) + (7 if extended_protocols else 0)
     report = dict(schema_version=1, python=platform.python_version(), platform=platform.platform(),
                   scope="Loopback TCP only; no trackers/DHT/PEX/LSD/NAT mapping. Correctness, not a speed comparison.",
-                  cases=[], expected_cases=10 if pex else 9, complete=False)
+                  cases=[], expected_cases=expected_cases, complete=False)
     report["pex_enabled"] = pex
-    if pex:
-        report["scope"] = "Loopback TCP with PEX enabled; no trackers/DHT/LSD/NAT mapping. Correctness, not a speed comparison."
+    report["extended_protocols"] = extended_protocols
+    if pex or extended_protocols:
+        parts = []
+        if pex:
+            parts.append("PEX")
+        if extended_protocols:
+            parts.append("MSE/PE encryption + BEP 29 uTP")
+        report["scope"] = f"Loopback with {', '.join(parts)}; no trackers/DHT/LSD/NAT mapping. Correctness, not a speed comparison."
     try:
         await qbit.start()
         report.update(qbittorrent=qbit.version, build=qbit.build)
@@ -413,6 +452,139 @@ async def run(binary, root, *, pex=False):
                         finally:
                             source.close()
             await case("qbit-pex-referral-discovers-cb-seed", discover_through_qbit, timeout=140)
+        if extended_protocols:
+            meta, meta_path, path, expected = fixtures[0]
+
+            # 1) MSE/PE forced encryption (TCP): qbit -> cb (require & auto), cb -> qbit (require)
+            await qbit.set_transport_prefs(bittorrent_protocol=1, encryption=1)
+            await qbit.add(meta_path, meta, seed_root)
+            await qbit.wait(meta, lambda row: row["progress"] == 1 and row["state"] in ("uploading", "stalledUP", "queuedUP", "forcedUP"))
+            await qbit.seed_ready(meta, encryption="require", transport="tcp")
+            for mode in ("require", "auto"):
+                async def recv_mse(enc_mode=mode):
+                    output = root / f"cb-mse-{enc_mode}"
+                    metrics = await download(
+                        meta, [("127.0.0.1", qbit.peer_port)], output,
+                        use_trackers=False, use_dht=False, use_pex=False,
+                        listen_host="127.0.0.1", timeout=5, piece_timeout=20,
+                        encryption=enc_mode, transport="tcp",
+                    )
+                    verify(meta, output, expected)
+                    return dict(metrics=metrics)
+                await case(f"qbit-to-cb-mse-{mode}", recv_mse)
+            await qbit.remove(meta)
+
+            async def send_mse():
+                source = FileSource(meta, path)
+                metrics = Metrics()
+                metrics.start()
+                server = SeedServer(meta, source, metrics=metrics, encryption="require", enable_tcp=True)
+                save_path = root / "qbit-mse-recv"
+                save_path.mkdir()
+                try:
+                    port = await server.start()
+                    await qbit.add(meta_path, meta, save_path)
+                    row = await qbit.wait(meta, lambda row: row["progress"] == 1 and row["amount_left"] == 0,
+                                          peer=("127.0.0.1", port))
+                    verify(meta, save_path / meta.name, expected)
+                    return dict(metrics=metrics.report(complete=True), remote_downloaded=row["downloaded"])
+                finally:
+                    try:
+                        await qbit.remove(meta)
+                    finally:
+                        try:
+                            await server.close()
+                        finally:
+                            source.close()
+            await case("cb-to-qbit-mse-require", send_mse)
+
+            # 2) BEP 29 uTP-only (plaintext): qbit -> cb, cb -> qbit
+            await qbit.set_transport_prefs(bittorrent_protocol=2, encryption=2)
+            await qbit.add(meta_path, meta, seed_root)
+            await qbit.wait(meta, lambda row: row["progress"] == 1 and row["state"] in ("uploading", "stalledUP", "queuedUP", "forcedUP"))
+            await qbit.seed_ready(meta, encryption="off", transport="utp")
+
+            async def recv_utp():
+                output = root / "cb-utp"
+                metrics = await download(
+                    meta, [("127.0.0.1", qbit.peer_port)], output,
+                    use_trackers=False, use_dht=False, use_pex=False,
+                    listen_host="127.0.0.1", timeout=5, piece_timeout=25,
+                    encryption="off", transport="utp",
+                )
+                verify(meta, output, expected)
+                return dict(metrics=metrics)
+            await case("qbit-to-cb-utp", recv_utp)
+            await qbit.remove(meta)
+
+            async def send_utp():
+                source = FileSource(meta, path)
+                metrics = Metrics()
+                metrics.start()
+                server = SeedServer(meta, source, metrics=metrics, encryption="off",
+                                    enable_tcp=False, enable_utp=True)
+                save_path = root / "qbit-utp-recv"
+                save_path.mkdir()
+                try:
+                    port = await server.start()
+                    await qbit.add(meta_path, meta, save_path)
+                    row = await qbit.wait(meta, lambda row: row["progress"] == 1 and row["amount_left"] == 0,
+                                          peer=("127.0.0.1", port))
+                    verify(meta, save_path / meta.name, expected)
+                    return dict(metrics=metrics.report(complete=True), remote_downloaded=row["downloaded"])
+                finally:
+                    try:
+                        await qbit.remove(meta)
+                    finally:
+                        try:
+                            await server.close()
+                        finally:
+                            source.close()
+            await case("cb-to-qbit-utp", send_utp)
+
+            # 3) Stacked MSE/PE encryption over BEP 29 uTP: qbit -> cb, cb -> qbit
+            await qbit.set_transport_prefs(bittorrent_protocol=2, encryption=1)
+            await qbit.add(meta_path, meta, seed_root)
+            await qbit.wait(meta, lambda row: row["progress"] == 1 and row["state"] in ("uploading", "stalledUP", "queuedUP", "forcedUP"))
+            await qbit.seed_ready(meta, encryption="require", transport="utp")
+
+            async def recv_mse_utp():
+                output = root / "cb-mse-utp"
+                metrics = await download(
+                    meta, [("127.0.0.1", qbit.peer_port)], output,
+                    use_trackers=False, use_dht=False, use_pex=False,
+                    listen_host="127.0.0.1", timeout=5, piece_timeout=25,
+                    encryption="require", transport="utp",
+                )
+                verify(meta, output, expected)
+                return dict(metrics=metrics)
+            await case("qbit-to-cb-mse-utp", recv_mse_utp)
+            await qbit.remove(meta)
+
+            async def send_mse_utp():
+                source = FileSource(meta, path)
+                metrics = Metrics()
+                metrics.start()
+                server = SeedServer(meta, source, metrics=metrics, encryption="require",
+                                    enable_tcp=False, enable_utp=True)
+                save_path = root / "qbit-mse-utp-recv"
+                save_path.mkdir()
+                try:
+                    port = await server.start()
+                    await qbit.add(meta_path, meta, save_path)
+                    row = await qbit.wait(meta, lambda row: row["progress"] == 1 and row["amount_left"] == 0,
+                                          peer=("127.0.0.1", port))
+                    verify(meta, save_path / meta.name, expected)
+                    return dict(metrics=metrics.report(complete=True), remote_downloaded=row["downloaded"])
+                finally:
+                    try:
+                        await qbit.remove(meta)
+                    finally:
+                        try:
+                            await server.close()
+                        finally:
+                            source.close()
+            await case("cb-to-qbit-mse-utp", send_mse_utp)
         report["complete"] = len(report["cases"]) == report["expected_cases"] and all(c["complete"] for c in report["cases"])
     except Exception as error:
         report["setup_error"] = str(error)
@@ -434,6 +606,8 @@ def main():
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--enable-pex", action="store_true", help="enable PEX among the local test peers")
+    parser.add_argument("--extended-protocols", action="store_true",
+                        help="also test forced MSE/PE encryption, BEP 29 uTP, and stacked MSE+uTP")
     args = parser.parse_args()
     if args.report.exists():
         parser.error("report already exists; use a new name")
@@ -444,7 +618,8 @@ def main():
     if not target.is_relative_to(runtime):
         raise ValueError("test directory escaped runtime root")
     try:
-        report = asyncio.run(run(args.binary, target, pex=args.enable_pex))
+        report = asyncio.run(run(args.binary, target, pex=args.enable_pex,
+                                 extended_protocols=args.extended_protocols))
         args.report.parent.mkdir(parents=True, exist_ok=True)
         with args.report.open("x", encoding="utf-8") as stream:
             json.dump(report, stream, indent=2)

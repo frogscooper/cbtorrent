@@ -43,6 +43,10 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   zero-overhead `HAVE` offers only to peers lacking a piece, serving only
   verified blocks), and opt-in privacy-safe aggregate network priors
   (`cbtorrent/priors.py`, `--network-priors`, `--network-priors-path`).
+- Expanded `integration/qbittorrent.py` with `--extended-protocols` (and
+  qBittorrent 5.3 JSON `torrents/add` response support) to verify bidirectional
+  forced MSE/PE encryption, BEP 29 uTP, and stacked MSE+uTP against real
+  `qBittorrent v5.3.0` (`libtorrent 2.1.2.0`): 16/16 passed; enabled in CI.
 - BEP 6 Fast Extension (`HAVE_ALL`, `HAVE_NONE`, `SUGGEST_PIECE`,
   `REJECT_REQUEST`, `ALLOWED_FAST`) across `extensions.py`, `wire.py`,
   `seeder.py`, `client.py`, and `magnet.py` (enabling zero-bitfield seeds,

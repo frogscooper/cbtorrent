@@ -471,3 +471,27 @@ every open. Direct multi-file storage cuts temporary disk overhead from 2× to
 **Try yourself:** Create a multi-file torrent spanning three files (including an
 empty file), write only piece 0 into `Storage`, inspect `<output>.part/`, then
 resume the download and observe instant completion.
+
+## Real qBittorrent v5.3.0 interoperability (MSE/PE, BEP 29 uTP, FlowNet, BEP 6)
+
+**What changed:** Expanded `integration/qbittorrent.py` with
+`--extended-protocols` (7 new bidirectional cases covering forced MSE/PE
+encryption, BEP 29 uTP-only, and stacked MSE+uTP) plus qBittorrent 5.3 JSON
+`torrents/add` handling, enabled it in CI, and verified all 16/16 cases locally
+against `qBittorrent v5.3.0` (`libtorrent 2.1.2.0`).
+
+**How it works:** `Qbittorrent.set_transport_prefs` toggles `encryption` and
+`bittorrent_protocol` live on the disposable `qbittorrent-nox` instance while
+`seed_ready` probes readiness over the exact transport/encryption layer being
+tested (`UtpEndpoint` and/or `mse.handshake_initiator`). Every transfer is
+rehashed independently from disk via `FileSource`.
+
+**Correctness & tradeoff:** Confirms our pure-stdlib MSE/PE (768-bit DH + RC4),
+BEP 29 uTP, BEP 6 Fast Extension, FlowNet, and direct sparse multi-file storage
+interoperate wire-for-wire with `libtorrent 2.1.2.0` in both directions.
+
+**Read first:** `integration/qbittorrent.py` and `.github/workflows/tests.yml`.
+
+**Try yourself:** Run
+`python -m integration.qbittorrent --binary /usr/bin/qbittorrent-nox --extended-protocols --report benchmarks/my-qbit.json`
+to verify all 16 bidirectional cases locally.
