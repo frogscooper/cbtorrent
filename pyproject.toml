@@ -16,3 +16,6 @@ cbtorrent = "cbtorrent.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["cbtorrent*"]
+
+[tool.setuptools.package-data]
+cbtorrent = ["assets/*"]

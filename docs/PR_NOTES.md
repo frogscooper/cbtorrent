@@ -638,3 +638,24 @@ released in `finally` so the remaining owner recovers them.
 **Try yourself:** Run `test_reqq_bitmask_and_zero_duplicate_subpiece_stealing`
 in `tests/test_smoke.py` with `endgame=False` and watch two peers split a single
 1 MiB piece with `endgame_duplicate_bytes == 0`.
+
+## Project logo
+
+**What changed:** The desktop window, the README, and the installed package now
+use the approved catboy `cb` mark. The SVG, ICO, PNG sizes, and 1280×640 social
+card are committed unchanged from the canonical asset set.
+
+**How it works:** `cbtorrent/assets` is setuptools package data, so an installed
+`cbtorrent` finds the mark without a git checkout. `apply_window_icon()` loads
+the 16, 32, 48, 64, and 256 PNGs and calls `iconphoto(default=True)`, which
+covers this window and later dialogs such as Add Torrent. Windows also gets
+`logo.ico` through `iconbitmap`. A missing or unreadable image is ignored.
+`SystemExit` for no display or no tkinter still happens only when Tk itself
+cannot start. The 16px and 32px rasters drop the black peer dots on purpose.
+
+**Read first:** `cbtorrent/gui/icons.py`, the call in
+`cbtorrent/gui/queue_window.py`, and `tests/test_gui_icon.py`.
+
+**Try yourself:** Move `icon-256.png` aside and open the GUI. The window should
+still appear. Put the file back afterward. GitHub has no social-preview API:
+upload `cbtorrent/assets/social.png` under Settings → Social preview.

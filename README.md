@@ -1,5 +1,9 @@
 # cbtorrent
 
+<p align="center">
+  <img src="cbtorrent/assets/logo.svg" alt="cbtorrent" width="240">
+</p>
+
 A from-scratch Python BitTorrent v1 client with measured peer selection.
 The goals are shorter download completion time and lower overhead, judged
 with the same protocol engine and the same resource caps.
