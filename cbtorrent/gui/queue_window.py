@@ -13,6 +13,7 @@ from ..observe import format_eta, format_percent, format_rate
 from ..session import Session, default_session_path
 from .chrome import ACCENT, BG, MUTED, PANEL, POLICIES, TEXT
 from .controller import DownloadController
+from .icons import apply_window_icon
 from .scheduler import QueueScheduler
 
 @dataclass
@@ -77,6 +78,8 @@ def create_window(torrent: Path | None = None, output: Path | None = None, *, pe
         root = root if root is not None else tk.Tk()
     except tk.TclError as error:
         raise SystemExit(_NO_DISPLAY) from error
+    # Outside the TclError handler: a bad image must not look like "no display".
+    apply_window_icon(root)
     window = QueueWindow(root, session, controller)
     root.title("cbtorrent")
     root.geometry("900x640")
