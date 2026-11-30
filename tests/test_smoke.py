@@ -502,6 +502,57 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
                 seed.terminate()
             await asyncio.wait_for(seed.communicate(), 5)
 
+    async def test_reqq_bitmask_and_zero_duplicate_subpiece_stealing(self):
+        from cbtorrent.extensions import DEFAULT_REQQ, handshake as ext_handshake, negotiate_handshake
+        from cbtorrent.wire import _BIT_REVERSE, iter_mask_indices
+
+        # 1) BEP 10 reqq advertisement, parsing, and dynamic FlowNet pipeline ceiling.
+        hs = ext_handshake(pex=True)
+        _, _, parsed_reqq = negotiate_handshake(hs[6:])
+        self.assertEqual(parsed_reqq, DEFAULT_REQQ)
+        pol = NeuralPolicy()
+        fast_peer = ("10.0.0.1", 6881)
+        small_peer = ("10.0.0.2", 6881)
+        for peer in (fast_peer, small_peer):
+            for i in range(6):
+                pol.record_telemetry(peer, 0, BLOCK_SIZE, 0.12, 64, 1.0 + i * 0.0005, 512 * 1024)
+            pol.observe(peer, 4 * 1024 * 1024, 0.1)  # 40 MiB/s * 0.12s -> ~300 blocks BDP
+        pol.set_peer_reqq(fast_peer, 250)
+        pol.set_peer_reqq(small_peer, 16)
+        self.assertGreater(pol.pipeline_for(fast_peer), 120)
+        self.assertLessEqual(pol.pipeline_for(fast_peer), 250)
+        self.assertLessEqual(pol.pipeline_for(small_peer), 16)
+
+        # 2) BEP 3 bitfield big-int decoding matches exact piece indices.
+        # 10 pieces: {0, 2, 7, 9} -> byte0 = 0b10100001 (0xA1), byte1 = 0b01000000 (0x40)
+        raw_bf = bytes((0xA1, 0x40))
+        mask = int.from_bytes(raw_bf.translate(_BIT_REVERSE), "little")
+        self.assertEqual(list(iter_mask_indices(mask)), [0, 2, 7, 9])
+
+        # 3) Zero-duplicate sub-piece block stealing on a single 1 MiB piece (endgame=False).
+        # At 128 KiB/s, one slow peer alone takes 8.0s; with reverse block stealing, fast
+        # steals 48 of 64 blocks (~768 KiB) with zero duplicates so completion drops to ~2s.
+        src, payload, torrent = self._make_torrent("steal.bin", size=1024 * 1024, piece_length=1024 * 1024)
+        source = FileSource(torrent, src)
+        slow = SeedServer(torrent, source, rate=128 * 1024)
+        fast = SeedServer(torrent, source)
+        p_slow = await slow.start("127.0.0.1", 0)
+        p_fast = await fast.start("127.0.0.1", 0)
+        try:
+            out = self.root / "steal_out.bin"
+            report = await download(
+                torrent, [("127.0.0.1", p_slow), ("127.0.0.1", p_fast)], out,
+                use_trackers=False, use_dht=False, endgame=False, concurrency=2, max_connections=4,
+            )
+            self.assertTrue(report["complete"])
+            self.assertEqual(out.read_bytes(), payload)
+            self.assertEqual(report["endgame_duplicate_bytes"], 0)
+            self.assertLess(report["completion_seconds"], 4.5)
+        finally:
+            await slow.close()
+            await fast.close()
+            source.close()
+
 
 if __name__ == "__main__":
     unittest.main()

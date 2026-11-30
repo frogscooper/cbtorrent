@@ -232,7 +232,7 @@ class SeedServer:
                                 if peer.fast_ext:
                                     await peer.send(message(16, payload))
                         elif interested and index in self.source.verified:
-                            if len(queue) >= 128:
+                            if len(queue) >= 256:
                                 raise ValueError("peer exceeded request queue limit")
                             if request not in queue:
                                 queue.append(request)

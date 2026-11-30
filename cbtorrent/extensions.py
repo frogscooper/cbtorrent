@@ -8,6 +8,8 @@ BLOCK = 16 * 1024
 MAX_METADATA = 8 * 1024 * 1024
 MAX_EXTENDED = BLOCK + 1024
 METADATA_ID = 1  # Our incoming ID; the remote peer chooses its own incoming ID.
+DEFAULT_REQQ = 250  # Advertised incoming request queue depth (BEP 10).
+MAX_REQQ = 512
 
 
 def extended(identifier, payload):
@@ -15,8 +17,8 @@ def extended(identifier, payload):
     return struct.pack("!I", len(body)) + body
 
 
-def handshake(info=b"", *, pex=False):
-    fields = {b"m": {b"ut_metadata": METADATA_ID}, b"reqq": 4}
+def handshake(info=b"", *, pex=False, reqq=DEFAULT_REQQ):
+    fields = {b"m": {b"ut_metadata": METADATA_ID}, b"reqq": max(1, min(MAX_REQQ, int(reqq)))}
     if pex:
         fields[b"m"][b"ut_pex"] = 2
     if info:
@@ -24,7 +26,8 @@ def handshake(info=b"", *, pex=False):
     return extended(0, encode(fields))
 
 
-def negotiation(payload):
+def negotiate_handshake(payload):
+    """Parse BEP 10 extension handshake -> (ut_metadata_id, metadata_size, remote_reqq)."""
     fields = decode(payload, max_size=MAX_EXTENDED)
     if not isinstance(fields, dict) or not isinstance(fields.get(b"m", {}), dict):
         raise ValueError("invalid extension handshake")
@@ -34,6 +37,16 @@ def negotiation(payload):
     size = fields.get(b"metadata_size")
     if size is not None and (type(size) is not int or not 1 <= size <= MAX_METADATA):
         raise ValueError("metadata size exceeds limit")
+    reqq = fields.get(b"reqq")
+    if type(reqq) is int and reqq > 0:
+        reqq = min(reqq, MAX_REQQ)
+    else:
+        reqq = None
+    return identifier, size, reqq
+
+
+def negotiation(payload):
+    identifier, size, _ = negotiate_handshake(payload)
     return identifier, size
 
 
@@ -52,6 +65,7 @@ class MetadataServer:
         raw = torrent.info_bytes
         self.info = raw if not torrent.private and 0 < len(raw) <= MAX_METADATA else b""
         self.remote_id = 0
+        self.remote_reqq = None
         self.requests = 0
 
     def receive(self, payload):
@@ -59,9 +73,11 @@ class MetadataServer:
             raise ValueError("invalid extended message")
         identifier, body = payload[0], payload[1:]
         if identifier == 0:
-            remote_id, _ = negotiation(body)
+            remote_id, _, remote_reqq = negotiate_handshake(body)
             if remote_id is not None:
                 self.remote_id = remote_id
+            if remote_reqq is not None:
+                self.remote_reqq = remote_reqq
             return None
         if identifier != METADATA_ID:
             return None  # Unknown extensions are safely ignored.

@@ -608,3 +608,33 @@ pieces still never reach `_write_verified()` or `verified`.
 **Try yourself:** Profile a 128 MiB local transfer before and after request
 refill hysteresis (`need_refill`) to watch `Peer.send()` syscalls drop while
 pipeline occupancy stays above 75%.
+
+## BEP 10 `reqq` negotiation, big-int bitmasks, and zero-duplicate block stealing
+
+**What changed:** Added BEP 10 `reqq` negotiation (advertising `reqq=250` and
+adapting FlowNet's per-peer pipeline cap up to `min(reqq, 256)`), replaced
+Python `set[int]` peer bitfields and scheduler intersections with Python big-int
+bitmasks, added zero-duplicate reverse-order sub-piece block stealing before
+endgame, cached `PieceBuffer` block layouts, and throttled `record_block()`
+log-space EWMA math.
+
+**How it works:** `Peer` decodes BEP 3 bitfields in one C call via
+`payload.translate(_BIT_REVERSE)` into `available_mask`, so `HAVE_ALL` is O(1)
+and `requestable_mask() & (remaining_mask & ~claimed_mask)` allocates zero sets.
+When no unclaimed piece remains for an idle fast peer, `find_stealable_piece()`
+attaches it as a second owner scanning `PieceBuffer.blocks` in reverse while
+skipping `received | in_flight` offsets so both peers meet in the middle with
+zero duplicate payload bytes.
+
+**Correctness & tradeoff:** Co-owned pieces still set `buffer.raced = True` so
+SHA-1 hashes an immutable `bytes(...)` snapshot and mixed-source hash failures
+isolate the piece; if a co-owner disconnects, its `in_flight` offsets are
+released in `finally` so the remaining owner recovers them.
+
+**Read first:** `negotiate_handshake()` in `cbtorrent/extensions.py`,
+`PieceBuffer` and `download_stream()` in `cbtorrent/wire.py`, and
+`find_stealable_piece()` in `cbtorrent/client.py`.
+
+**Try yourself:** Run `test_reqq_bitmask_and_zero_duplicate_subpiece_stealing`
+in `tests/test_smoke.py` with `endgame=False` and watch two peers split a single
+1 MiB piece with `endgame_duplicate_bytes == 0`.

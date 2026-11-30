@@ -338,6 +338,8 @@ class PeerTelemetry:
     # Cached pipeline window to avoid hot-loop neural forward passes on every block.
     cached_window: int | None = None
     cached_window_blocks: int = -1
+    remote_reqq: int | None = None
+    _last_rate_update: float = 0.0
     # Verified piece accumulator to average out overlapping out-of-order completions.
     accum_verified_bytes: int = 0
     accum_verified_seconds: float = 0.0
@@ -348,6 +350,7 @@ class PeerTelemetry:
         self.stream_started = now
         self.stream_bytes = 0
         self.cached_window = None
+        self._last_rate_update = 0.0
         self.accum_verified_bytes = 0
         self.accum_verified_seconds = 0.0
 
@@ -387,10 +390,15 @@ class PeerTelemetry:
 
         # Exact RTT-cancelling drain rate over rolling window of >= 2 blocks:
         # bytes[1..k] / (t_k - t_0) cancels the first block's propagation delay.
-        if len(self.arrivals) >= 2:
+        # After the first 4 blocks, update log-space EWMAs every 4 blocks or >= 15 ms
+        # to eliminate hot-loop math.log/exp overhead without losing rate tracking.
+        if (len(self.arrivals) >= 2
+                and (self.blocks_seen <= 4 or (self.blocks_seen & 3) == 0
+                     or now - self._last_rate_update >= 0.015)):
             t0, b0 = self.arrivals[0]
             span = now - t0
             if span >= 0.002:
+                self._last_rate_update = now
                 window_bytes = self.arrivals_bytes - b0
                 raw = min(200 * 1024 * 1024, window_bytes / span)
                 if self.drain_rate is None:
@@ -1009,31 +1017,42 @@ class NeuralPolicy:
         cap = max(1, self._last_max_connections - reserve)
         return max(1, min(self.slots, cap))
 
+    def set_peer_reqq(self, peer, reqq: int | None):
+        """Record a peer's BEP 10 advertised request queue limit (reqq)."""
+        if reqq is None or reqq <= 0:
+            return
+        st = self._state(peer)
+        clamped = max(1, min(256, int(reqq)))
+        if st.remote_reqq != clamped:
+            st.remote_reqq = clamped
+            st.cached_window = None
+
     def pipeline_for(self, peer) -> int:
         st = self.peers.get(peer)
         if st is None:
             return self.initial_window
+        cap = max(1, min(st.remote_reqq, 256)) if st.remote_reqq is not None else self.max_window
         if st.cached_window is not None and st.blocks_seen - st.cached_window_blocks < 8:
-            return st.cached_window
+            return min(cap, st.cached_window)
         pred = self.predict_peer_fast(peer)
         if pred is None:
-            return self.initial_window
+            return min(cap, self.initial_window)
         rate, phi = pred
         min_rtt = st.min_rtt
         if min_rtt is None:
             # Before first RTT sample arrives, stay conservative to avoid hoarding.
-            win = max(4, min(self.max_window, self.initial_window))
+            win = max(1, min(cap, self.initial_window))
         else:
             bdp = rate * min_rtt / BLOCK_SIZE
             mult = self.net.predict_window_multiplier(phi) * self.congestion_scale
-            win = max(2, min(self.max_window, math.ceil(bdp * mult) + 1))
+            win = max(1 if cap == 1 else 2, min(cap, math.ceil(bdp * mult) + 1))
         st.last_window = win
         st.cached_window = win
         st.cached_window_blocks = st.blocks_seen
         return win
 
     def max_pieces_for(self, peer, context) -> int:
-        """Dynamic in-flight piece cap: up to 6 for fast high-BDP peers, 1 for slow/tail."""
+        """Dynamic in-flight piece cap: up to 8 for fast high-BDP peers, 1 for slow/tail."""
         st = self.peers.get(peer)
         if st is None or (st.verified_samples == 0 and st.blocks_seen < 3):
             # Unproven peer: hold at most 1 piece until its speed is measured.
@@ -1053,7 +1072,7 @@ class NeuralPolicy:
         win = self.pipeline_for(peer)
         blocks_per_piece = max(1, math.ceil(context.piece_size / BLOCK_SIZE))
         needed = math.ceil(win / blocks_per_piece) + 1
-        return max(1, min(6, needed))
+        return max(1, min(8, needed))
 
     def prefer_abundant(self, peer, context) -> bool:
         """Assign abundant pieces to unproven or high-hazard peers; rarest-first to proven peers."""

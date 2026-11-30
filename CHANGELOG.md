@@ -8,6 +8,15 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 
 ### Added
 
+- BEP 10 `reqq` queue-depth negotiation (advertising `reqq=250`, parsing and
+  clamping remote `reqq` in `extensions.py`/`wire.py`, and unlocking FlowNet
+  pipelines up to `min(reqq, 256)` on high-BDP seedboxes while respecting
+  smaller-queue peers), big-int bitmask bitfields (`available_mask`,
+  `allowed_fast_mask`, `remaining_mask`, `claimed_mask` with C-speed
+  `bytes.translate` BEP 3 decoding and O(1) LSB/MSB piece picking),
+  zero-duplicate sub-piece reverse block stealing (`PieceBuffer.in_flight`
+  co-downloading before endgame), cached `PieceBuffer` block templates, and
+  throttled log-space EWMA updates in `PeerTelemetry.record_block()`.
 - `benchmarks/run_live.py`: paired, interleaved policy comparison on public swarms,
   one process per trial with a hard deadline, keeping every failed attempt. First
   results in `benchmarks/LIVE_EXPERIMENT.md`: 12/12 Debian and Arch downloads

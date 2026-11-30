@@ -15,6 +15,26 @@ _TCP_LOW_WATER = 256 * 1024
 _UNPACK_U32 = struct.Struct("!I").unpack_from
 _UNPACK_PIECE_HDR = struct.Struct("!II").unpack_from
 _PACK_REQ_FRAME = struct.Struct("!IBIII").pack
+_BIT_REVERSE = bytes(int(f"{b:08b}"[::-1], 2) for b in range(256))
+_BLOCK_LAYOUTS: dict[int, tuple[tuple[int, int], ...]] = {}
+
+
+def _block_layout(size: int) -> tuple[tuple[int, int], ...]:
+    layout = _BLOCK_LAYOUTS.get(size)
+    if layout is None:
+        layout = tuple((offset, min(BLOCK_SIZE, size - offset))
+                       for offset in range(0, size, BLOCK_SIZE))
+        if len(_BLOCK_LAYOUTS) < 64:
+            _BLOCK_LAYOUTS[size] = layout
+    return layout
+
+
+def iter_mask_indices(mask: int):
+    """Yield piece indices set in a big-int bitmask in ascending order."""
+    while mask:
+        lsb = mask & -mask
+        yield lsb.bit_length() - 1
+        mask ^= lsb
 
 
 class _FastTcpProtocol(asyncio.Protocol):
@@ -175,15 +195,15 @@ async def open_fast_connection(host: str, port: int):
 
 
 class PieceBuffer:
-    """One bounded assembly shared by at most two endgame connections.
+    """One bounded assembly shared by at most two connections.
 
     All mutation runs on the event loop. Only client.py verifies and commits it.
     """
     def __init__(self, size):
         self.data = bytearray(size)
-        self.blocks = tuple((offset, min(BLOCK_SIZE, size - offset))
-                            for offset in range(0, size, BLOCK_SIZE))
+        self.blocks = _block_layout(size)
         self.received = set()
+        self.in_flight = set()
         self.received_bytes = 0
         self.last_progress = perf_counter()  # when any owner last added a block
         self.owners = set()
@@ -194,7 +214,12 @@ class PieceBuffer:
     def missing_bytes(self):
         return len(self.data) - self.received_bytes
 
+    @property
+    def unrequested_count(self):
+        return max(0, len(self.blocks) - len(self.received) - len(self.in_flight))
+
     def accept(self, offset, block):
+        self.in_flight.discard(offset)
         if offset in self.received:
             return False
         self.data[offset:offset + len(block)] = block
@@ -213,10 +238,11 @@ class Peer:
                  pex=None, upload_source=None, on_upload_interest=None):
         self.reader, self.writer = reader, writer
         self.torrent, self.metrics, self.timeout = torrent, metrics, timeout
-        self.available = set()
-        self.allowed_fast = set()
+        self.available_mask = 0
+        self.allowed_fast_mask = 0
         self.suggested = set()
         self.fast_ext = False
+        self.remote_reqq = None
         self.choked = True
         self.peer_interested = False
         self.am_choking = True
@@ -235,6 +261,7 @@ class Peer:
         self._rbuf = bytearray()
         self._rpos = 0
         self._fast_proto = reader if isinstance(reader, _FastTcpProtocol) else None
+        self._full_mask = (1 << len(torrent.hashes)) - 1 if hasattr(torrent, "hashes") else 0
 
     async def _ensure_buf(self, size: int):
         """Ensure at least `size` unread bytes sit in the active receive buffer."""
@@ -288,13 +315,34 @@ class Peer:
         self.metrics.wire_received_bytes += size
         self.received_bytes += size
 
+    @property
+    def available(self) -> set[int]:
+        return set(iter_mask_indices(self.available_mask))
+
+    @property
+    def allowed_fast(self) -> set[int]:
+        return set(iter_mask_indices(self.allowed_fast_mask))
+
+    def has_piece(self, index: int) -> bool:
+        return bool(self.available_mask & (1 << index))
+
+    def has_allowed_fast(self, index: int) -> bool:
+        return bool(self.allowed_fast_mask & (1 << index))
+
+    def requestable_mask(self) -> int:
+        """Bitmask of pieces currently legal to request from this peer."""
+        if not self.choked:
+            return self.available_mask
+        if self.allowed_fast_mask:
+            return self.available_mask & self.allowed_fast_mask
+        return 0
+
+    def has_requestable(self, index: int) -> bool:
+        return bool(self.requestable_mask() & (1 << index))
+
     def requestable(self):
         """Pieces currently legal to request from this peer (includes BEP 6 allowed-fast)."""
-        if not self.choked:
-            return self.available
-        if self.allowed_fast:
-            return self.available & self.allowed_fast
-        return set()
+        return set(iter_mask_indices(self.requestable_mask()))
 
     async def set_choking(self, choke: bool):
         if self.am_choking == choke:
@@ -305,7 +353,7 @@ class Peer:
     async def advertise_have(self, index: int):
         if (not self.handshake_done or not self.seen_message
                 or self.writer.is_closing()
-                or index in self.available or index in self._advertised):
+                or (self.available_mask & (1 << index)) or index in self._advertised):
             return
         self._advertised.add(index)
         await self.send(message(4, struct.pack("!I", index)))
@@ -366,6 +414,8 @@ class Peer:
         kind, payload = data[0], data[1:]
         if kind == 20:
             response = self.extensions.receive(payload)
+            if self.extensions.remote_reqq is not None:
+                self.remote_reqq = self.extensions.remote_reqq
             if response is not None:
                 await self.send(response)
             if self.pex is not None:
@@ -395,7 +445,7 @@ class Peer:
                 raise ValueError("invalid have message")
             index = struct.unpack("!I", payload)[0]
             self.torrent.piece_size(index)
-            self.available.add(index)
+            self.available_mask |= 1 << index
         elif kind == 5:
             count = len(self.torrent.hashes)
             if self._got_bitfield or self.seen_message or len(payload) != (count + 7) // 8:
@@ -403,7 +453,7 @@ class Peer:
             if count % 8 and payload[-1] & ((1 << (8 - count % 8)) - 1):
                 raise ValueError("nonzero spare bitfield bits")
             self._got_bitfield = True
-            self.available = {i for i in range(count) if payload[i // 8] & (128 >> (i % 8))}
+            self.available_mask = int.from_bytes(payload.translate(_BIT_REVERSE), "little")
             await self._offer_missing_pieces()
         elif kind == 6 and self.upload_source is not None:
             if len(payload) != 12:
@@ -432,12 +482,12 @@ class Peer:
                 if payload or self._got_bitfield or self.seen_message:
                     raise ValueError("invalid have_all message")
                 self._got_bitfield = True
-                self.available = set(range(len(self.torrent.hashes)))
+                self.available_mask = self._full_mask
             elif kind == 15:  # HAVE_NONE
                 if payload or self._got_bitfield or self.seen_message:
                     raise ValueError("invalid have_none message")
                 self._got_bitfield = True
-                self.available = set()
+                self.available_mask = 0
                 await self._offer_missing_pieces()
             elif kind == 16:  # REJECT_REQUEST
                 if len(payload) != 12:
@@ -447,8 +497,9 @@ class Peer:
                     raise ValueError("invalid allowed_fast message")
                 index = struct.unpack("!I", payload)[0]
                 self.torrent.piece_size(index)
-                if len(self.allowed_fast) < MAX_FAST_PIECES:
-                    self.allowed_fast.add(index)
+                bit = 1 << index
+                if not (self.allowed_fast_mask & bit) and self.allowed_fast_mask.bit_count() < MAX_FAST_PIECES:
+                    self.allowed_fast_mask |= bit
                 return kind, payload
         elif kind not in (6, 7, 8):
             raise ValueError("unsupported peer message")
@@ -456,8 +507,11 @@ class Peer:
         return kind, payload
 
     async def _offer_missing_pieces(self):
-        if self.upload_source is not None and self.upload_source.verified:
-            offer = sorted(self.upload_source.verified - self.available - self._advertised)
+        if (self.upload_source is not None and self.upload_source.verified
+                and self.available_mask != self._full_mask):
+            avail = self.available_mask
+            offer = sorted(idx for idx in self.upload_source.verified
+                           if not (avail & (1 << idx)) and idx not in self._advertised)
             if offer:
                 # Only advertise pieces this peer lacks; zero overhead against full seeds.
                 for idx in offer[:32]:
@@ -473,7 +527,7 @@ class Peer:
                 await self.send(data)
 
     async def ready(self):
-        while not self.requestable():
+        while not self.requestable_mask():
             await self.receive()
 
     def cancel_block(self, index, offset):
@@ -510,7 +564,7 @@ class Peer:
                         continue
                     probing = False
                 limit = 0 if probing and probe_sent else (1 if probing else pipeline)
-                can_request = not self.choked or index in self.allowed_fast
+                can_request = not self.choked or bool(self.allowed_fast_mask & (1 << index))
                 batch = bytearray()
                 while can_request and cursor < len(blocks) and len(self.pending) < limit:
                     offset, length = blocks[cursor]
@@ -521,20 +575,23 @@ class Peer:
                         continue
                     probe_sent = True
                     self.pending[index, offset] = length
+                    buffer.in_flight.add(offset)
                     if endgame:
                         self.metrics.endgame_requested_bytes += length
-                    batch.extend(message(6, struct.pack("!III", index, offset, length)))
+                    batch.extend(_PACK_REQ_FRAME(13, 6, index, offset, length))
                 if batch:
                     await self.send(bytes(batch))
                 kind, payload = await self.receive()
-                if kind == 0 and index not in self.allowed_fast:
+                if kind == 0 and not (self.allowed_fast_mask & (1 << index)):
                     raise ConnectionError("peer choked during piece transfer")
                 if kind == 16:
                     r_piece, r_offset, r_len = struct.unpack("!III", payload)
                     if self.pending.get((r_piece, r_offset)) == r_len:
                         del self.pending[r_piece, r_offset]
-                        if r_piece == index and r_offset not in buffer.received:
-                            raise ConnectionError("peer rejected block request")
+                        if r_piece == index:
+                            buffer.in_flight.discard(r_offset)
+                            if r_offset not in buffer.received:
+                                raise ConnectionError("peer rejected block request")
                     continue
                 if kind == 7:
                     if len(payload) < 8:
@@ -557,6 +614,8 @@ class Peer:
             # interrupted/raced connections before reusing the peer address.
             try:
                 for piece, offset in tuple(self.pending):
+                    if piece == index:
+                        buffer.in_flight.discard(offset)
                     self.cancel_block(piece, offset)
                 if self.pending:
                     async with asyncio.timeout(min(self.timeout, 0.25)):
@@ -566,18 +625,17 @@ class Peer:
             self.pending.clear()
 
     async def download_stream(self, claim, window, on_piece, *, on_block=None, on_data=None,
-                              on_telemetry=None, max_pieces=3):
+                              on_telemetry=None, on_release=None, max_pieces=3):
         """Fetch pieces back to back on one connection without draining its queue.
 
-        claim() returns (index, PieceBuffer) for a further piece, or None to stop
-        taking new work. It is called only when every block of the pieces in hand
-        has been requested and window() still has room, so a new piece's requests
-        overlap the previous piece's replies. At most max_pieces buffers are held
-        (max_pieces may be an int or zero-argument callable).
+        claim() returns (index, PieceBuffer) or (index, PieceBuffer, steal_from_back)
+        for a further piece, or None to stop taking new work. When steal_from_back is
+        True, this peer co-downloads unrequested blocks in reverse order (skipping
+        blocks already received or in_flight) with zero duplicate payload bytes.
         on_piece(index, data) is awaited for each completed piece; raising from it
         ends the stream. window() is read again before each request.
         """
-        hand = []  # [index, buffer, next block position], in claim order
+        hand = []  # [index, buffer, next block cursor, steal_from_back], in claim order
         hand_by_index = {}  # index -> entry for O(1) piece lookup
         sent_at = {}  # (index, offset) -> perf_counter() when request was queued
         exhausted = False
@@ -586,6 +644,25 @@ class Peer:
         frame_limit = max(MAX_EXTENDED + 1, 1 + (len(self.torrent.hashes) + 7) // 8)
         try:
             while True:
+                # Reconcile finished/co-owned entries: if a peer finished scanning
+                # a shared piece and has no pending blocks left on it, either recover
+                # orphaned unrequested blocks (if the other owner left) or release it.
+                for e in tuple(hand):
+                    e_idx, e_buf, e_pos, _ = e
+                    if e_pos >= len(e_buf.blocks) and not any(k[0] == e_idx for k in self.pending):
+                        if not e_buf.missing_bytes:
+                            hand.remove(e)
+                            hand_by_index.pop(e_idx, None)
+                            if on_release is not None:
+                                on_release(e_idx)
+                        elif len(e_buf.owners) <= 1 or e_buf.unrequested_count > 0:
+                            e[2] = 0
+                        else:
+                            hand.remove(e)
+                            hand_by_index.pop(e_idx, None)
+                            if on_release is not None:
+                                on_release(e_idx)
+
                 limit = window()
                 # Pipeline refill hysteresis: when limit >= 4 and > 75% of the pipeline
                 # is still in flight, wait until at least 2 (or 25%) slots free up so we
@@ -597,11 +674,11 @@ class Peer:
                 while need_refill and len(self.pending) < limit:
                     entry = next(
                         (e for e in hand if e[2] < len(e[1].blocks)
-                         and (not self.choked or e[0] in self.allowed_fast)),
+                         and (not self.choked or bool(self.allowed_fast_mask & (1 << e[0])))),
                         None,
                     )
                     if entry is None:
-                        if exhausted or (self.choked and not self.allowed_fast):
+                        if exhausted or (self.choked and not self.allowed_fast_mask):
                             break
                         if callable(max_pieces):
                             now_cap = perf_counter()
@@ -617,21 +694,42 @@ class Peer:
                         if claimed is None:
                             exhausted = True
                             break
-                        new_entry = [claimed[0], claimed[1], 0]
+                        steal = bool(claimed[2]) if len(claimed) > 2 else False
+                        new_entry = [claimed[0], claimed[1], 0, steal]
                         hand.append(new_entry)
                         hand_by_index[claimed[0]] = new_entry
                         continue
-                    index, buffer, position = entry
-                    offset, length = buffer.blocks[position]
+                    index, buffer, position, steal = entry
+                    blocks = buffer.blocks
+                    offset, length = blocks[len(blocks) - 1 - position] if steal else blocks[position]
                     entry[2] += 1
-                    if offset in buffer.received:
+                    if offset in buffer.received or ((steal or buffer.raced) and offset in buffer.in_flight):
                         continue
                     self.pending[index, offset] = length
+                    buffer.in_flight.add(offset)
                     if on_telemetry is not None:
                         sent_at[index, offset] = now_req
                     batch.extend(_PACK_REQ_FRAME(13, 6, index, offset, length))
                 if batch:
                     await self.send(bytes(batch))
+                # If a stolen piece had all remaining blocks claimed before we sent
+                # anything, drop it cleanly so we don't block with zero pending requests.
+                if not self.pending and hand:
+                    progressed = False
+                    for e in tuple(hand):
+                        e_idx, e_buf, e_pos, _ = e
+                        if e_pos >= len(e_buf.blocks):
+                            if e_buf.missing_bytes and (len(e_buf.owners) <= 1 or e_buf.unrequested_count > 0):
+                                e[2] = 0
+                                progressed = True
+                            else:
+                                hand.remove(e)
+                                hand_by_index.pop(e_idx, None)
+                                if on_release is not None:
+                                    on_release(e_idx)
+                                progressed = True
+                    if progressed:
+                        continue
                 if not hand:
                     return
 
@@ -671,7 +769,7 @@ class Peer:
                             break
                         kind, payload = await self.receive()
                         if kind == 0:
-                            if any(e[0] not in self.allowed_fast for e in hand):
+                            if any(not (self.allowed_fast_mask & (1 << e[0])) for e in hand):
                                 raise ConnectionError("peer choked during piece transfer")
                         elif kind == 1:
                             exhausted = False
@@ -681,8 +779,10 @@ class Peer:
                                 del self.pending[r_piece, r_offset]
                                 sent_at.pop((r_piece, r_offset), None)
                                 e_rej = hand_by_index.get(r_piece)
-                                if e_rej is not None and r_offset not in e_rej[1].received:
-                                    raise ConnectionError("peer rejected block request")
+                                if e_rej is not None:
+                                    e_rej[1].in_flight.discard(r_offset)
+                                    if r_offset not in e_rej[1].received:
+                                        raise ConnectionError("peer rejected block request")
                         break
                     if size < 9:
                         raise ValueError("truncated piece message")
@@ -725,10 +825,11 @@ class Peer:
                         hand_by_index.pop(piece, None)
                         cached_cap = None
                         for key in [k for k in self.pending if k[0] == piece]:
+                            buffer.in_flight.discard(key[1])
                             self.cancel_block(*key)
                             del self.pending[key]
                             sent_at.pop(key, None)
-                        # Freeze a snapshot only if an endgame sibling shares this buffer;
+                        # Freeze a snapshot only if another owner shares this buffer;
                         # otherwise hand the bytearray zero-copy to parallel SHA-1 / disk I/O.
                         await on_piece(piece, bytes(buffer.data) if buffer.raced else buffer.data)
                         if not hand:
@@ -738,6 +839,9 @@ class Peer:
         finally:
             try:
                 for piece, offset in tuple(self.pending):
+                    e = hand_by_index.get(piece)
+                    if e is not None:
+                        e[1].in_flight.discard(offset)
                     self.cancel_block(piece, offset)
                 if self.pending:
                     async with asyncio.timeout(min(self.timeout, 0.25)):
