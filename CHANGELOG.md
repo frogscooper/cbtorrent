@@ -9,7 +9,7 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 ### Added
 
 - Desktop window icon and README mark from the packaged catboy `cb` logo
-  (`cbtorrent/assets`).
+  (`cbtorrent/assets`) (#27).
 - BEP 10 `reqq` queue-depth negotiation (advertising `reqq=250`, parsing and
   clamping remote `reqq` in `extensions.py`/`wire.py`, and unlocking FlowNet
   pipelines up to `min(reqq, 256)` on high-BDP seedboxes while respecting

@@ -639,7 +639,7 @@ released in `finally` so the remaining owner recovers them.
 in `tests/test_smoke.py` with `endgame=False` and watch two peers split a single
 1 MiB piece with `endgame_duplicate_bytes == 0`.
 
-## Project logo
+## [#27 — Project logo](https://github.com/frogscooper/cbtorrent/pull/27)
 
 **What changed:** The desktop window, the README, and the installed package now
 use the approved catboy `cb` mark. The SVG, ICO, PNG sizes, and 1280×640 social
