@@ -156,6 +156,53 @@ sample for the policy, and a hash failure retries it without endgame. Before thi
 a slow owner abandoned after another peer had stolen most of its piece could make
 the download restart that piece indefinitely.
 
+#### Upload serving
+
+The seed server and the client's outbound peers answer REQUEST bursts from the
+connection's data callback instead of waking a Python task per message. Natively,
+`cb_conn_serve` answers the whole REQUEST frames at the head of the receive
+buffer from the store and flushes once. In pure Python, `Peer._serve_step_py`
+joins the PIECE messages into one write. Either way it serves only while we are
+unchoking an interested peer, and only pieces in the source's verified set. The
+native core keeps a per-connection bitmap that Python sets one piece at a time
+after checking `verified`. Any other frame (CANCEL, choke changes, malformed or
+unverified requests) stops the callback, and `receive()` handles it as before.
+Output stops at 256 KiB queued: unread requests stay in the bounded receive
+buffer and TCP pushes back on the peer. Uploads read whole verified pieces
+through small caches: 8 x 256 KiB windows in the Zig store, and 8 MiB of recent
+pieces in the pure-Python `FileSource`. Pieces become servable only once
+verified and never change afterwards, so a cached window cannot go stale.
+MSE/PE connections keep the per-request path, batched 16 requests per write.
+With the callback, native+MSE measured about 10% slower in 5 of 5 paired trials
+([report](benchmarks/upload-throughput-20261201.json)).
+
+Measured with `benchmarks/run_upload_throughput.py`: unthrottled loopback, one
+seeder process, 4 concurrent native downloader processes x 256 MiB, 256 KiB
+pieces. Each arm is paired in the same trial with the seeder imported from the
+base branch (`7cad528`), 5 trials per arm, 0 failures, bytes identical in all 40 runs
+([report](benchmarks/upload-throughput-20261201-final.json)):
+
+| Seeder | Encryption | MiB/s before → after | Seeder CPU s/GiB before → after |
+| --- | --- | --- | --- |
+| Python | off | 255 → 391 | 3.59 → 2.07 |
+| native | off | 274 → 389 | 3.44 → 2.16 |
+| native | require | 292 → 295 | 3.33 → 3.32 |
+| Python | require | 7 → 7 | 153 → 151 |
+
+Plaintext improved in every paired trial (+35% to +89% throughput). The
+encrypted arms are within noise (-5% to +11%). A 3-trial confirmation against
+the later base `5488b4c` (after #37–#40; 0 failures, bytes identical in 24 runs,
+[report](benchmarks/upload-throughput-20261201-rebased.json)) gave the same
+picture: 251 → 389 MiB/s in Python, 274 → 379 MiB/s native, and MSE at parity. Seeder CPU is the process's
+user+system time while the downloaders run, so startup hashing is excluded.
+These are localhost numbers; a public swarm is usually limited by the network.
+
+Measurement fix: `uploaded_bytes` was updated as `x += await send(...)`, so a
+connection that suspended in the send overwrote other connections' increments.
+On native MSE seeds the base branch reported 355–613 MiB of 1024 MiB actually
+sent. It now adds after the await. Compare upload totals from older reports
+with this in mind.
+
 ### Desktop GUI
 
 Stdlib tkinter only. Idle window when argv is empty. `gui` remains an explicit alias.

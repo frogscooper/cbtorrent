@@ -198,6 +198,17 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   writes directly and awaits only backpressured peers. Paired loopback medians:
   0.76–0.91x CPU in both modes, 0 of 80 runs failed
   (`benchmarks/download-cpu-20261201-final.json`, `benchmarks/profile_download.py`) (#39).
+
+- Faster upload serving (#41). REQUEST bursts are answered from the connection's
+  data callback: natively by `cb_conn_serve`, which reads through a verified-piece
+  window cache in the store, and in Python by one joined write per burst. Only
+  verified pieces are served, only to unchoked interested peers, with at most
+  256 KiB of output queued. MSE/PE connections keep the per-request path, batched.
+  Unthrottled loopback, 4 downloaders, 5 paired trials: plaintext seeding went
+  from 255 to 391 MiB/s in Python and from 274 to 389 MiB/s natively, with about
+  40% less seeder CPU per GiB. Encrypted arms are unchanged.
+  Native ABI 5 → 6. New `benchmarks/run_upload_throughput.py`.
+
 - Download reports add `transport_stats` (outbound connections and wire bytes per
   `tcp`, `tcp+mse`, `utp`, `utp+mse`) and `native_core`; `benchmarks/run_live.py`
   adds `--native-modes` to pair `CBTORRENT_NATIVE` modes, with median CPU,
@@ -212,6 +223,9 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   high-latency links (#31).
 
 ### Fixed
+
+- `uploaded_bytes` no longer loses increments when several connections upload at
+  once. Native MSE seeds had under-reported uploads by up to about 65% (#41).
 
 - A piece whose last owner was abandoned after another peer stole most of its
   blocks was discarded and could restart indefinitely. Partial buffers are now
