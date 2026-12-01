@@ -245,13 +245,35 @@ name is never a destination path: GUI magnets default to `downloads/<info-hash>`
 behavior then match `.torrent` downloads. Public seeders and partial downloaders
 also serve verified metadata, independently of how many payload pieces they have.
 
+Metadata comes from up to 8 peers at once (`cbtorrent/magnet.py`,
+`MetadataAssembler`). Each peer's first extension handshake gives
+`metadata_size`; the most common advertised size sizes the round, and its
+blocks are split across ready peers (2 outstanding per peer, faster peers
+first). A rejected block, or one held by a peer that closed, goes to another
+peer at once. A block still outstanding after 0.5 s (or after 4x the reply time
+of a faster idle peer) is requested again from that peer, with at most 3 live
+copies, and the first copy wins. Nothing is trusted until the assembled info
+dictionary matches the magnet's SHA-1. If the hash fails, a sole contributor is
+banned; several contributors become suspects, and the next round uses other
+peers (or a single suspect alone). Once metadata verifies, any peer whose
+earlier block differs from it is banned too. Banned peers are dropped from the
+payload download. The payload download then starts with the discovered peers
+ranked: peers that served metadata (fastest reply first), other handshaken
+peers, undialed peers, then peers that failed. Tracker "stopped" announces for
+the lookup run alongside the payload download instead of before it. Metadata
+connections are closed and re-dialed by the downloader, which may use uTP,
+encryption, or the native transport.
+
 Limits: 16 KiB URI, 8 trackers, 50 `x.pe` entries, 200 discovered candidates,
-8 MiB metadata per peer, at most 3 concurrent metadata peers (or a smaller
-`--max-connections`), and 4 outstanding metadata blocks per peer. Each peer gets
-at most 10 seconds or the smaller `--timeout`; the whole lookup gets
-`--metadata-timeout` (default 60 seconds). Tracker stop cleanup can take up to
-one additional second. Corrupt/rejected metadata falls back to another peer.
-Cancellation closes discovery and peer sockets without creating payload files.
+8 MiB metadata (a larger advertised `metadata_size` is refused before any
+request), at most 8 concurrent metadata peers (or a smaller `--max-connections`),
+and 2 outstanding metadata blocks per peer. Each peer gets at most 10 seconds or
+the smaller `--timeout` per read, and each request 2 seconds (or that peer
+timeout if smaller) before its block may go elsewhere; a peer whose request is
+outstanding for the full peer timeout is closed. The whole lookup gets
+`--metadata-timeout` (default 60 seconds). Hash-correct metadata that fails
+manifest validation, or is private, ends the lookup at once. Cancellation
+closes discovery and peer sockets without creating payload files.
 
 The queue saves the magnet URI. GUI and CLI downloads persist verified public
 metadata in `~/.cbtorrent/metadata` (a custom GUI session uses its own parent
@@ -280,10 +302,52 @@ Metadata time and CPU include cache lookup, validation, and publication.
 Top-level byte/CPU counters retain their payload-session meaning; add corresponding
 metadata counters for whole-run costs. Metadata TCP traffic is entirely protocol
 overhead, never payload or ML training data. `completion_seconds` and
-`elapsed_seconds` include both stages and cleanup for magnets;
+`elapsed_seconds` include both stages for magnets; the lookup's tracker
+"stopped" announces overlap the payload stage and are no longer counted before
+it (they still finish before `download_magnet` returns);
 `payload_completion_seconds` preserves the existing payload completion measurement.
 Failed resolution reports `complete: false`, null completion time, and metadata
-failures. Existing `.torrent` report definitions are unchanged.
+failures. Existing `.torrent` report definitions are unchanged. The `metadata`
+object also counts `metadata_peers_dialed`, `metadata_peers_ready` (BEP 9
+negotiated), `metadata_contributors` (peers whose blocks formed the verified
+dictionary), `metadata_duplicate_blocks` (copies that arrived after another
+peer's), `metadata_rejects`, `metadata_hash_failures` (failed assembly rounds),
+and `metadata_banned`.
+
+`benchmarks/run_magnet.py` measures time to verified metadata and to the first
+verified payload piece on loopback swarms with slow, unresponsive, stalled,
+rejecting, lying, and non-BEP 9 peers listed before real seeders. Each trial is
+a fresh subprocess importing a chosen checkout, so two implementations run in
+a randomized interleaved order on identical fixtures:
+
+```bash
+python benchmarks/run_magnet.py --trials 5 --variant before=../old-checkout \
+    --variant after=. --report benchmarks/my-magnet-run.json
+```
+
+`benchmarks/magnet-startup-20261201.json` (Linux, Python 3.14, `CBTORRENT_NATIVE=off`,
+5 trials per variant and scenario, 80 runs, 0 failures; 4-block / 49 KiB info
+dictionary, 640 KiB payload; "before" is `improvements` at aefdc4b; "after" is this
+change, recorded before commit as `+uncommitted`). Medians in seconds from the
+`download_magnet` call:
+
+| Scenario (dial order) | Metadata before | after | First verified piece before | after |
+| --- | ---: | ---: | ---: | ---: |
+| 3 seeds | 0.059 | 0.014 | 0.120 | 0.048 |
+| 5 unresponsive, then seed | 10.025 | 0.018 | 10.064 | 0.055 |
+| 3 slow (0.75 s/block), then seed | 3.043 | 0.113 | 3.091 | 0.149 |
+| 3 stalled (never answer), then seed | 10.026 | 0.115 | 10.072 | 0.156 |
+| 4 without BEP 10, then seed | 0.021 | 0.021 | 0.071 | 0.074 |
+| 3 rejecting, then seed | 0.020 | 0.023 | 0.062 | 0.072 |
+| 2 lying, then 2 seeds | 0.021 | 0.023 | 0.070 | 0.071 |
+| 8 mixed | 3.027 | 0.126 | 3.073 | 0.178 |
+
+The gains come from the scenarios where the old code waited on one bad peer
+per worker (up to the 10 s peer timeout). Where bad peers fail fast, both
+versions are equal within a few milliseconds. Metadata bytes received: 66 KiB
+versus 150 KiB with 3 seeds (the old code fetched the dictionary from every
+worker in parallel), and about 2% more in the mixed case (raced copies). These
+are accelerated loopback fixtures, not evidence about public swarms.
 
 ### Multi-file directories
 

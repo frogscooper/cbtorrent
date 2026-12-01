@@ -143,6 +143,21 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 
 ### Changed
 
+- Parallel magnet metadata (`MetadataAssembler` in `cbtorrent/magnet.py`):
+  BEP 9 blocks are split across up to 8 peers (was 3 peers, each fetching the
+  whole dictionary alone) and sized from the first extension handshake.
+  Rejected, dropped, or stalled blocks go to another peer, with at most 3 live copies.
+  A failed SHA-1 bans a sole contributor; otherwise it marks contributors as
+  suspects and tries again. Peers whose blocks differ from the verified dictionary
+  are banned and left out of the payload download. Payload peers are handed off ranked by
+  metadata reply speed, and tracker "stopped" announces overlap the payload.
+  Loopback medians (`benchmarks/run_magnet.py`,
+  `benchmarks/magnet-startup-20261201.json`, 5 trials, 0 failures): time to first
+  verified piece 10.06 s → 0.055 s behind unresponsive peers, 3.09 → 0.15 s
+  behind slow ones, 3.07 → 0.18 s in a mixed swarm; no-change scenarios within
+  ±10 ms. Metadata reports add `metadata_peers_dialed`, `metadata_peers_ready`,
+  `metadata_contributors`, `metadata_duplicate_blocks`, `metadata_rejects`,
+  `metadata_hash_failures`, `metadata_banned` (#PR).
 - Download reports add `transport_stats` (outbound connections and wire bytes per
   `tcp`, `tcp+mse`, `utp`, `utp+mse`) and `native_core`; `benchmarks/run_live.py`
   adds `--native-modes` to pair `CBTORRENT_NATIVE` modes, with median CPU,
