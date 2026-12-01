@@ -103,6 +103,17 @@ chunks, slightly above OpenSSL 3.6's assembly RC4 on the same CPU (669 MiB/s):
 RC4 is one serial chain per stream, so this is close to the hardware limit. Overhead differs by about 100 bytes between runs in both
 modes because MSE handshakes add random-length padding.
 
+After the MSE/PE handshake on a native TCP connection, the RC4 states are copied
+into the Zig connection, which decrypts each received chunk before framing and
+encrypts every queued byte (messages, REQUEST/CANCEL frames, uploaded blocks), so
+encrypted peers use the same native pipeline as plaintext ones. MSE over uTP, and
+everything with `CBTORRENT_NATIVE=off`, keeps the Python stream wrappers. On the
+same benchmark this measured 186 MiB/s at 0.87 s CPU (3 trials, 0 failures,
+[report](benchmarks/native-mse-framing-20261201.json)); a paired A/B against the
+wrapper framing (512 MiB, 5 trials each, 0 failures) gave a median downloader CPU
+of 4.11 s vs 4.32 s, with per-trial differences from -0.84 to +0.26 s. RC4 itself
+dominates the remaining cost, so the gain is small and within run-to-run noise.
+
 The rate-limited
 `benchmark` suite shows no difference in completion time, CPU, or bytes
 ([native](benchmarks/native-core-baseline-20261130.json),

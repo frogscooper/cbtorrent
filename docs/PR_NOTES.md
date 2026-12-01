@@ -740,3 +740,26 @@ That is why porting uTP is on hold.
 
 **Try yourself:** Download with `--transport utp` and check that only `utp`
 appears in `transport_stats`.
+
+## [#33 — Native framing for encrypted connections](https://github.com/frogscooper/cbtorrent/pull/33)
+
+**What changed:** Encrypted (MSE/PE) TCP connections now use the same Zig
+pipeline as plaintext ones, instead of Python wrapper objects around the socket.
+
+**How it works:** The handshake still runs in Python (`cbtorrent/mse.py`). When
+it ends on a `NativeConnection`, `_native_finish` decrypts the bytes the
+handshake read ahead, copies both RC4 states into the connection
+(`set_ciphers`), and puts the plaintext back in front (`unread`). From then on
+`conn.zig` decrypts each chunk in `pump()` and encrypts in `appendW`/`sendBlock`.
+
+**Rule:** every byte goes through its cipher exactly once, in stream order. Bytes
+already buffered at attachment are decrypted then; bytes already queued were
+encrypted by Python and are left alone.
+
+**Read first:** `setCiphers`, `unread`, and `appendW` in `native/src/conn.zig`,
+then `NativeMseTests` in `tests/test_native.py`.
+
+**Try yourself:** In `setCiphers`, skip decrypting `buf`, run
+`python -m cbtorrent.native build`, then `python -m unittest tests.test_native`.
+Restore and rebuild.
+

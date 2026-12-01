@@ -5,8 +5,17 @@
 //! Every function runs on the asyncio event-loop thread. Python keeps the
 //! scheduling decisions (claims, policy callbacks, choke handling); this file
 //! moves bytes and enforces the per-frame protocol checks of wire.py.
+//!
+//! After an MSE/PE handshake Python may attach RC4 states (setCiphers). The
+//! receive buffer then only ever holds plaintext: bytes already buffered are
+//! decrypted once at attachment and every later chunk is decrypted in pump()
+//! before it becomes visible, so framing and assembly are unchanged. Every
+//! byte appended to the write queue after attachment is encrypted exactly
+//! once, in stream order, by appendW / sendBlock; bytes queued earlier were
+//! already encrypted by Python and are left alone.
 const std = @import("std");
 const store_mod = @import("store.zig");
+const rc4 = @import("rc4.zig");
 
 const posix = std.posix;
 const sys = posix.system;
@@ -133,6 +142,9 @@ pub const Conn = struct {
     pending: std.AutoHashMapUnmanaged(u64, Pending) = .{},
     slots: [MAX_SLOTS]Slot = @splat(.{}),
     seq: u64 = 0,
+    /// MSE/PE ciphers (owned copies), null for plaintext connections.
+    rx: ?rc4.Rc4 = null,
+    tx: ?rc4.Rc4 = null,
 
     pub fn create(fd: posix.fd_t, frame_limit: u32) ?*Conn {
         const self = alloc.create(Conn) catch return null;
@@ -201,6 +213,7 @@ pub const Conn = struct {
                 eof = true;
                 break;
             }
+            if (self.rx) |*r| r.crypt(self.rbuf[self.rend..][0..n], self.rbuf[self.rend..][0..n]);
             self.rend += n;
             total += n;
         }
@@ -244,10 +257,52 @@ pub const Conn = struct {
         return true;
     }
 
+    /// Queue `data`, encrypting it on the way in when a tx cipher is set.
+    /// On failure nothing is queued and the cipher has not advanced.
     fn appendW(self: *Conn, data: []const u8) bool {
         if (!self.reserveW(data.len)) return false;
-        @memcpy(self.wbuf[self.wend..][0..data.len], data);
+        const dst = self.wbuf[self.wend..][0..data.len];
+        if (self.tx) |*t| t.crypt(data, dst) else @memcpy(dst, data);
         self.wend += data.len;
+        return true;
+    }
+
+    /// Copy MSE/PE cipher states into the connection (either may be null).
+    /// Bytes still buffered are the ciphertext that continues the rx stream
+    /// and are decrypted now; nothing already queued for sending is touched.
+    pub fn setCiphers(self: *Conn, rx: ?*const rc4.Rc4, tx: ?*const rc4.Rc4) i64 {
+        if ((rx != null and self.rx != null) or (tx != null and self.tx != null))
+            return -@as(i64, @intFromEnum(posix.E.ALREADY));
+        if (rx) |r| {
+            self.rx = r.*;
+            const buf = self.rbuf[self.rstart..self.rend];
+            self.rx.?.crypt(buf, buf);
+        }
+        if (tx) |t| self.tx = t.*;
+        return 0;
+    }
+
+    /// Put plaintext bytes back in front of the unread receive buffer (bytes
+    /// a handshake read ahead). They are never passed through the rx cipher.
+    pub fn unread(self: *Conn, data: []const u8) bool {
+        if (data.len == 0) return true;
+        if (self.rstart >= data.len) {
+            self.rstart -= data.len;
+            @memcpy(self.rbuf[self.rstart..][0..data.len], data);
+            return true;
+        }
+        const have = self.buffered();
+        const need = have + data.len;
+        if (self.rbuf.len < need) {
+            var new_len = self.rbuf.len;
+            while (new_len < need) new_len *= 2;
+            self.rbuf = alloc.realloc(self.rbuf, new_len) catch return false;
+        }
+        // The destination starts after the source (rstart < data.len).
+        std.mem.copyBackwards(u8, self.rbuf[data.len..][0..have], self.rbuf[self.rstart..self.rend]);
+        @memcpy(self.rbuf[0..data.len], data);
+        self.rstart = 0;
+        self.rend = need;
         return true;
     }
 
@@ -281,8 +336,15 @@ pub const Conn = struct {
     }
 
     /// Write directly when nothing is queued; queue the remainder.
+    /// With a tx cipher the bytes are encrypted into the queue first (never
+    /// sent as plaintext) and then flushed if the queue was empty.
     pub fn write(self: *Conn, data: []const u8) i64 {
         if (self.closed) return E_CLOSED;
+        if (self.tx != null) {
+            const was_empty = self.queued() == 0;
+            if (!self.appendW(data)) return -@as(i64, @intFromEnum(posix.E.NOBUFS));
+            return if (was_empty) self.flush() else @intCast(self.queued());
+        }
         var rest = data;
         if (self.queued() == 0) {
             const n = self.sendSome(rest);
@@ -305,6 +367,10 @@ pub const Conn = struct {
         std.mem.writeInt(u32, hdr[9..13], offset, .big);
         const rc = st.io(abs, self.wbuf[self.wend + 13 ..][0..length], false);
         if (rc != 0) return rc;
+        if (self.tx) |*t| {
+            const out = self.wbuf[self.wend..][0..frame];
+            t.crypt(out, out);
+        }
         self.wend += frame;
         // No send here: blocks queued in one event-loop pass leave together
         // when the writer callback flushes (one syscall instead of one each).
@@ -571,4 +637,189 @@ test "refill, drain, complete over a socketpair" {
     _ = sys.write(fds[1], &bad, bad.len);
     _ = c.pump();
     try testing.expectEqual(E_UNSOLICITED, c.drain(8, &evs, 8));
+}
+
+fn pattern(buf: []u8, seed: u8) void {
+    for (buf, 0..) |*x, n| x.* = @truncate(n *% 131 +% seed +% (n >> 9));
+}
+
+/// Read every byte currently available on a non-blocking fd.
+fn readAll(fd: posix.fd_t, out: []u8) usize {
+    var got: usize = 0;
+    while (got < out.len) {
+        const rc = sys.read(fd, out[got..].ptr, out.len - got);
+        if (posix.errno(rc) != .SUCCESS) break;
+        if (rc == 0) break;
+        got += @intCast(rc);
+    }
+    return got;
+}
+
+test "rx cipher: attach mid-buffer, unread the read-ahead, then pump through compaction and growth" {
+    var fds: [2]i32 = undefined;
+    try testing.expect(posix.errno(sys.socketpair(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0, &fds)) == .SUCCESS);
+    defer _ = sys.close(fds[0]);
+    defer _ = sys.close(fds[1]);
+    const c = Conn.create(fds[0], 1 << 20).?;
+    defer c.destroy();
+
+    // The peer's stream: 37 plaintext handshake bytes, then RC4 ciphertext.
+    const total: usize = 900 * 1024; // > MIN_RBUF: forces growth and compaction
+    const plain = try alloc.alloc(u8, total);
+    defer alloc.free(plain);
+    pattern(plain, 3);
+    const wire = try alloc.alloc(u8, total);
+    defer alloc.free(wire);
+    @memcpy(wire[0..37], plain[0..37]);
+    var enc = rc4.Rc4.init("peer key");
+    enc.discard(1024);
+    enc.crypt(plain[37..], wire[37..]);
+
+    var sent: usize = 0;
+    sent += @intCast(sys.write(fds[1], wire.ptr, 5000));
+    try testing.expectEqual(@as(i64, 5000), c.pump() >> 2);
+
+    // The handshake consumes 37 bytes and reads 100 more ahead (ciphertext).
+    try testing.expectEqualSlices(u8, plain[0..37], c.rbuf[c.rstart..][0..37]);
+    c.consume(37);
+    var ahead: [100]u8 = undefined;
+    @memcpy(&ahead, c.rbuf[c.rstart..][0..100]);
+    c.consume(100);
+    var dec = rc4.Rc4.init("peer key");
+    dec.discard(1024);
+    dec.crypt(&ahead, &ahead);
+    try testing.expectEqual(@as(i64, 0), c.setCiphers(&dec, null));
+    try testing.expect(c.setCiphers(&dec, null) < 0); // attach once
+    try testing.expect(c.unread(&ahead));
+
+    const out = try alloc.alloc(u8, total);
+    defer alloc.free(out);
+    var got: usize = 37;
+    var round: usize = 0;
+    while (got < total) : (round += 1) {
+        if (sent < total) {
+            const want = @min(total - sent, 70_001);
+            const rc = sys.write(fds[1], wire[sent..].ptr, want);
+            if (posix.errno(rc) == .SUCCESS) sent += @intCast(rc);
+        }
+        _ = c.pump();
+        // Consume only part of what is buffered so data straddles compaction.
+        const avail = c.buffered();
+        const take = if (round % 3 == 0) avail / 2 else avail;
+        @memcpy(out[got..][0..take], c.rbuf[c.rstart..][0..take]);
+        c.consume(take);
+        got += take;
+        try testing.expect(round < 10_000);
+    }
+    try testing.expectEqualSlices(u8, plain[37..], out[37..]);
+}
+
+test "unread grows the buffer and keeps order" {
+    var fds: [2]i32 = undefined;
+    try testing.expect(posix.errno(sys.socketpair(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0, &fds)) == .SUCCESS);
+    defer _ = sys.close(fds[0]);
+    defer _ = sys.close(fds[1]);
+    const c = Conn.create(fds[0], 1 << 20).?;
+    defer c.destroy();
+    _ = sys.write(fds[1], "tail", 4);
+    _ = c.pump();
+    try testing.expect(c.unread("mid-"));
+    try testing.expect(c.unread("head-"));
+    try testing.expectEqualSlices(u8, "head-mid-tail", c.rbuf[c.rstart..c.rend]);
+    const big = try alloc.alloc(u8, MIN_RBUF + 10);
+    defer alloc.free(big);
+    pattern(big, 9);
+    try testing.expect(c.unread(big));
+    try testing.expectEqual(big.len + 13, c.buffered());
+    try testing.expectEqualSlices(u8, big, c.rbuf[c.rstart..][0..big.len]);
+    try testing.expectEqualSlices(u8, "head-mid-tail", c.rbuf[c.rstart + big.len .. c.rend]);
+}
+
+test "tx cipher: queued, direct-send, request, cancel, and block bytes match one RC4 stream" {
+    var fds: [2]i32 = undefined;
+    try testing.expect(posix.errno(sys.socketpair(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0, &fds)) == .SUCCESS);
+    defer _ = sys.close(fds[0]);
+    defer _ = sys.close(fds[1]);
+    const c = Conn.create(fds[0], 1 << 20).?;
+    defer c.destroy();
+
+    // A one-piece store to upload from.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var payload: [3 * 1000]u8 = undefined;
+    pattern(&payload, 77);
+    try tmp.dir.writeFile(.{ .sub_path = "p.bin", .data = &payload });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &root_buf);
+    root_buf[root.len] = 0;
+    const root_z: [*:0]const u8 = @ptrCast(&root_buf);
+    const rels = [_][*:0]const u8{"p.bin"};
+    const lens = [_]u64{payload.len};
+    const hashes: [20]u8 = @splat(0);
+    var err: i32 = 0;
+    const st = store_mod.open(root_z, 1, &rels, &lens, payload.len, 1, &hashes, false, false, 4, &err) orelse return error.StoreOpen;
+    defer st.destroy();
+
+    // Bytes queued before attachment were encrypted by the handshake already.
+    try testing.expect(c.appendW("PRE-ATTACHED"));
+    var enc = rc4.Rc4.init("send key");
+    enc.discard(1024);
+    try testing.expectEqual(@as(i64, 0), c.setCiphers(null, &enc));
+
+    var expect: [4096]u8 = undefined;
+    var e: usize = 0;
+    const put = struct {
+        fn f(buf: []u8, at: *usize, bytes: []const u8) void {
+            @memcpy(buf[at.*..][0..bytes.len], bytes);
+            at.* += bytes.len;
+        }
+    }.f;
+    put(&expect, &e, "PRE-ATTACHED");
+    const plain_start = e;
+
+    // Queue is non-empty: the write is queued (encrypted).
+    try testing.expect(c.write("\x00\x00\x00\x01\x02") > 0);
+    put(&expect, &e, "\x00\x00\x00\x01\x02");
+    try testing.expectEqual(@as(i64, 0), c.flush());
+    var wire: [4096]u8 = undefined;
+    var w: usize = readAll(fds[1], &wire);
+    // Queue is empty: the direct-send path.
+    try testing.expectEqual(@as(i64, 0), c.write("\x00\x00\x00\x01\x01"));
+    put(&expect, &e, "\x00\x00\x00\x01\x01");
+
+    // REQUESTs from refill and a CANCEL.
+    var data: [3 * BLOCK]u8 = undefined;
+    var rb: [1]u8 = undefined;
+    var fb: [1]u8 = undefined;
+    var ps = testPiece(2 * BLOCK, &data, &rb, &fb);
+    _ = c.slotAdd(4, &ps, false);
+    try testing.expectEqual(@as(i64, 34), c.refill(8, false, 0, false) >> 8);
+    try testing.expectEqual(@as(i64, 17), c.cancel(4, BLOCK));
+    for ([_][3]u32{ .{ 6, 0, BLOCK }, .{ 6, BLOCK, BLOCK }, .{ 8, BLOCK, BLOCK } }) |r| {
+        var f: [17]u8 = undefined;
+        std.mem.writeInt(u32, f[0..4], 13, .big);
+        f[4] = @intCast(r[0]);
+        std.mem.writeInt(u32, f[5..9], 4, .big);
+        std.mem.writeInt(u32, f[9..13], r[1], .big);
+        std.mem.writeInt(u32, f[13..17], r[2], .big);
+        put(&expect, &e, &f);
+    }
+    // A PIECE read from storage.
+    try testing.expect(c.sendBlock(st, 0, 1000, 1500, 1000) > 0);
+    var hdr: [13]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], 9 + 1500, .big);
+    hdr[4] = 7;
+    std.mem.writeInt(u32, hdr[5..9], 0, .big);
+    std.mem.writeInt(u32, hdr[9..13], 1000, .big);
+    put(&expect, &e, &hdr);
+    put(&expect, &e, payload[1000..2500]);
+    try testing.expectEqual(@as(i64, 0), c.flush());
+    w += readAll(fds[1], wire[w..]);
+
+    try testing.expectEqual(e, w);
+    try testing.expectEqualSlices(u8, "PRE-ATTACHED", wire[0..plain_start]);
+    var ref = rc4.Rc4.init("send key");
+    ref.discard(1024);
+    ref.crypt(wire[plain_start..w], wire[plain_start..w]);
+    try testing.expectEqualSlices(u8, expect[plain_start..e], wire[plain_start..w]);
 }

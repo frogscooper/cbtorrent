@@ -5,10 +5,12 @@ CBTORRENT_NATIVE=require so a missing or stale library fails loudly.
 """
 import asyncio
 import hashlib
+import json
 import os
 import random
 import socket
 import struct
+import sys
 import tempfile
 import time
 import unittest
@@ -470,6 +472,367 @@ class NativeDownloadTests(unittest.IsolatedAsyncioTestCase):
                     await slow.close()
                     await fast.close()
                     source.close()
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# A pure-Python peer in its own process: the CBTORRENT_NATIVE switch is global
+# per process, so an in-process "Python" peer would share the native flag.
+_PY_SEEDER = r"""
+import asyncio, sys
+from pathlib import Path
+from cbtorrent import native
+from cbtorrent.metainfo import Torrent
+from cbtorrent.seeder import FileSource, SeedServer
+assert not native.active()
+async def main(tpath, src, encryption):
+    torrent = Torrent.load(Path(tpath)); source = FileSource(torrent, Path(src))
+    server = SeedServer(torrent, source, encryption=encryption)
+    print(await server.start(), flush=True)
+    await asyncio.get_running_loop().run_in_executor(None, sys.stdin.read)
+asyncio.run(main(*sys.argv[1:]))
+"""
+
+_PY_LEECHER = r"""
+import asyncio, json, sys
+from pathlib import Path
+from cbtorrent import native
+from cbtorrent.client import download
+from cbtorrent.metainfo import Torrent
+assert not native.active()
+tpath, out, port, encryption = sys.argv[1:]
+report = asyncio.run(download(Torrent.load(Path(tpath)), [("127.0.0.1", int(port))], Path(out),
+                              use_trackers=False, use_dht=False, use_pex=False, timeout=5,
+                              piece_timeout=20, encryption=encryption))
+print(json.dumps(dict(complete=report["complete"], hash_failures=report["hash_failures"])))
+"""
+
+
+def _python_env():
+    return dict(os.environ, PYTHONPATH=str(REPO_ROOT), CBTORRENT_NATIVE="off")
+
+
+class _NativeCipherSpy:
+    """Counts native cipher attachments, native streams, and Python MSE wrappers."""
+
+    def __init__(self, case):
+        from unittest import mock
+        from cbtorrent import mse
+        self.attached = []
+        self.native_streams = []
+        set_ciphers = native.NativeConnection.set_ciphers
+        stream_native = Peer._download_stream_native
+
+        def spy_set(conn, rx, tx):
+            self.attached.append((rx is not None, tx is not None))
+            return set_ciphers(conn, rx, tx)
+
+        async def spy_stream(peer, *args, **kwargs):
+            self.native_streams.append(peer._nc is not None)
+            return await stream_native(peer, *args, **kwargs)
+
+        self.readers = mock.patch.object(mse, "_BufferedStreamReader", wraps=mse._BufferedStreamReader)
+        self.writers = mock.patch.object(mse, "_EncryptedStreamWriter", wraps=mse._EncryptedStreamWriter)
+        for patcher in (mock.patch.object(native.NativeConnection, "set_ciphers", spy_set),
+                        mock.patch.object(Peer, "_download_stream_native", spy_stream)):
+            patcher.start()
+            case.addCleanup(patcher.stop)
+        self.reader_wrappers = self.readers.start()
+        case.addCleanup(self.readers.stop)
+        self.writer_wrappers = self.writers.start()
+        case.addCleanup(self.writers.stop)
+
+
+@NEEDS_NATIVE
+class NativeMseTests(unittest.IsolatedAsyncioTestCase):
+    """MSE/PE over a NativeConnection: the core ciphers in place after the handshake."""
+
+    INFO_HASH = bytes(range(20))
+
+    async def asyncSetUp(self):
+        self.loop = asyncio.get_running_loop()
+        self.assertTrue(native.active())
+
+    async def _pair(self):
+        a, b = socket.socketpair()
+        a.setblocking(False)
+        b.setblocking(False)
+        conn = native.NativeConnection(self.loop, a)
+        reader, writer = await asyncio.open_connection(sock=b)
+
+        async def close():
+            conn.close()
+            await conn.wait_closed()
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+        self.addAsyncCleanup(close)
+        return conn, reader, writer
+
+    async def _exchange(self, conn, py_reader, py_writer, sent_first: bytes):
+        """Check the Python side's post-handshake bytes reach the core in order,
+        then send a long native stream (several write sizes) back."""
+        got = await asyncio.wait_for(conn.readexactly(len(sent_first)), 5)
+        self.assertEqual(got, sent_first)
+        more = random.Random(7).randbytes(700_000)
+        py_writer.write(more)
+        self.assertEqual(await asyncio.wait_for(conn.readexactly(len(more)), 5), more)
+        reply = random.Random(8).randbytes(500_000)
+        for i in range(0, len(reply), 30_011):
+            conn.write(reply[i:i + 30_011])
+            await conn.drain()
+        self.assertEqual(await asyncio.wait_for(py_reader.readexactly(len(reply)), 5), reply)
+
+    async def test_initiator_attaches_ciphers_after_read_ahead(self):
+        from cbtorrent import mse
+        for provide in (mse.CRYPTO_RC4, mse.CRYPTO_PLAINTEXT):
+            with self.subTest(provide=provide):
+                conn, reader, writer = await self._pair()
+                payload = random.Random(provide).randbytes(300_000)
+                tails = []
+                finish = mse._native_finish
+
+                def spy(c, dec, enc, plain, tail):
+                    tails.append((len(tail), c.buffered))
+                    return finish(c, dec, enc, plain, tail)
+
+                async def responder():
+                    r, w, sel, _s, _r = await mse.handshake_responder(
+                        reader, writer, self.INFO_HASH, allowed_crypto=provide)
+                    w.write(payload)  # right behind step 4: read ahead by the initiator
+                    return r, w, sel
+
+                from unittest import mock
+                with mock.patch.object(mse, "_native_finish", spy):
+                    (r, w, sel), (nr, nw, nsel, _s, _r) = await asyncio.wait_for(asyncio.gather(
+                        responder(), mse.handshake_initiator(conn, conn, self.INFO_HASH, crypto_provide=provide)), 5)
+                self.assertEqual(sel, provide)
+                self.assertEqual(nsel, provide)
+                self.assertIs(nr, conn)
+                self.assertIs(nw, conn)
+                self.assertEqual(len(tails), 1)
+                self.assertGreater(sum(tails[0]), 0)  # bytes were read ahead / buffered at attach
+                await self._exchange(conn, r, w, payload)
+
+    async def _initiator_with_ia(self, reader, writer, ia: bytes, extra: bytes, provide):
+        """A minimal initiator that sends an initial payload (IA) and then more
+        bytes in the same write, like libtorrent sending its handshake in IA."""
+        from hashlib import sha1
+        from cbtorrent import mse
+        priv, pub = mse._dh_keypair()
+        writer.write(pub + b"\x01\x02")
+        pub_b = await reader.readexactly(mse.DH_KEY_LEN)
+        secret = mse._dh_secret(priv, pub_b)
+        h = self.INFO_HASH
+        enc = mse.RC4(sha1(b"keyA" + secret + h).digest())
+        dec = mse.RC4(sha1(b"keyB" + secret + h).digest())
+        req23 = mse._xor20(sha1(b"req2" + h).digest(), sha1(b"req3" + secret).digest())
+        inner = mse.VC + struct.pack("!IH", provide, 3) + b"\0\0\0" + struct.pack("!H", len(ia)) + ia
+        head = sha1(b"req1" + secret).digest() + req23 + enc.crypt(inner)
+        rest = enc.crypt(extra) if provide == mse.CRYPTO_RC4 else extra
+        writer.write(head + rest)
+        buf = bytearray()
+        await mse._sync_on_marker(reader, buf, dec.clone().crypt(mse.VC), mse.MAX_PAD_LEN)
+        dec.crypt(mse.VC)
+        sel, pad = struct.unpack("!IH", dec.crypt(await mse._read_exact_buf(reader, buf, 6)))
+        self.assertEqual(sel, provide)
+        dec.crypt(await mse._read_exact_buf(reader, buf, pad))
+        if provide == mse.CRYPTO_RC4:
+            return (mse._BufferedStreamReader(reader, cipher=dec, prefix=bytes(buf)),
+                    mse._EncryptedStreamWriter(writer, enc))
+        return mse._BufferedStreamReader(reader, prefix=bytes(buf)), writer
+
+    async def test_responder_puts_initial_payload_and_read_ahead_first(self):
+        from cbtorrent import mse
+        for provide in (mse.CRYPTO_RC4, mse.CRYPTO_PLAINTEXT):
+            with self.subTest(provide=provide):
+                conn, reader, writer = await self._pair()
+                ia = b"\x13BitTorrent protocol" + bytes(48)
+                extra = random.Random(provide + 10).randbytes(200_000)
+                (r, w), (nr, nw, sel, _s, _r) = await asyncio.wait_for(asyncio.gather(
+                    self._initiator_with_ia(reader, writer, ia, extra, provide),
+                    mse.handshake_responder(conn, conn, self.INFO_HASH, allowed_crypto=provide)), 5)
+                self.assertEqual(sel, provide)
+                self.assertIs(nr, conn)
+                self.assertIs(nw, conn)
+                await self._exchange(conn, r, w, ia + extra)
+
+    async def test_accept_stream_returns_plaintext_prefix_to_core(self):
+        from cbtorrent import mse
+        conn, _reader, writer = await self._pair()
+        hello = mse.PROTOCOL_PREFIX + bytes(48) + b"after"
+        writer.write(hello)
+        r, w, encrypted, _s, _r = await mse.accept_stream(conn, conn, self.INFO_HASH, encryption="auto")
+        self.assertFalse(encrypted)
+        self.assertIs(r, conn)
+        self.assertEqual(await conn.readexactly(len(hello)), hello)
+
+    async def test_native_cipher_matches_python_wrapper_stream(self):
+        """The same handshake transcript decrypts identically on both paths."""
+        from cbtorrent import mse
+        streams = {}
+        for use_native_cipher in (True, False):
+            conn, reader, writer = await self._pair()
+            payload = random.Random(3).randbytes(120_000)
+
+            async def responder():
+                r, w, _sel, _s, _r = await mse.handshake_responder(reader, writer, self.INFO_HASH)
+                w.write(payload)
+                return r, w
+
+            from unittest import mock
+            patch = (_null() if use_native_cipher
+                     else mock.patch.object(mse, "_native_stream", lambda *_: False))
+            with patch:
+                (r, w), (nr, _nw, _sel, _s, _r) = await asyncio.wait_for(asyncio.gather(
+                    responder(), mse.handshake_initiator(conn, conn, self.INFO_HASH)), 5)
+            self.assertEqual(nr is conn, use_native_cipher)
+            streams[use_native_cipher] = await asyncio.wait_for(nr.readexactly(len(payload)), 5)
+        self.assertEqual(streams[True], streams[False])
+        self.assertEqual(streams[True], payload)
+
+
+@NEEDS_NATIVE
+class NativeMseDownloadTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.assertTrue(native.active())
+        size = 2 * 1024 * 1024 + 4321
+        self.payload = random.Random(21).randbytes(size)
+        self.src = self.root / "enc.bin"
+        self.src.write_bytes(self.payload)
+        self.torrent_path = self.root / "enc.torrent"
+        self.torrent = create(self.src, self.torrent_path, piece_length=65536)
+
+    async def _download(self, ports, out, **kwargs):
+        options = dict(use_trackers=False, use_dht=False, use_pex=False, timeout=5, piece_timeout=20)
+        options.update(kwargs)
+        return await download(self.torrent, [("127.0.0.1", p) for p in ports], out, **options)
+
+    async def _python_seeder(self, encryption):
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", _PY_SEEDER, str(self.torrent_path), str(self.src), encryption,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=_python_env())
+
+        async def stop():
+            proc.stdin.close()
+            try:
+                await asyncio.wait_for(proc.wait(), 10)
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
+        self.addAsyncCleanup(stop)
+        line = await asyncio.wait_for(proc.stdout.readline(), 20)
+        return int(line)
+
+    async def _python_leecher(self, port, out, encryption):
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", _PY_LEECHER, str(self.torrent_path), str(out), str(port), encryption,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=_python_env())
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), 60)
+        self.assertEqual(proc.returncode, 0, stderr.decode()[-2000:])
+        return json.loads(stdout.decode().strip().splitlines()[-1])
+
+    async def _native_seeder(self, encryption, source=None):
+        source = source or FileSource(self.torrent, self.src)
+        server = SeedServer(self.torrent, source, encryption=encryption)
+        port = await server.start()
+
+        async def stop():
+            await server.close()
+            if hasattr(source, "close"):
+                source.close()
+        self.addAsyncCleanup(stop)
+        return port
+
+    def _assert_native_cipher(self, spy, *, leecher):
+        self.assertTrue(spy.attached, "no native cipher was attached")
+        self.assertTrue(all(rx and tx for rx, tx in spy.attached))
+        spy.reader_wrappers.assert_not_called()
+        spy.writer_wrappers.assert_not_called()
+        if leecher:
+            self.assertTrue(spy.native_streams)
+            self.assertTrue(all(spy.native_streams))
+
+    async def test_native_to_native_encrypted_download(self):
+        for seed_mode, leech_mode in (("require", "require"), ("auto", "require"), ("require", "auto")):
+            with self.subTest(seed=seed_mode, leech=leech_mode):
+                spy = _NativeCipherSpy(self)
+                port = await self._native_seeder(seed_mode)
+                out = self.root / f"nn-{seed_mode}-{leech_mode}.bin"
+                report = await self._download([port], out, encryption=leech_mode)
+                self.assertTrue(report["complete"])
+                self.assertEqual(out.read_bytes(), self.payload)
+                self.assertEqual(report["hash_failures"], 0)
+                self._assert_native_cipher(spy, leecher=True)
+                # Both ends of the connection attached ciphers.
+                self.assertGreaterEqual(len(spy.attached), 2)
+
+    async def test_python_seeder_to_native_leecher(self):
+        for seed_mode, leech_mode in (("require", "require"), ("require", "auto"), ("auto", "require")):
+            with self.subTest(seed=seed_mode, leech=leech_mode):
+                spy = _NativeCipherSpy(self)
+                port = await self._python_seeder(seed_mode)
+                out = self.root / f"pn-{seed_mode}-{leech_mode}.bin"
+                report = await self._download([port], out, encryption=leech_mode)
+                self.assertTrue(report["complete"])
+                self.assertEqual(out.read_bytes(), self.payload)
+                self.assertEqual(report["hash_failures"], 0)
+                self._assert_native_cipher(spy, leecher=True)
+
+    async def test_native_seeder_to_python_leecher(self):
+        for seed_mode, leech_mode in (("require", "require"), ("require", "auto"), ("auto", "require")):
+            with self.subTest(seed=seed_mode, leech=leech_mode):
+                spy = _NativeCipherSpy(self)
+                port = await self._native_seeder(seed_mode)
+                out = self.root / f"np-{seed_mode}-{leech_mode}.bin"
+                result = await self._python_leecher(port, out, leech_mode)
+                self.assertTrue(result["complete"])
+                self.assertEqual(result["hash_failures"], 0)
+                self.assertEqual(out.read_bytes(), self.payload)
+                self._assert_native_cipher(spy, leecher=False)
+
+    async def test_corrupt_encrypted_peer_is_caught(self):
+        from cbtorrent.benchmark import UnreliableSource
+        spy = _NativeCipherSpy(self)
+        source = FileSource(self.torrent, self.src)
+        # The corrupting seeder has no native store: its blocks go through write().
+        bad = await self._native_seeder("require", UnreliableSource(source))
+        good = SeedServer(self.torrent, source, rate=4 * 1024 * 1024, encryption="require")
+        good_port = await good.start()
+        self.addAsyncCleanup(good.close)
+        out = self.root / "corrupt-enc.bin"
+        report = await self._download([bad, good_port], out, concurrency=2, encryption="require")
+        self.assertTrue(report["complete"])
+        self.assertGreater(report["hash_failures"], 0)
+        self.assertEqual(out.read_bytes(), self.payload)
+        self._assert_native_cipher(spy, leecher=True)
+
+    async def test_cancelled_encrypted_download_releases_fds(self):
+        source = FileSource(self.torrent, self.src)
+        slow = SeedServer(self.torrent, source, rate=256 * 1024, encryption="require")
+        port = await slow.start()
+        self.addAsyncCleanup(slow.close)
+        self.addCleanup(source.close)
+        await asyncio.sleep(0)
+        before = open_fds()
+        out = self.root / "cancel-enc.bin"
+        task = asyncio.create_task(self._download([port], out, encryption="require"))
+        await asyncio.sleep(0.6)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        for _ in range(50):
+            await asyncio.sleep(0.02)
+            if before is None or open_fds() <= before:
+                break
+        if before is not None:
+            self.assertLessEqual(open_fds(), before)
+        self.assertFalse(out.exists())
 
 
 class _null:
