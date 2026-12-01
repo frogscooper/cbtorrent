@@ -764,6 +764,30 @@ then `NativeMseTests` in `tests/test_native.py`.
 Restore and rebuild.
 
 
+## [#37 — Faster torrent creation](https://github.com/frogscooper/cbtorrent/pull/37)
+
+**What changed:** `python -m cbtorrent create` now hashes pieces on up to 8
+threads, so it runs about 3–5x faster. The resulting `.torrent` bytes are the
+same as before. A new option, `--piece-length auto`, picks a larger piece size
+for big payloads.
+
+**How it works:** First, `create()` walks the source and builds the file list.
+Then `piece_hashes()` splits the joined files into chunks of whole pieces, about
+8 MiB each. Each worker reads one chunk at a time, even when it crosses files,
+and hashes each piece in it. With the native core this runs in Zig
+(`native/src/create.zig`). Without it, Python runs a `hashlib` thread pool.
+
+**Rule:** workers reopen every file from the source root without following
+links, then check that it is still a regular file of the same size. If not,
+`create` fails with "source changed".
+
+**Read first:** `piece_hashes` and `_python_hashes` in `cbtorrent/metainfo.py`,
+then `tests/test_create.py`.
+
+**Try yourself:** In `_open_below`, delete the `st_size != length` check. Then
+run `CBTORRENT_NATIVE=off python -m unittest tests.test_create`. Which file
+change now goes unnoticed?
+
 ## [#35 — Local Service Discovery (BEP 14)](https://github.com/frogscooper/cbtorrent/pull/35)
 
 **What changed:** cbtorrent can now find peers on your own LAN. Public downloads
@@ -830,3 +854,24 @@ drops to one packet on timeout, and every buffer keeps its bound.
 **Try yourself:** Make `_reo_wnd` return `0.0`, run
 `python -m unittest tests.test_utp`, and read the failing assertion: how many
 packets were resent although none was lost?
+
+## [#39 — Less downloader CPU per MiB](https://github.com/frogscooper/cbtorrent/pull/39)
+
+**What changed:** the scheduler stops redoing whole-swarm work for every decision.
+Downloads use 9–24% less CPU (median, both modes) on a loopback swarm.
+
+**How it works:** `rarity_buckets` counts how many peers have each piece with
+big-int "adders" (bit `j` of every piece's count lives in one integer), instead of
+looping over every set bit. `UntriedPeers` keeps the never-observed addresses as a
+set and folds in new `observations` keys from a cursor. `add_peer` keeps a `known`
+set beside the `peers` list. HAVE fan-out writes to each peer at once and only
+awaits peers whose send buffer is full.
+
+**Rule:** FlowNet must see exactly what the old rescans produced: the tests build
+both and compare them, including inside a real partial swarm.
+
+**Read first:** `rarity_buckets` and `UntriedPeers` in `cbtorrent/client.py`, then
+`tests/test_download_cpu.py`.
+
+**Try yourself:** Work through `rarity_buckets([0b011, 0b110], 0b111)` by hand and
+check that the middle piece ends up in the last (most common) group.

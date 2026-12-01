@@ -8,6 +8,17 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 
 ### Added
 
+- Parallel piece hashing for `create`. The native core gains `cb_create_hash`
+  (ABI 5): Zig workers hash 8 MiB chunks with SHA-NI, opening paths with
+  `O_NOFOLLOW` and rechecking file type and size. Without the native core, a
+  `hashlib` thread pool does the same. The directory walk now uses one `lstat`
+  per entry. Output is byte-identical to before. Medians: 2 GiB file 1.44–3.09 s
+  → 0.35–0.91 s native (0.47–1.03 s Python); 6000-file tree 2.80–6.00 s →
+  0.77–1.33 s native (1.01–1.72 s Python). Peak RSS is about 100 MiB
+  (`benchmarks/create-throughput-20261201.json`, 5 trials, 0 failures).
+  `create --piece-length auto` picks a power of two of at least 256 KiB with at
+  most ~2000 pieces; the default stays 256 KiB (#37).
+
 - `python -m cbtorrent verify TORRENT --file PATH [--json] [--report FILE] [--progress]`
   (`cbtorrent/verify.py`): read-only per-piece check of a completed single- or
   multi-file download. Reports ok/bad/missing pieces and bytes, the files holding
@@ -162,6 +173,13 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   Writers expose `get_extra_info("utp_stats")`. New
   `benchmarks/run_utp_throughput.py` and `tests/test_utp.py` (#40).
 
+- Lower downloader CPU per MiB with identical scheduling inputs: piece rarity is
+  counted with bit-sliced big-int adders instead of per-bit loops, untried peers
+  are tracked incrementally, tail availability shares equal frozensets, peer
+  membership uses a set, and HAVE fan-out (downloader and `SeedServer.have`)
+  writes directly and awaits only backpressured peers. Paired loopback medians:
+  0.76–0.91x CPU in both modes, 0 of 80 runs failed
+  (`benchmarks/download-cpu-20261201-final.json`, `benchmarks/profile_download.py`) (#39).
 - Download reports add `transport_stats` (outbound connections and wire bytes per
   `tcp`, `tcp+mse`, `utp`, `utp+mse`) and `native_core`; `benchmarks/run_live.py`
   adds `--native-modes` to pair `CBTORRENT_NATIVE` modes, with median CPU,

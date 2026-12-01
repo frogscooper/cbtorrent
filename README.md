@@ -65,7 +65,7 @@ the same calls with the same arguments, including the per-block in-flight count.
 | --- | --- |
 | Non-blocking TCP reads and writes, BEP 3 framing, bounded buffers and back-pressure | Handshakes, extension/PEX/control messages, MSE/PE handshake, uTP |
 | Outstanding-request table, REQUEST batching, PIECE validation and assembly, CANCELs | Which pieces to claim, when to stop, abandon, or race (client.py + policy) |
-| SHA-1 (SHA-NI when the CPU has it), verify-and-write, multi-threaded resume rehash | Creating, checking, and publishing files; the verified set |
+| SHA-1 (SHA-NI when the CPU has it), verify-and-write, multi-threaded resume rehash and `create` hashing | Creating, checking, and publishing files; the verified set; the `create` directory walk and manifest |
 | Upload blocks read from disk straight into the socket buffer | Choking, request queues, rate limits |
 | MSE/PE RC4 stream cipher | DH key exchange, padding limits, handshake deadlines |
 
@@ -122,6 +122,29 @@ by injected link rates, not CPU. These are localhost results; on public swarms t
 network is usually the bottleneck, so expect lower CPU and faster resume rather
 than faster downloads. What remains per block is the Python stream loop and the
 policy's own telemetry work.
+
+Downloader CPU outside the data plane is measured with
+`benchmarks/profile_download.py` (`profile` for a cProfile of one download,
+`compare` for a paired A/B of two source trees). Its fixture is swarm-shaped:
+4 full and 28 partial seeders (half the pieces each, gaining one piece and sending
+HAVE every 50 ms) in a separate process, 200 dead addresses, 256 MiB, FlowNet with
+the CLI defaults; each download runs in a fresh process and `cpu_seconds` is that
+process's `process_time`. Against the scheduler that rescanned every known peer
+and every available piece per decision, the incremental bookkeeping cut median
+CPU (paired ratio, 5 pairs per cell, 0 of 80 runs failed,
+[report](benchmarks/download-cpu-20261201-final.json)):
+
+| Piece size, seeder rate | Python ms/MiB | Native ms/MiB |
+| --- | --- | --- |
+| 64 KiB, unthrottled | 16.2 → 12.8 (0.79) | 17.2 → 12.7 (0.79) |
+| 256 KiB, unthrottled | 7.4 → 6.2 (0.88) | 6.7 → 5.6 (0.83) |
+| 64 KiB, 512 KiB/s per connection | 30.7 → 24.0 (0.78) | 29.5 → 23.6 (0.76) |
+| 256 KiB, 512 KiB/s per connection | 18.9 → 17.8 (0.89) | 21.3 → 19.0 (0.91) |
+
+Wasted payload stayed 0 and protocol overhead within the run-to-run spread; the
+throttled downloads took the same wall time (~16.2–16.6 s). The policy receives
+the same inputs as before (checked by `tests/test_download_cpu.py`), so this is
+CPU per MiB, not a scheduling change, and says nothing about public-swarm speed.
 
 Measurement notes: benchmark reports now include `native_core` (whether the Zig
 core and SHA-NI were active), and `code_sha256` also covers `native.py` and
@@ -334,6 +357,49 @@ python -m cbtorrent create sample.bin --output sample.torrent --tracker https://
 python -m cbtorrent inspect sample.torrent
 python -m cbtorrent seed sample.torrent --file sample.bin --port 6881
 ```
+
+`--piece-length auto` picks the smallest power of two of at least 256 KiB that
+gives at most about 2000 pieces (capped at 16 MiB): 256 KiB up to 500 MiB, so it
+matches the fixed default there, and 4 MiB for 4 GiB. Without the flag the piece
+length stays 256 KiB.
+
+`create` hashes pieces in parallel. Work is split into chunks of whole pieces
+(about 8 MiB each), and each worker reads its chunk with large positional reads
+that cross file boundaries. With the native core, Zig workers use SHA-NI. Without
+it, a thread pool hashes `memoryview` slices with `hashlib`, which releases the
+GIL. There are at most 8 workers, so peak memory is about 64 MiB of buffers
+(more with pieces over 8 MiB). Workers reopen every file below the source root
+with `O_NOFOLLOW` on each path component. They also check that the file is still
+regular and that its size has not changed since the walk. The output is
+byte-identical to the old sequential code, which is kept in
+`tests/legacy_create.py` for comparison.
+
+Measured with `benchmarks/run_create_throughput.py` on a 16-thread x86-64 machine
+with SHA-NI, using btrfs on NVMe. Each arm ran in a fresh process, 5 interleaved
+trials per cell, 0 failures, and every `.torrent` was identical
+([report](benchmarks/create-throughput-20261201.json)). Times are wall-clock
+medians:
+
+| Payload | Piece | Cache | Before | Python pool | Native |
+| --- | --- | --- | --- | --- | --- |
+| 1 file, 2 GiB | 256 KiB | warm | 1.53 s | 0.55 s (2.8x) | 0.37 s (4.2x) |
+| 1 file, 2 GiB | 4 MiB | warm | 1.44 s | 0.47 s (3.1x) | 0.35 s (4.2x) |
+| 1 file, 2 GiB | 256 KiB | cold | 3.09 s | 1.02 s (3.0x) | 0.88 s (3.5x) |
+| 1 file, 2 GiB | 4 MiB | cold | 3.00 s | 1.03 s (2.9x) | 0.91 s (3.3x) |
+| 6000 files, 522 MiB | 256 KiB | warm | 2.80 s | 1.01 s (2.8x) | 0.80 s (3.5x) |
+| 6000 files, 522 MiB | 4 MiB | warm | 3.78 s | 1.22 s (3.1x) | 0.77 s (4.9x) |
+| 6000 files, 522 MiB | 256 KiB | cold | 4.92 s | 1.45 s (3.4x) | 1.16 s (4.2x) |
+| 6000 files, 522 MiB | 4 MiB | cold | 6.00 s | 1.72 s (3.5x) | 1.33 s (4.5x) |
+
+"Cold" means `posix_fadvise(DONTNEED)` was called on every payload file right
+before timing. This is a best effort, not a root-level cache drop. Total CPU time
+goes up, from 1.4–1.5 s to 2.7–2.8 s on the warm 2 GiB file, because more threads
+are working at once. Peak RSS was 92–105 MiB, compared with 29–53 MiB before
+([memory report](benchmarks/create-memory-20261201.json), 3 trials, warm, 1 GiB
+file and the same tree). In the first report, `max_rss_kib` is wrong: Linux keeps
+`ru_maxrss` across `exec`, so the column shows the benchmark parent's peak. The
+script now records `peak_rss_kib` from `VmHWM`. These numbers come from one
+machine's disk and page cache. Slower disks narrow the gap.
 
 Local two-terminal smoke test: omit `--tracker` when creating, seed with
 `--listen-host 127.0.0.1 --no-trackers --no-dht`, then download with
