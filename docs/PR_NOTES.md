@@ -682,7 +682,7 @@ writes nothing until the SHA-1 matches.
 `benchmarks/run_native_throughput.py --piece-kib 64` with a new report name.
 Set `CBTORRENT_NATIVE=off` and compare.
 
-## Native RC4 for encrypted connections (PR number pending)
+## [#29 — Native RC4 for encrypted connections](https://github.com/frogscooper/cbtorrent/pull/29)
 
 **What changed:** Encrypted (MSE/PE) connections used an RC4 cipher written in
 Python. It generated one byte per loop step, so every encrypted peer together
