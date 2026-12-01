@@ -3,9 +3,12 @@ import asyncio
 import sys
 import tempfile
 import unittest
+from unittest import mock
+from hashlib import sha1
 from pathlib import Path
 from time import perf_counter
 
+from cbtorrent.bencode import decode, encode
 from cbtorrent.client import DownloadError
 from cbtorrent.extensions import BLOCK
 from cbtorrent.magnet import Magnet, download_magnet, resolve
@@ -13,7 +16,7 @@ from cbtorrent.metainfo import create
 from cbtorrent.seeder import FileSource, SeedServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # also run as tests.test_magnet
-from magnet_peers import FakeMetadataPeer, make_large_info_source
+from magnet_peers import FakeMetadataPeer, FakeTracker, make_large_info_source
 
 
 class MagnetMetadataTests(unittest.IsolatedAsyncioTestCase):
@@ -28,17 +31,18 @@ class MagnetMetadataTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(self.blocks, 3)  # the fixture must span several blocks
         self.magnet = Magnet.parse(f"magnet:?xt=urn:btih:{self.torrent.info_hash.hex()}&dn=many")
 
-    async def peer(self, mode="honest", **options):
-        fake = FakeMetadataPeer(self.info, self.torrent.info_hash, mode,
+    async def peer(self, mode="honest", *, info=None, **options):
+        info = self.info if info is None else info
+        fake = FakeMetadataPeer(info, sha1(info).digest(), mode,
                                 num_pieces=len(self.torrent.hashes), **options)
         await fake.start()
         self.addAsyncCleanup(fake.close)
         return fake
 
-    async def resolve(self, peers, **options):
+    async def resolve(self, peers, *, magnet=None, **options):
         options = dict(dict(timeout=10.0, peer_timeout=3.0, use_trackers=False, use_dht=False,
                             listen_host="127.0.0.1"), **options)
-        return await resolve(self.magnet, [p.address for p in peers], **options)
+        return await resolve(magnet or self.magnet, [p.address for p in peers], **options)
 
     async def test_blocks_are_split_across_peers(self):
         peers = [await self.peer(delay=0.05) for _ in range(3)]
@@ -176,6 +180,101 @@ class MagnetMetadataTests(unittest.IsolatedAsyncioTestCase):
         for path in self.source.iterdir():
             self.assertEqual((out / path.name).read_bytes(), path.read_bytes())
 
+    async def test_protocol_violations_ban_the_peer(self):
+        for mode in ("unsolicited", "bad-total"):
+            with self.subTest(mode=mode):
+                bad = await self.peer(mode)
+                honest = await self.peer(delay=0.2)  # the bad peer answers first
+                torrent, addresses, report = await self.resolve([bad, honest])
+                self.assertEqual(torrent.info_bytes, self.info)
+                self.assertEqual(report["metadata_banned"], 1)
+                self.assertNotIn(bad.address, addresses)
+                self.assertIn(honest.address, addresses)
+
+    async def test_oversized_extended_frame_closes_the_peer(self):
+        bad = await self.peer("oversized")
+        honest = await self.peer(delay=0.2)
+        torrent, _, report = await self.resolve([bad, honest])
+        self.assertEqual(torrent.info_bytes, self.info)
+        self.assertIn("oversized extended message", " ".join(report["errors"]))
+        self.assertEqual(report["metadata_hash_failures"], 0)
+
+    async def test_peer_that_leaves_mid_transfer_is_replaced(self):
+        partial = [await self.peer("partial") for _ in range(2)]
+        honest = await self.peer(delay=0.1)
+        torrent, addresses, report = await self.resolve(partial + [honest])
+        self.assertEqual(torrent.info_bytes, self.info)
+        self.assertEqual(report["metadata_banned"], 0)
+        self.assertTrue(all(p.requests for p in partial))
+        self.assertEqual(set(addresses), {p.address for p in partial + [honest]})
+
+    async def test_hash_correct_private_or_invalid_metadata_stops_at_once(self):
+        fields = decode(self.info)
+        fields[b"private"] = 1
+        private = encode(fields)
+        invalid = encode({b"name": b"x"})  # hash-correct, but no valid manifest
+        for info, needle in ((private, "private"), (invalid, "")):
+            with self.subTest(needle=needle or "invalid"):
+                magnet = Magnet.parse(f"magnet:?xt=urn:btih:{sha1(info).hexdigest()}")
+                peers = [await self.peer(info=info) for _ in range(2)]
+                started = perf_counter()
+                with self.assertRaises(DownloadError) as caught:
+                    await self.resolve(peers, magnet=magnet)
+                self.assertLess(perf_counter() - started, 2.0)
+                metadata = caught.exception.report["metadata"]
+                self.assertEqual(metadata["metadata_hash_failures"], 0)
+                self.assertEqual(metadata["metadata_banned"], 0)
+                self.assertIn(needle, " ".join(metadata["errors"]))
+                self.assertEqual(sum(p.connections for p in peers), 2)  # no retry round
+
+    async def test_tracker_stop_announce_is_deferred_and_bounded(self):
+        honest = await self.peer()
+        tracker = FakeTracker([honest.address], stop_delay=0.5)
+        url = await tracker.start()
+        self.addAsyncCleanup(tracker.close)
+        magnet = Magnet.parse(f"magnet:?xt=urn:btih:{self.torrent.info_hash.hex()}&tr={url}")
+        deferred = []
+        started = perf_counter()
+        torrent, addresses, _ = await resolve(magnet, timeout=10.0, peer_timeout=3.0, use_dht=False,
+                                              listen_host="127.0.0.1", deferred=deferred)
+        self.assertLess(perf_counter() - started, 0.45)  # did not wait for the stop reply
+        self.assertEqual(torrent.info_bytes, self.info)
+        self.assertEqual(addresses, (honest.address,))
+        self.assertEqual(len(deferred), 1)
+        await asyncio.wait_for(asyncio.gather(*deferred), 2.0)
+        self.assertEqual(tracker.events, ["started", "stopped"])
+        # Without a deferred list the stop is awaited, and capped at 1 s.
+        tracker.stop_delay = 5.0
+        started = perf_counter()
+        await resolve(magnet, timeout=10.0, peer_timeout=3.0, use_dht=False, listen_host="127.0.0.1")
+        self.assertLess(perf_counter() - started, 2.5)
+        self.assertEqual(tracker.events[-1], "stopped")
+
+    async def test_cancel_during_deferred_stop_cancels_it(self):
+        honest = await self.peer()
+        tracker = FakeTracker([honest.address], stop_delay=5.0)
+        url = await tracker.start()
+        self.addAsyncCleanup(tracker.close)
+        magnet = Magnet.parse(f"magnet:?xt=urn:btih:{self.torrent.info_hash.hex()}&tr={url}")
+        payload_done = asyncio.Event()
+
+        async def payload(*args, **kwargs):  # isolate the metadata stage's stop
+            payload_done.set()
+            return dict(complete=True, completion_seconds=0.0)
+
+        with mock.patch("cbtorrent.magnet.download", payload):
+            task = asyncio.create_task(download_magnet(
+                magnet, [], self.root / "cancelled", metadata_timeout=10.0, timeout=3.0,
+                listen_host="127.0.0.1"))
+            await asyncio.wait_for(payload_done.wait(), 5.0)
+            await asyncio.sleep(0.05)
+            self.assertFalse(task.done())  # waiting on the deferred stop announce
+            self.assertEqual(tracker.events, ["started", "stopped"])
+            task.cancel()
+            started = perf_counter()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertLess(perf_counter() - started, 0.3)
 
 if __name__ == "__main__":
     unittest.main()

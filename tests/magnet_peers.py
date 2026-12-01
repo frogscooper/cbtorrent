@@ -8,10 +8,11 @@ import os
 import struct
 
 from cbtorrent.bencode import decode, encode
-from cbtorrent.extensions import BLOCK, RESERVED, extended
+from cbtorrent.extensions import BLOCK, MAX_EXTENDED, METADATA_ID, RESERVED, extended
 from cbtorrent.wire import PROTOCOL, message
 
-MODES = ("honest", "silent", "no-bep9", "mute", "reject", "lie", "wrong-size", "huge-size", "drop")
+MODES = ("honest", "silent", "no-bep9", "mute", "reject", "lie", "wrong-size", "huge-size", "drop",
+         "partial", "unsolicited", "bad-total", "oversized")
 REMOTE_ID = 3  # this fake peer's incoming ut_metadata ID
 
 
@@ -26,6 +27,10 @@ class FakeMetadataPeer:
     wrong-size  advertise and serve a padded (wrong) info dictionary
     huge-size   advertise a metadata_size above the 8 MiB limit
     drop        close the connection on the first request
+    partial     serve the first requested block honestly, then close
+    unsolicited send block 0 right after the handshake, before any request
+    bad-total   serve correct bytes with a wrong total_size field
+    oversized   answer a request with an extended frame above MAX_EXTENDED
     """
 
     def __init__(self, info, info_hash, mode="honest", *, delay=0.0, num_pieces=1):
@@ -70,8 +75,12 @@ class FakeMetadataPeer:
                 return
             size = 8 * 1024 * 1024 + 1 if self.mode == "huge-size" else len(self.info)
             writer.write(extended(0, encode({b"m": {b"ut_metadata": REMOTE_ID}, b"metadata_size": size})))
+            if self.mode == "unsolicited":
+                writer.write(extended(METADATA_ID, encode({b"msg_type": 1, b"piece": 0,
+                                                           b"total_size": len(self.info)}) + self.info[:BLOCK]))
             await writer.drain()
             remote_id = None
+            served = 0
             while True:
                 length = struct.unpack("!I", await reader.readexactly(4))[0]
                 if not length:
@@ -88,18 +97,24 @@ class FakeMetadataPeer:
                 self.requests.append(piece)
                 if self.mode == "mute":
                     continue
-                if self.mode == "drop":
+                if self.mode == "drop" or (self.mode == "partial" and served):
                     return
                 if self.delay:
                     await asyncio.sleep(self.delay)
                 if self.mode == "reject":
                     writer.write(extended(remote_id, encode({b"msg_type": 2, b"piece": piece})))
+                elif self.mode == "oversized":
+                    writer.write(extended(remote_id, encode({b"msg_type": 1, b"piece": piece,
+                                                             b"total_size": len(self.info)})
+                                          + bytes(MAX_EXTENDED + 64)))
                 else:
                     block = self.info[piece * BLOCK:(piece + 1) * BLOCK]
                     if self.mode == "lie":
                         block = bytes([block[0] ^ 0xFF]) + block[1:]
+                    total = len(self.info) + (1 if self.mode == "bad-total" else 0)
                     writer.write(extended(remote_id, encode({b"msg_type": 1, b"piece": piece,
-                                                             b"total_size": len(self.info)}) + block))
+                                                             b"total_size": total}) + block))
+                served += 1
                 await writer.drain()
         except (OSError, asyncio.IncompleteReadError, ValueError, KeyError, TypeError):
             pass
@@ -131,3 +146,40 @@ def make_large_info_source(root, *, files=320, file_size=2048, name_length=120):
         stem = f"{i:04d}-" + "n" * (name_length - 5)
         (source / f"{stem}.bin").write_bytes(bytes((i * 7 + j) % 256 for j in range(file_size)))
     return source
+
+
+class FakeTracker:
+    """Loopback HTTP tracker: returns `peers` (IPv4 compact) and records events.
+    A "stopped" announce is answered after `stop_delay` seconds."""
+
+    def __init__(self, peers=(), *, stop_delay=0.0):
+        self.peers, self.stop_delay = peers, stop_delay
+        self.events = []
+        self.server = None
+
+    async def start(self):
+        self.server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
+        return f"http://127.0.0.1:{self.server.sockets[0].getsockname()[1]}/announce"
+
+    async def _serve(self, reader, writer):
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            query = head.split(b" ", 2)[1].decode("ascii")
+            event = next((f.split("=", 1)[1] for f in query.split("?", 1)[-1].split("&")
+                          if f.startswith("event=")), "")
+            self.events.append(event)
+            if event == "stopped" and self.stop_delay:
+                await asyncio.sleep(self.stop_delay)
+            compact = b"".join(bytes(map(int, h.split("."))) + struct.pack("!H", p) for h, p in self.peers)
+            body = encode({b"interval": 60, b"peers": compact})
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+            await writer.drain()
+        except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            pass
+        finally:
+            writer.close()
+
+    async def close(self):
+        if self.server is not None:
+            self.server.close()
+            await self.server.wait_closed()

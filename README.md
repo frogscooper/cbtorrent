@@ -326,7 +326,7 @@ python benchmarks/run_magnet.py --trials 5 --variant before=../old-checkout \
 ```
 
 `benchmarks/magnet-startup-20261201.json` (Linux, Python 3.14, `CBTORRENT_NATIVE=off`,
-5 trials per variant and scenario, 80 runs, 0 failures; 4-block / 49 KiB info
+5 trials per variant and scenario, 80 runs, 0 failures; 4-block / 48 KiB (49,497-byte) info
 dictionary, 640 KiB payload; "before" is `improvements` at aefdc4b; "after" is this
 change, recorded before commit as `+uncommitted`). Medians in seconds from the
 `download_magnet` call:
@@ -344,9 +344,10 @@ change, recorded before commit as `+uncommitted`). Medians in seconds from the
 
 The gains come from the scenarios where the old code waited on one bad peer
 per worker (up to the 10 s peer timeout). Where bad peers fail fast, both
-versions are equal within a few milliseconds. Metadata bytes received: 66 KiB
-versus 150 KiB with 3 seeds (the old code fetched the dictionary from every
-worker in parallel), and about 2% more in the mixed case (raced copies). These
+versions are within about 10 ms. Metadata bytes received (median): 66,547 versus
+149,514 with 3 seeds (the old code fetched the whole dictionary from every
+worker in parallel), and under 0.5% more in the mixed case (99,863 → 100,299;
+more peers handshaken, no duplicate blocks). These
 are accelerated loopback fixtures, not evidence about public swarms.
 
 ### Multi-file directories
