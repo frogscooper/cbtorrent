@@ -16,7 +16,7 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   +21–36% throughput with 64–256 KiB pieces and ~6x faster resume rehash
   (`benchmarks/run_native_throughput.py`, `benchmarks/native-throughput-20261130.json`).
   Benchmark reports add `native_core`; `code_sha256` also covers `native.py`
-  and `storage.py`.
+  and `storage.py` (#28).
 - Desktop window icon and README mark from the packaged catboy `cb` logo
   (`cbtorrent/assets`) (#27).
 - BEP 10 `reqq` queue-depth negotiation (advertising `reqq=250`, parsing and

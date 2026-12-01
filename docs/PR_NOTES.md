@@ -660,7 +660,7 @@ cannot start. The 16px and 32px rasters drop the black peer dots on purpose.
 still appear. Put the file back afterward. GitHub has no social-preview API:
 upload `cbtorrent/assets/social.png` under Settings → Social preview.
 
-## Native data plane in Zig (PR number pending)
+## [#28 — Native data plane in Zig](https://github.com/frogscooper/cbtorrent/pull/28)
 
 **What changed:** Plain TCP connections, piece assembly, SHA-1, and disk I/O can
 run in a Zig library (`libcbcore`). Python still decides everything, and FlowNet
