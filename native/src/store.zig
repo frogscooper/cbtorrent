@@ -1,0 +1,388 @@
+//! Hash-verified piece storage over a single file or a multi-file layout.
+//!
+//! Safety rules mirror storage.py: nothing is written before its SHA-1 matches,
+//! every path component below the root is opened with O_NOFOLLOW (directories
+//! through O_DIRECTORY), files must be regular, and writable files must have a
+//! single link. Python still owns creation, exclusive publication, and the
+//! verified set; this module only performs I/O on files Python prepared.
+const std = @import("std");
+const sha1 = @import("sha1.zig");
+
+const posix = std.posix;
+const sys = posix.system;
+const alloc = std.heap.c_allocator;
+
+/// Custom negative codes outside the errno range.
+pub const E_SHORT: i32 = -100_000; // short read / file changed under us
+pub const E_CLOSED: i32 = -100_001;
+pub const E_BOUNDS: i32 = -100_002;
+pub const E_NOTREG: i32 = -100_003;
+pub const E_LINKS: i32 = -100_004;
+
+fn errnoOf(rc: anytype) i32 {
+    return -@as(i32, @intCast(@intFromEnum(posix.errno(rc))));
+}
+
+const File = struct {
+    rel: [:0]u8,
+    offset: u64,
+    length: u64,
+    fd: posix.fd_t = -1,
+    stamp: u64 = 0,
+    dirty: bool = false,
+};
+
+pub const Store = struct {
+    root_fd: posix.fd_t,
+    writable: bool,
+    check_size: bool,
+    piece_length: u64,
+    total: u64,
+    npieces: u32,
+    hashes: []u8,
+    files: []File,
+    ends: []u64,
+    max_open: u32,
+    open_count: u32 = 0,
+    clock: u64 = 0,
+    mutex: std.Thread.Mutex = .{},
+    /// With more files than descriptors an fd can be evicted mid-I/O, so the
+    /// whole operation runs under the mutex; otherwise only lookup does.
+    locked_io: bool,
+    closed: bool = false,
+
+    pub fn pieceSpan(self: *const Store, index: u32) ?struct { start: u64, size: u64 } {
+        if (index >= self.npieces) return null;
+        const start = @as(u64, index) * self.piece_length;
+        return .{ .start = start, .size = @min(self.piece_length, self.total - start) };
+    }
+
+    fn openRel(self: *Store, rel: [:0]const u8) i32 {
+        // Walk components with O_NOFOLLOW so no link below the root is followed.
+        var dir = self.root_fd;
+        var owned_dir = false;
+        defer if (owned_dir) {
+            _ = sys.close(dir);
+        };
+        var it = std.mem.splitScalar(u8, rel, '/');
+        var comp_buf: [256]u8 = undefined;
+        while (it.next()) |comp| {
+            if (comp.len == 0 or comp.len >= comp_buf.len) return -@as(i32, @intFromEnum(posix.E.INVAL));
+            @memcpy(comp_buf[0..comp.len], comp);
+            comp_buf[comp.len] = 0;
+            const name: [*:0]const u8 = @ptrCast(&comp_buf);
+            const last = it.peek() == null;
+            if (!last) {
+                const flags: posix.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+                const rc = sys.openat(dir, name, flags, @as(posix.mode_t, 0));
+                if (posix.errno(rc) != .SUCCESS) return errnoOf(rc);
+                if (owned_dir) _ = sys.close(dir);
+                dir = @intCast(rc);
+                owned_dir = true;
+            } else {
+                const flags: posix.O = .{
+                    .ACCMODE = if (self.writable) .RDWR else .RDONLY,
+                    .NOFOLLOW = true,
+                    .CLOEXEC = true,
+                };
+                const rc = sys.openat(dir, name, flags, @as(posix.mode_t, 0));
+                if (posix.errno(rc) != .SUCCESS) return errnoOf(rc);
+                return @intCast(rc);
+            }
+        }
+        return -@as(i32, @intFromEnum(posix.E.INVAL));
+    }
+
+    fn checkFd(self: *Store, fd: posix.fd_t, file: *const File) i32 {
+        var st: posix.Stat = undefined;
+        const rc = sys.fstat(fd, &st);
+        if (posix.errno(rc) != .SUCCESS) return errnoOf(rc);
+        if (!posix.S.ISREG(@intCast(st.mode))) return E_NOTREG;
+        if (self.writable and st.nlink != 1) return E_LINKS;
+        if (self.check_size and @as(u64, @intCast(st.size)) != file.length) return E_SHORT;
+        return 0;
+    }
+
+    /// Caller holds the mutex.
+    fn getFdLocked(self: *Store, idx: usize, for_write: bool) i32 {
+        if (self.closed) return E_CLOSED;
+        const file = &self.files[idx];
+        self.clock += 1;
+        if (file.fd >= 0) {
+            file.stamp = self.clock;
+            if (for_write) file.dirty = true;
+            return file.fd;
+        }
+        if (self.open_count >= self.max_open) {
+            var victim: ?usize = null;
+            for (self.files, 0..) |f, i| {
+                if (f.fd >= 0 and (victim == null or f.stamp < self.files[victim.?].stamp)) victim = i;
+            }
+            if (victim) |v| {
+                const old = &self.files[v];
+                if (old.dirty) {
+                    const rc = sys.fsync(old.fd);
+                    if (posix.errno(rc) != .SUCCESS) return errnoOf(rc);
+                    old.dirty = false;
+                }
+                _ = sys.close(old.fd);
+                old.fd = -1;
+                self.open_count -= 1;
+            }
+        }
+        const fd = self.openRel(file.rel);
+        if (fd < 0) return fd;
+        const chk = self.checkFd(fd, file);
+        if (chk != 0) {
+            _ = sys.close(fd);
+            return chk;
+        }
+        file.fd = fd;
+        file.stamp = self.clock;
+        file.dirty = for_write;
+        self.open_count += 1;
+        return fd;
+    }
+
+    fn getFd(self: *Store, idx: usize, for_write: bool) i32 {
+        if (self.locked_io) return self.getFdLocked(idx, for_write);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.getFdLocked(idx, for_write);
+    }
+
+    fn firstFile(self: *const Store, start: u64) usize {
+        // bisect_right(ends, start): zero-length files share an end and are skipped.
+        var lo: usize = 0;
+        var hi: usize = self.ends.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (self.ends[mid] <= start) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
+    /// Positional I/O across file boundaries. Reads report E_SHORT on EOF.
+    pub fn io(self: *Store, start_in: u64, buf: []u8, comptime write: bool) i32 {
+        if (start_in > self.total or buf.len > self.total - start_in) return E_BOUNDS;
+        if (self.locked_io) self.mutex.lock();
+        defer if (self.locked_io) self.mutex.unlock();
+        if (self.closed) return E_CLOSED;
+        var start = start_in;
+        var pos: usize = 0;
+        var idx = self.firstFile(start);
+        while (pos < buf.len and idx < self.files.len) : (idx += 1) {
+            const file = &self.files[idx];
+            const take: usize = @intCast(@min(@as(u64, buf.len - pos), file.offset + file.length - start));
+            if (take == 0) continue;
+            const fd = self.getFd(idx, write);
+            if (fd < 0) return fd;
+            var done: usize = 0;
+            while (done < take) {
+                const off: i64 = @intCast(start - file.offset + done);
+                const rc = if (write)
+                    sys.pwrite(fd, buf[pos + done ..].ptr, take - done, off)
+                else
+                    sys.pread(fd, buf[pos + done ..].ptr, take - done, off);
+                switch (posix.errno(rc)) {
+                    .SUCCESS => {},
+                    .INTR => continue,
+                    else => return errnoOf(rc),
+                }
+                const n: usize = @intCast(rc);
+                if (n == 0) return E_SHORT;
+                done += n;
+            }
+            pos += take;
+            start += take;
+        }
+        return if (pos == buf.len) 0 else E_BOUNDS;
+    }
+
+    pub fn verify(self: *const Store, index: u32, data: []const u8) bool {
+        const span = self.pieceSpan(index) orelse return false;
+        if (data.len != span.size) return false;
+        var digest: [20]u8 = undefined;
+        sha1.hash(data, &digest);
+        return std.mem.eql(u8, &digest, self.hashes[@as(usize, index) * 20 ..][0..20]);
+    }
+
+    pub fn writePiece(self: *Store, index: u32, data: []const u8) i32 {
+        const span = self.pieceSpan(index) orelse return E_BOUNDS;
+        if (data.len != span.size) return E_BOUNDS;
+        if (!self.writable) return -@as(i32, @intFromEnum(posix.E.BADF));
+        return self.io(span.start, @constCast(data), true);
+    }
+
+    pub fn syncClose(self: *Store, sync: bool) i32 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var first: i32 = 0;
+        for (self.files) |*f| {
+            if (f.fd < 0) continue;
+            if (sync and f.dirty) {
+                const rc = sys.fsync(f.fd);
+                if (posix.errno(rc) != .SUCCESS and first == 0) first = errnoOf(rc);
+            }
+            _ = sys.close(f.fd);
+            f.fd = -1;
+            f.dirty = false;
+        }
+        self.open_count = 0;
+        if (self.root_fd >= 0) {
+            _ = sys.close(self.root_fd);
+            self.root_fd = -1;
+        }
+        self.closed = true;
+        return first;
+    }
+
+    pub fn destroy(self: *Store) void {
+        _ = self.syncClose(false);
+        for (self.files) |f| alloc.free(f.rel);
+        alloc.free(self.files);
+        alloc.free(self.ends);
+        alloc.free(self.hashes);
+        alloc.destroy(self);
+    }
+};
+
+pub fn open(
+    root: [*:0]const u8,
+    nfiles: u32,
+    rels: [*]const [*:0]const u8,
+    lengths: [*]const u64,
+    piece_length: u64,
+    npieces: u32,
+    hashes: [*]const u8,
+    writable: bool,
+    check_size: bool,
+    max_open: u32,
+    err: *i32,
+) ?*Store {
+    err.* = 0;
+    if (nfiles == 0 or piece_length == 0 or max_open == 0) {
+        err.* = E_BOUNDS;
+        return null;
+    }
+    const dflags: posix.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+    const rc = sys.openat(posix.AT.FDCWD, root, dflags, @as(posix.mode_t, 0));
+    if (posix.errno(rc) != .SUCCESS) {
+        err.* = errnoOf(rc);
+        return null;
+    }
+    const root_fd: posix.fd_t = @intCast(rc);
+    const self = alloc.create(Store) catch {
+        _ = sys.close(root_fd);
+        err.* = -@as(i32, @intFromEnum(posix.E.NOMEM));
+        return null;
+    };
+    const files = alloc.alloc(File, nfiles) catch null;
+    const ends = alloc.alloc(u64, nfiles) catch null;
+    const hcopy = alloc.alloc(u8, @as(usize, npieces) * 20) catch null;
+    if (files == null or ends == null or hcopy == null) {
+        if (files) |f| alloc.free(f);
+        if (ends) |e| alloc.free(e);
+        if (hcopy) |h| alloc.free(h);
+        alloc.destroy(self);
+        _ = sys.close(root_fd);
+        err.* = -@as(i32, @intFromEnum(posix.E.NOMEM));
+        return null;
+    }
+    @memcpy(hcopy.?, hashes[0 .. @as(usize, npieces) * 20]);
+    var offset: u64 = 0;
+    var built: usize = 0;
+    for (0..nfiles) |i| {
+        const rel = alloc.dupeZ(u8, std.mem.span(rels[i])) catch {
+            for (files.?[0..built]) |f| alloc.free(f.rel);
+            alloc.free(files.?);
+            alloc.free(ends.?);
+            alloc.free(hcopy.?);
+            alloc.destroy(self);
+            _ = sys.close(root_fd);
+            err.* = -@as(i32, @intFromEnum(posix.E.NOMEM));
+            return null;
+        };
+        files.?[i] = .{ .rel = rel, .offset = offset, .length = lengths[i] };
+        offset += lengths[i];
+        ends.?[i] = offset;
+        built += 1;
+    }
+    self.* = .{
+        .root_fd = root_fd,
+        .writable = writable,
+        .check_size = check_size,
+        .piece_length = piece_length,
+        .total = offset,
+        .npieces = npieces,
+        .hashes = hcopy.?,
+        .files = files.?,
+        .ends = ends.?,
+        .max_open = max_open,
+        .locked_io = nfiles > max_open,
+    };
+    return self;
+}
+
+const RehashCtx = struct {
+    store: *Store,
+    next: std.atomic.Value(u32) = .init(0),
+    verified: std.atomic.Value(u32) = .init(0),
+    first_bad: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
+    error_code: std.atomic.Value(i32) = .init(0),
+    stop_on_mismatch: bool,
+    out: [*]u8,
+};
+
+fn rehashWorker(ctx: *RehashCtx) void {
+    const buf = alloc.alloc(u8, @intCast(ctx.store.piece_length)) catch {
+        ctx.error_code.store(-@as(i32, @intFromEnum(posix.E.NOMEM)), .monotonic);
+        return;
+    };
+    defer alloc.free(buf);
+    while (ctx.error_code.load(.monotonic) == 0) {
+        if (ctx.stop_on_mismatch and ctx.first_bad.load(.monotonic) != std.math.maxInt(u32)) return;
+        const index = ctx.next.fetchAdd(1, .monotonic);
+        const span = ctx.store.pieceSpan(index) orelse return;
+        const data = buf[0..@intCast(span.size)];
+        const rc = ctx.store.io(span.start, data, false);
+        var ok = false;
+        if (rc == 0) {
+            ok = ctx.store.verify(index, data);
+        } else if (rc != E_SHORT) {
+            _ = ctx.error_code.cmpxchgStrong(0, rc, .monotonic, .monotonic);
+            return;
+        }
+        ctx.out[index] = @intFromBool(ok);
+        if (ok) {
+            _ = ctx.verified.fetchAdd(1, .monotonic);
+        } else {
+            var cur = ctx.first_bad.load(.monotonic);
+            while (index < cur) {
+                cur = ctx.first_bad.cmpxchgWeak(cur, index, .monotonic, .monotonic) orelse break;
+            }
+        }
+    }
+}
+
+/// Hash every piece on `threads` workers; out[i] = 1 when piece i verifies.
+/// Returns the verified count, or a negative error. Short reads (missing
+/// data) are unverified, not errors. With stop_on_mismatch, *first_bad gets
+/// the lowest mismatching index (or maxInt when every piece verified).
+pub fn rehash(self: *Store, threads_in: u32, out: [*]u8, stop_on_mismatch: bool, first_bad: *u32) i64 {
+    @memset(out[0..self.npieces], 0);
+    var ctx = RehashCtx{ .store = self, .stop_on_mismatch = stop_on_mismatch, .out = out };
+    const threads = @max(1, @min(threads_in, 64, self.npieces));
+    var handles: [64]?std.Thread = @splat(null);
+    var spawned: usize = 0;
+    for (1..threads) |i| {
+        handles[i] = std.Thread.spawn(.{}, rehashWorker, .{&ctx}) catch null;
+        if (handles[i] != null) spawned += 1;
+    }
+    rehashWorker(&ctx);
+    for (handles[1..threads]) |h| if (h) |t| t.join();
+    first_bad.* = ctx.first_bad.load(.monotonic);
+    const ec = ctx.error_code.load(.monotonic);
+    if (ec != 0) return ec;
+    return ctx.verified.load(.monotonic);
+}

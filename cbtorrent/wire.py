@@ -1,9 +1,16 @@
-"""BEP 3/6 TCP messages with bounded zero-copy framing and byte accounting."""
+"""BEP 3/6 TCP messages with bounded zero-copy framing and byte accounting.
+
+Plain TCP connections use the Zig data plane (native.py) when it is built:
+sockets, framing, the request table, and block assembly run natively while
+this module keeps every scheduling decision and policy callback.
+"""
 import asyncio
+import ctypes
 import socket
 import struct
 from time import perf_counter
 
+from . import native
 from .metrics import Metrics
 from .extensions import MAX_EXTENDED, RESERVED, MetadataServer, handshake as extension_handshake
 
@@ -188,13 +195,15 @@ class _FastTcpProtocol(asyncio.Protocol):
 
 
 async def open_fast_connection(host: str, port: int):
-    """Open a TCP connection backed by push-based `_FastTcpProtocol`."""
+    """Open a TCP connection: native when available, else `_FastTcpProtocol`."""
+    if native.active():
+        return await native.open_connection(host, port)
     loop = asyncio.get_running_loop()
     _, proto = await loop.create_connection(lambda: _FastTcpProtocol(loop), host, port)
     return proto, proto
 
 
-class PieceBuffer:
+class PyPieceBuffer:
     """One bounded assembly shared by at most two connections.
 
     All mutation runs on the event loop. Only client.py verifies and commits it.
@@ -227,6 +236,121 @@ class PieceBuffer:
         self.received_bytes += len(block)
         self.last_progress = perf_counter()
         return True
+
+
+class _BlockSet:
+    """Set-of-offsets view over a native piece bitmap (received / in_flight)."""
+    __slots__ = ("_bits", "_state", "_field", "_nblocks")
+
+    def __init__(self, bits, state, field, nblocks):
+        self._bits, self._state, self._field, self._nblocks = bits, state, field, nblocks
+
+    def __contains__(self, offset):
+        if offset & (BLOCK_SIZE - 1) or offset < 0:
+            return False
+        bi = offset >> 14
+        return bi < self._nblocks and (self._bits[bi >> 3] >> (bi & 7)) & 1 == 1
+
+    def __len__(self):
+        return getattr(self._state, self._field)
+
+    def __bool__(self):
+        return getattr(self._state, self._field) > 0
+
+    def __iter__(self):
+        bits = self._bits
+        return iter([bi * BLOCK_SIZE for bi in range(self._nblocks) if (bits[bi >> 3] >> (bi & 7)) & 1])
+
+    def add(self, offset):
+        bi = offset >> 14
+        mask = 1 << (bi & 7)
+        if not self._bits[bi >> 3] & mask:
+            self._bits[bi >> 3] |= mask
+            setattr(self._state, self._field, getattr(self._state, self._field) + 1)
+
+    def clear(self):
+        for i in range(len(self._bits)):
+            self._bits[i] = 0
+        setattr(self._state, self._field, 0)
+
+    def discard(self, offset):
+        if offset & (BLOCK_SIZE - 1) or offset < 0:
+            return
+        bi = offset >> 14
+        if bi >= self._nblocks:
+            return
+        mask = 1 << (bi & 7)
+        if self._bits[bi >> 3] & mask:
+            self._bits[bi >> 3] &= ~mask & 0xFF
+            setattr(self._state, self._field, getattr(self._state, self._field) - 1)
+
+
+class NativePieceBuffer:
+    """PieceBuffer whose bitmaps and counters the Zig core can update in place.
+
+    Memory is Python-owned (bytearrays pinned by ctypes views), so it lives as
+    long as any owner holds the buffer; native code only sees it while a
+    connection has it registered in its hand.
+    """
+    __slots__ = ("data", "blocks", "received", "in_flight", "owners", "invalid",
+                 "last_progress", "state", "state_address", "_rbits", "_fbits", "_pins")
+
+    def __init__(self, size):
+        self.data = bytearray(size)
+        self.blocks = _block_layout(size)
+        nblocks = len(self.blocks)
+        self._rbits = bytearray((nblocks + 7) // 8)
+        self._fbits = bytearray((nblocks + 7) // 8)
+        pins = tuple((ctypes.c_char * len(b)).from_buffer(b) for b in (self.data, self._rbits, self._fbits))
+        self._pins = pins
+        state = self.state = native.PieceState()
+        state.data, state.recv_bits, state.inflight_bits = (ctypes.addressof(p) for p in pins)
+        state.size, state.nblocks = size, nblocks
+        self.state_address = ctypes.addressof(state)
+        self.received = _BlockSet(self._rbits, state, "recv_count", nblocks)
+        self.in_flight = _BlockSet(self._fbits, state, "inflight_count", nblocks)
+        self.owners = set()
+        self.invalid = False
+        self.last_progress = perf_counter()
+
+    @property
+    def raced(self):
+        return bool(self.state.raced)
+
+    @raced.setter
+    def raced(self, value):
+        self.state.raced = int(bool(value))
+
+    @property
+    def received_bytes(self):
+        return self.state.received_bytes
+
+    @property
+    def missing_bytes(self):
+        return self.state.size - self.state.received_bytes
+
+    @property
+    def unrequested_count(self):
+        state = self.state
+        return max(0, state.nblocks - state.recv_count - state.inflight_count)
+
+    def accept(self, offset, block):
+        self.in_flight.discard(offset)
+        if offset in self.received:
+            return False
+        size = len(block)
+        if offset & (BLOCK_SIZE - 1) or offset + size > self.state.size:
+            raise ValueError("block outside piece layout")
+        self.data[offset:offset + size] = block
+        self.received.add(offset)
+        self.state.received_bytes += size
+        self.last_progress = perf_counter()
+        return True
+
+
+def PieceBuffer(size):
+    """A piece assembly: native-capable when the Zig core is active."""
+    return NativePieceBuffer(size) if native.active() else PyPieceBuffer(size)
 
 
 def message(kind: int, payload: bytes = b"") -> bytes:
@@ -262,9 +386,28 @@ class Peer:
         self._rpos = 0
         self._fast_proto = reader if isinstance(reader, _FastTcpProtocol) else None
         self._full_mask = (1 << len(torrent.hashes)) - 1 if hasattr(torrent, "hashes") else 0
+        self._nc = reader if native.lib is not None and isinstance(reader, native.NativeConnection) else None
+        if self._nc is not None:
+            hashes = getattr(torrent, "hashes", ())
+            self._nc.set_frame_limit(max(MAX_EXTENDED + 1, 1 + (len(hashes) + 7) // 8))
+            self.pending = native.NativePending(self._nc)
 
     async def _ensure_buf(self, size: int):
         """Ensure at least `size` unread bytes sit in the active receive buffer."""
+        nc = self._nc
+        if nc is not None:
+            if nc.buffered < size:
+                async with asyncio.timeout(self.timeout):
+                    while nc.buffered < size:
+                        if nc._exc is not None and not nc.buffered:
+                            raise nc._exc
+                        if nc._eof:
+                            partial = nc.take(nc.buffered)
+                            self.metrics.wire_received_bytes += len(partial)
+                            self.received_bytes += len(partial)
+                            raise asyncio.IncompleteReadError(partial, size)
+                        await nc._wait_data(size)
+            return None, 0
         fp = self._fast_proto
         if fp is not None:
             if len(fp._buf) - fp._pos < size:
@@ -361,6 +504,12 @@ class Peer:
     async def read(self, size):
         if size == 0:
             return b""
+        if self._nc is not None:
+            await self._ensure_buf(size)
+            data = self._nc.take(size)
+            self.metrics.wire_received_bytes += size
+            self.received_bytes += size
+            return data
         buf, pos = await self._ensure_buf(size)
         data = bytes(buf[pos:pos + size])
         self._consume_buf(size)
@@ -369,6 +518,15 @@ class Peer:
     async def send(self, data):
         # Writing to a dropped connection only makes asyncio log
         # "socket.send() raised exception." for every further write.
+        nc = self._nc
+        if nc is not None:
+            nc.write(data)
+            self.metrics.wire_sent_bytes += len(data)
+            self.sent_bytes += len(data)
+            if nc.write_paused:
+                async with asyncio.timeout(self.timeout):
+                    await nc.drain()
+            return
         fp = self._fast_proto
         if fp is not None:
             if fp._exc is not None:
@@ -404,13 +562,24 @@ class Peer:
         self.handshake_done = True
 
     async def receive(self):
-        size = struct.unpack("!I", await self.read(4))[0]
-        limit = max(MAX_EXTENDED + 1, 1 + (len(self.torrent.hashes) + 7) // 8)
-        if size > limit:
-            raise ValueError("oversized peer message")
-        if size == 0:
-            return None, b""
-        data = await self.read(size)
+        nc = self._nc
+        if nc is not None:
+            # One native call per complete frame; the limit was set in __init__.
+            while (size := nc.frame_len()) < 0:
+                await self._ensure_buf(nc.need())
+            data = nc.take_frame(size)
+            self.metrics.wire_received_bytes += 4 + size
+            self.received_bytes += 4 + size
+            if size == 0:
+                return None, b""
+        else:
+            size = struct.unpack("!I", await self.read(4))[0]
+            limit = max(MAX_EXTENDED + 1, 1 + (len(self.torrent.hashes) + 7) // 8)
+            if size > limit:
+                raise ValueError("oversized peer message")
+            if size == 0:
+                return None, b""
+            data = await self.read(size)
         kind, payload = data[0], data[1:]
         if kind == 20:
             response = self.extensions.receive(payload)
@@ -462,9 +631,8 @@ class Peer:
             if (not self.am_choking and self.peer_interested
                     and 0 < length <= BLOCK_SIZE and index in self.upload_source.verified
                     and offset >= 0 and offset + length <= self.torrent.piece_size(index)):
-                block = self.upload_source.read(index, offset, length)
-                await self.send(message(7, struct.pack("!II", index, offset) + block))
-                self.metrics.uploaded_bytes += len(block)
+                self.metrics.uploaded_bytes += await self.send_block(
+                    self.upload_source, index, offset, length)
             elif self.fast_ext:
                 await self.send(message(16, payload))
         elif kind in (13, 14, 15, 16, 17):
@@ -530,7 +698,44 @@ class Peer:
         while not self.requestable_mask():
             await self.receive()
 
+    async def send_block(self, source, index, offset, length):
+        """Send one PIECE message from a verified source; returns payload bytes.
+
+        With a native connection and a native store the block goes from disk
+        to the socket buffer without a Python bytes object.
+        """
+        nc = self._nc
+        store = getattr(source, "native_store", None)
+        if nc is not None and store is not None:
+            if (index not in source.verified or offset < 0 or not 0 < length <= BLOCK_SIZE
+                    or offset + length > self.torrent.piece_size(index)):
+                raise ValueError("invalid or unavailable block")
+            sent = nc.send_block(store, index, offset, length,
+                                 index * self.torrent.piece_length + offset)
+            self.metrics.wire_sent_bytes += sent
+            self.sent_bytes += sent
+            if nc.write_paused:
+                async with asyncio.timeout(self.timeout):
+                    await nc.drain()
+            return length
+        block = source.read(index, offset, length)
+        await self.send(message(7, struct.pack("!II", index, offset) + block))
+        return len(block)
+
     def cancel_block(self, index, offset):
+        nc = self._nc
+        if nc is not None:
+            if nc.is_closing():
+                return
+            try:
+                sent = nc.cancel(index, offset)
+            except OSError:
+                return
+            if sent:
+                self.metrics.wire_sent_bytes += sent
+                self.sent_bytes += sent
+                self.metrics.cancel_requests += 1
+            return
         length = self.pending.get((index, offset))
         if length is None or self.writer.is_closing():
             return  # nothing to cancel on a dropped connection
@@ -635,6 +840,10 @@ class Peer:
         on_piece(index, data) is awaited for each completed piece; raising from it
         ends the stream. window() is read again before each request.
         """
+        if self._nc is not None:
+            return await self._download_stream_native(
+                claim, window, on_piece, on_block=on_block, on_data=on_data,
+                on_telemetry=on_telemetry, on_release=on_release, max_pieces=max_pieces)
         hand = []  # [index, buffer, next block cursor, steal_from_back], in claim order
         hand_by_index = {}  # index -> entry for O(1) piece lookup
         sent_at = {}  # (index, offset) -> perf_counter() when request was queued
@@ -850,6 +1059,202 @@ class Peer:
                 pass
             self.pending.clear()
             sent_at.clear()
+
+    async def _download_stream_native(self, claim, window, on_piece, *, on_block, on_data,
+                                      on_telemetry, on_release, max_pieces):
+        """download_stream() over the native pipeline; same decisions, same callbacks.
+
+        Zig queues REQUESTs from the hand, validates PIECE frames against the
+        request table, and copies blocks into the registered buffers. This loop
+        claims pieces, consults the policy, and replays each accepted block to
+        the callbacks in arrival order with the arguments download_stream()
+        would have passed (including the in-flight count at that block).
+        """
+        nc = self._nc
+        metrics = self.metrics
+        hand = []  # [index, buffer, native slot, steal_from_back], in claim order
+        hand_by_index = {}
+        exhausted = False
+        cached_cap = None
+        cap_checked_at = 0.0
+        telemetry = on_telemetry is not None
+        allowed_synced = False
+
+        def drop(entry):
+            hand.remove(entry)
+            hand_by_index.pop(entry[0], None)
+            nc.slot_remove(entry[2])
+            if on_release is not None:
+                on_release(entry[0])
+
+        def account_sent(nbytes):
+            if nbytes:
+                metrics.wire_sent_bytes += nbytes
+                self.sent_bytes += nbytes
+
+        try:
+            while True:
+                for e in tuple(hand):
+                    e_idx, e_buf, e_slot, _ = e
+                    if nc.slot_pos(e_slot) >= len(e_buf.blocks) and not nc.pending_count_for(e_idx):
+                        if not e_buf.missing_bytes:
+                            drop(e)
+                        elif len(e_buf.owners) <= 1 or e_buf.unrequested_count > 0:
+                            nc.slot_set_pos(e_slot, 0)
+                        else:
+                            drop(e)
+
+                limit = window()
+                outstanding = nc.pending_len()
+                need_refill = (not outstanding or limit < 4
+                               or outstanding <= limit - max(2, limit // 4))
+                now_req = perf_counter() if (need_refill and telemetry) else 0.0
+                queued = 0
+                while need_refill and nc.pending_len() < limit:
+                    choked = self.choked
+                    if choked:
+                        fast = self.allowed_fast_mask
+                        for e in hand:
+                            nc.slot_set_allowed(e[2], bool(fast & (1 << e[0])))
+                        allowed_synced = True
+                    elif allowed_synced:
+                        for e in hand:
+                            nc.slot_set_allowed(e[2], True)
+                        allowed_synced = False
+                    added, status = nc.refill(limit, choked, now_req, telemetry)
+                    queued += added
+                    if status == 0:
+                        break
+                    if exhausted or (self.choked and not self.allowed_fast_mask):
+                        break
+                    if callable(max_pieces):
+                        now_cap = perf_counter()
+                        if cached_cap is None or now_cap - cap_checked_at >= 0.5:
+                            cached_cap = max_pieces()
+                            cap_checked_at = now_cap
+                        piece_cap = cached_cap
+                    else:
+                        piece_cap = max_pieces
+                    if len(hand) >= piece_cap:
+                        break
+                    claimed = claim()
+                    if claimed is None:
+                        exhausted = True
+                        break
+                    steal = bool(claimed[2]) if len(claimed) > 2 else False
+                    if not isinstance(claimed[1], NativePieceBuffer):
+                        raise TypeError("native connections need NativePieceBuffer pieces")
+                    slot = nc.slot_add(claimed[0], claimed[1], steal)
+                    if allowed_synced:
+                        nc.slot_set_allowed(slot, bool(self.allowed_fast_mask & (1 << claimed[0])))
+                    entry = [claimed[0], claimed[1], slot, steal]
+                    hand.append(entry)
+                    hand_by_index[claimed[0]] = entry
+                if queued:
+                    account_sent(queued)
+                    nc.kick()
+                    if nc.write_paused:
+                        async with asyncio.timeout(self.timeout):
+                            await nc.drain()
+                if not nc.pending_len() and hand:
+                    progressed = False
+                    for e in tuple(hand):
+                        if nc.slot_pos(e[2]) >= len(e[1].blocks):
+                            if e[1].missing_bytes and (len(e[1].owners) <= 1 or e[1].unrequested_count > 0):
+                                nc.slot_set_pos(e[2], 0)
+                            else:
+                                drop(e)
+                            progressed = True
+                    if progressed:
+                        continue
+                if not hand:
+                    return
+
+                drain_budget = max(1, limit // 2)
+                consumed = 0
+                while True:
+                    events, status, nbytes = nc.drain_pieces(drain_budget - consumed)
+                    if nbytes:
+                        metrics.wire_received_bytes += nbytes
+                        self.received_bytes += nbytes
+                    n = len(events)
+                    if n:
+                        self.seen_message = True
+                        consumed += n
+                        metrics.payload_received_bytes += sum(ev[2] for ev in events)
+                        after = nc.pending_len()
+                        for i, (piece, offset, blen, flags, sent) in enumerate(events):
+                            if flags & native.EV_NO_ENTRY:  # another endgame owner finished it
+                                metrics.endgame_duplicate_bytes += blen
+                                continue
+                            entry = hand_by_index[piece]
+                            buffer = entry[1]
+                            if flags & native.EV_ACCEPTED:
+                                now = buffer.last_progress = perf_counter()
+                                if telemetry:
+                                    rtt = max(1e-5, now - sent) if sent == sent else None
+                                    on_telemetry(piece, blen, rtt, after + (n - 1 - i), now)
+                                if on_block is not None:
+                                    on_block(piece, blen)
+                                if on_data is not None:
+                                    on_data(piece, offset)
+                            elif flags & native.EV_RACED:
+                                metrics.endgame_duplicate_bytes += blen
+                            if flags & native.EV_COMPLETE:
+                                hand.remove(entry)
+                                hand_by_index.pop(piece, None)
+                                cached_cap = None
+                                cbytes, ccount = nc.cancel_piece(piece)
+                                nc.slot_remove(entry[2])
+                                if ccount:
+                                    account_sent(cbytes)
+                                    metrics.cancel_requests += ccount
+                                    nc.kick()
+                                await on_piece(piece, bytes(buffer.data) if buffer.raced else buffer.data)
+                    if status == native.DRAIN_COMPLETE:
+                        if not hand or consumed >= drain_budget:
+                            break
+                        continue
+                    if consumed >= drain_budget or (consumed and status != native.DRAIN_BUDGET):
+                        break
+                    if status == native.DRAIN_BUDGET:
+                        if consumed:
+                            break
+                        continue
+                    if status == native.DRAIN_NEED_DATA:
+                        await self._ensure_buf(nc.need())
+                        continue
+                    kind, payload = await self.receive()
+                    if kind == 0:
+                        if any(not (self.allowed_fast_mask & (1 << e[0])) for e in hand):
+                            raise ConnectionError("peer choked during piece transfer")
+                    elif kind == 1:
+                        exhausted = False
+                    elif kind == 16:
+                        r_piece, r_offset, r_len = struct.unpack("!III", payload)
+                        if self.pending.get((r_piece, r_offset)) == r_len:
+                            del self.pending[r_piece, r_offset]
+                            e_rej = hand_by_index.get(r_piece)
+                            if e_rej is not None:
+                                e_rej[1].in_flight.discard(r_offset)
+                                if r_offset not in e_rej[1].received:
+                                    raise ConnectionError("peer rejected block request")
+                    break
+        finally:
+            try:
+                had_pending = nc.pending_len() > 0
+                cbytes, ccount = nc.cancel_all()  # also clears in-flight marks
+                if ccount:
+                    account_sent(cbytes)
+                    metrics.cancel_requests += ccount
+                    nc.kick()
+                if had_pending:
+                    async with asyncio.timeout(min(self.timeout, 0.25)):
+                        await self.writer.drain()
+            except (OSError, ValueError, asyncio.TimeoutError):
+                pass
+            nc.slot_clear_all()
+            self.pending.clear()
 
     async def close(self):
         self.writer.close()

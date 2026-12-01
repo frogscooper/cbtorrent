@@ -1,0 +1,234 @@
+//! C ABI of libcbcore. Python binds these through ctypes in cbtorrent/native.py.
+//! Bump ABI_VERSION whenever a signature or a shared struct layout changes.
+const std = @import("std");
+const sha1 = @import("sha1.zig");
+const store = @import("store.zig");
+const conn = @import("conn.zig");
+
+const Store = store.Store;
+const Conn = conn.Conn;
+const PieceState = conn.PieceState;
+const Event = conn.Event;
+
+pub const ABI_VERSION: u32 = 2;
+
+export fn cb_abi_version() u32 {
+    return ABI_VERSION;
+}
+
+export fn cb_sha1_accelerated() i32 {
+    return @intFromBool(sha1.accelerated());
+}
+
+export fn cb_sha1_force_portable(on: i32) void {
+    sha1.forcePortable(on != 0);
+}
+
+export fn cb_sha1(data: [*]const u8, len: usize, out: *[20]u8) void {
+    sha1.hash(data[0..len], out);
+}
+
+// ------------------------------------------------------------------ store
+
+export fn cb_store_open(
+    root: [*:0]const u8,
+    nfiles: u32,
+    rels: [*]const [*:0]const u8,
+    lengths: [*]const u64,
+    piece_length: u64,
+    npieces: u32,
+    hashes: [*]const u8,
+    writable: i32,
+    check_size: i32,
+    max_open: u32,
+    err: *i32,
+) ?*Store {
+    return store.open(root, nfiles, rels, lengths, piece_length, npieces, hashes, writable != 0, check_size != 0, max_open, err);
+}
+
+export fn cb_store_free(s: *Store) void {
+    s.destroy();
+}
+
+/// 0 = verified, 1 = hash or size mismatch.
+export fn cb_store_verify(s: *Store, index: u32, data: [*]const u8, len: usize) i32 {
+    return if (s.verify(index, data[0..len])) 0 else 1;
+}
+
+/// 0 = verified and written, 1 = mismatch (nothing written), <0 = error.
+export fn cb_store_verify_write(s: *Store, index: u32, data: [*]const u8, len: usize) i32 {
+    if (!s.verify(index, data[0..len])) return 1;
+    return s.writePiece(index, data[0..len]);
+}
+
+export fn cb_store_read(s: *Store, start: u64, out: [*]u8, len: usize) i32 {
+    return s.io(start, out[0..len], false);
+}
+
+export fn cb_store_rehash(s: *Store, threads: u32, out: [*]u8, stop_on_mismatch: i32, first_bad: *u32) i64 {
+    return store.rehash(s, threads, out, stop_on_mismatch != 0, first_bad);
+}
+
+export fn cb_store_close(s: *Store, sync: i32) i32 {
+    return s.syncClose(sync != 0);
+}
+
+// ------------------------------------------------------------------- conn
+
+export fn cb_conn_new(fd: i32, frame_limit: u32) ?*Conn {
+    return Conn.create(fd, frame_limit);
+}
+
+export fn cb_conn_free(c: *Conn) void {
+    c.destroy();
+}
+
+export fn cb_conn_mark_closed(c: *Conn) void {
+    c.closed = true;
+}
+
+export fn cb_conn_set_frame_limit(c: *Conn, limit: u32) void {
+    c.frame_limit = limit;
+}
+
+export fn cb_conn_pump(c: *Conn) i64 {
+    return c.pump();
+}
+
+export fn cb_conn_buffered(c: *Conn) u64 {
+    return c.buffered();
+}
+
+/// Bytes that must be buffered before the next frame can be parsed.
+export fn cb_conn_need(c: *Conn) u64 {
+    const avail = c.buffered();
+    if (avail < 4) return 4;
+    return 4 + @as(u64, std.mem.readInt(u32, c.rbuf[c.rstart..][0..4], .big));
+}
+
+export fn cb_conn_frame_len(c: *Conn) i64 {
+    return c.frameLen();
+}
+
+export fn cb_conn_rptr(c: *Conn) [*]u8 {
+    return c.rbuf[c.rstart..].ptr;
+}
+
+export fn cb_conn_consume(c: *Conn, n: u64) void {
+    c.consume(@intCast(n));
+}
+
+export fn cb_conn_write(c: *Conn, data: [*]const u8, len: usize) i64 {
+    return c.write(data[0..len]);
+}
+
+export fn cb_conn_flush(c: *Conn) i64 {
+    return c.flush();
+}
+
+export fn cb_conn_queued(c: *Conn) u64 {
+    return c.queued();
+}
+
+export fn cb_conn_send_block(c: *Conn, s: *Store, index: u32, offset: u32, length: u32, abs: u64) i64 {
+    return c.sendBlock(s, index, offset, length, abs);
+}
+
+export fn cb_conn_pending_len(c: *Conn) u32 {
+    return c.pending.count();
+}
+
+export fn cb_conn_pending_get(c: *Conn, index: u32, offset: u32) i64 {
+    const p = c.pending.get((@as(u64, index) << 32) | offset) orelse return -1;
+    return p.len;
+}
+
+export fn cb_conn_pending_put(c: *Conn, index: u32, offset: u32, len: u32, sent: f64) i32 {
+    c.pending.put(std.heap.c_allocator, (@as(u64, index) << 32) | offset, .{ .len = len, .sent = sent }) catch return -12;
+    return 0;
+}
+
+export fn cb_conn_pending_del(c: *Conn, index: u32, offset: u32) i32 {
+    return @intFromBool(c.pending.remove((@as(u64, index) << 32) | offset));
+}
+
+export fn cb_conn_pending_clear(c: *Conn) void {
+    c.pending.clearRetainingCapacity();
+}
+
+export fn cb_conn_pending_count_for(c: *Conn, index: u32) u32 {
+    var n: u32 = 0;
+    var it = c.pending.keyIterator();
+    while (it.next()) |k| {
+        if (@as(u32, @intCast(k.* >> 32)) == index) n += 1;
+    }
+    return n;
+}
+
+/// Writes up to `max` keys, ordered by (index, offset).
+export fn cb_conn_pending_keys(c: *Conn, out: [*]u64, max: u32) u32 {
+    var n: u32 = 0;
+    var it = c.pending.keyIterator();
+    while (it.next()) |k| {
+        if (n == max) break;
+        out[n] = k.*;
+        n += 1;
+    }
+    std.mem.sort(u64, out[0..n], {}, std.sort.asc(u64));
+    return n;
+}
+
+export fn cb_conn_cancel(c: *Conn, index: u32, offset: u32) i64 {
+    return c.cancel(index, offset);
+}
+
+export fn cb_conn_cancel_piece(c: *Conn, index: u32) i64 {
+    return c.cancelMany(index, false);
+}
+
+export fn cb_conn_cancel_all(c: *Conn) i64 {
+    return c.cancelMany(0, true);
+}
+
+export fn cb_conn_slot_add(c: *Conn, index: u32, st: *PieceState, steal: i32) i64 {
+    return c.slotAdd(index, st, steal != 0);
+}
+
+export fn cb_conn_slot_remove(c: *Conn, slot: u32) void {
+    if (slot < conn.MAX_SLOTS) c.slots[slot] = .{};
+}
+
+export fn cb_conn_slot_clear_all(c: *Conn) void {
+    c.slots = @splat(.{});
+}
+
+export fn cb_conn_slot_pos(c: *Conn, slot: u32) u32 {
+    return if (slot < conn.MAX_SLOTS) c.slots[slot].pos else 0;
+}
+
+export fn cb_conn_slot_set_pos(c: *Conn, slot: u32, pos: u32) void {
+    if (slot < conn.MAX_SLOTS) c.slots[slot].pos = pos;
+}
+
+export fn cb_conn_slot_set_allowed(c: *Conn, slot: u32, allowed: i32) void {
+    if (slot < conn.MAX_SLOTS) c.slots[slot].allowed = allowed != 0;
+}
+
+export fn cb_conn_refill(c: *Conn, limit: u32, choked: i32, now: f64, telemetry: i32) i64 {
+    return c.refill(limit, choked != 0, now, telemetry != 0);
+}
+
+export fn cb_conn_drain(c: *Conn, max_frames: u32, events: [*]Event, max_events: u32) i64 {
+    return c.drain(max_frames, events, max_events);
+}
+
+export fn cb_piece_accept(st: *PieceState, offset: u32, data: [*]const u8, len: u32) i32 {
+    if (@as(u64, offset) + len > st.size or offset % conn.BLOCK != 0) return -1;
+    return @intFromBool(st.accept(offset, data[0..len]));
+}
+
+test {
+    _ = sha1;
+    _ = store;
+    _ = conn;
+}

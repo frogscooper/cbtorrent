@@ -1,0 +1,875 @@
+"""Optional Zig data plane (libcbcore) bound through ctypes.
+
+The native core moves bytes: socket reads and writes, BEP 3 framing, the
+outstanding-request table, block assembly into piece buffers, SHA-1, and
+positional disk I/O. Python keeps every scheduling and policy decision, so the
+FlowNet policy sees the same calls and arguments on either path.
+
+Environment:
+    CBTORRENT_NATIVE      auto (default) | off | require
+    CBTORRENT_NATIVE_LIB  explicit path to libcbcore
+
+Build with ``python -m cbtorrent.native build`` (needs Zig 0.15), which runs
+``zig build -Doptimize=ReleaseFast`` and copies the library into
+``cbtorrent/_native/``. Without the library everything runs in pure Python.
+"""
+import asyncio
+import contextlib
+import ctypes
+import errno as errno_mod
+import math
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+ABI_VERSION = 2
+BLOCK = 16 * 1024
+READ_LOW_WATER = 1024 * 1024
+WRITE_HIGH_WATER = 256 * 1024
+WRITE_LOW_WATER = 64 * 1024
+MAX_EVENTS = 256
+DEFAULT_FRAME_LIMIT = 1 << 20
+MAX_OPEN_FILES = 64
+
+EV_ACCEPTED, EV_NO_ENTRY, EV_COMPLETE, EV_RACED = 1, 2, 4, 8
+DRAIN_NEED_DATA, DRAIN_NON_PIECE, DRAIN_COMPLETE, DRAIN_BUDGET = 0, 1, 2, 3
+NO_MISMATCH = 0xFFFF_FFFF
+
+_PACKAGE_DIR = Path(__file__).resolve().parent
+_LIB_NAMES = ("libcbcore.so", "libcbcore.dylib")
+
+_c = ctypes
+_u32, _u64, _i32, _i64, _f64 = _c.c_uint32, _c.c_uint64, _c.c_int32, _c.c_int64, _c.c_double
+_vp, _sz = _c.c_void_p, _c.c_size_t
+
+
+class PieceState(_c.Structure):
+    """Mirror of conn.zig PieceState; one per piece buffer, owned by Python."""
+    _fields_ = [
+        ("data", _vp), ("recv_bits", _vp), ("inflight_bits", _vp),
+        ("received_bytes", _u64), ("size", _u32), ("nblocks", _u32),
+        ("recv_count", _u32), ("inflight_count", _u32), ("raced", _u32), ("_pad", _u32),
+    ]
+
+
+class Event(_c.Structure):
+    _fields_ = [("index", _u32), ("offset", _u32), ("length", _u32), ("flags", _u32), ("sent", _f64)]
+
+
+_EVENT = struct.Struct("=IIIId")
+
+_SIGNATURES = {
+    "cb_abi_version": (_u32, []),
+    "cb_sha1_accelerated": (_i32, []),
+    "cb_sha1_force_portable": (None, [_i32]),
+    "cb_sha1": (None, [_vp, _sz, _vp]),
+    "cb_store_open": (_vp, [_c.c_char_p, _u32, _c.POINTER(_c.c_char_p), _c.POINTER(_u64),
+                            _u64, _u32, _c.c_char_p, _i32, _i32, _u32, _c.POINTER(_i32)]),
+    "cb_store_free": (None, [_vp]),
+    "cb_store_verify": (_i32, [_vp, _u32, _vp, _sz]),
+    "cb_store_verify_write": (_i32, [_vp, _u32, _vp, _sz]),
+    "cb_store_read": (_i32, [_vp, _u64, _vp, _sz]),
+    "cb_store_rehash": (_i64, [_vp, _u32, _vp, _i32, _c.POINTER(_u32)]),
+    "cb_store_close": (_i32, [_vp, _i32]),
+    "cb_conn_new": (_vp, [_i32, _u32]),
+    "cb_conn_free": (None, [_vp]),
+    "cb_conn_mark_closed": (None, [_vp]),
+    "cb_conn_set_frame_limit": (None, [_vp, _u32]),
+    "cb_conn_pump": (_i64, [_vp]),
+    "cb_conn_buffered": (_u64, [_vp]),
+    "cb_conn_need": (_u64, [_vp]),
+    "cb_conn_frame_len": (_i64, [_vp]),
+    "cb_conn_rptr": (_vp, [_vp]),
+    "cb_conn_consume": (None, [_vp, _u64]),
+    "cb_conn_write": (_i64, [_vp, _vp, _sz]),
+    "cb_conn_flush": (_i64, [_vp]),
+    "cb_conn_queued": (_u64, [_vp]),
+    "cb_conn_send_block": (_i64, [_vp, _vp, _u32, _u32, _u32, _u64]),
+    "cb_conn_pending_len": (_u32, [_vp]),
+    "cb_conn_pending_get": (_i64, [_vp, _u32, _u32]),
+    "cb_conn_pending_put": (_i32, [_vp, _u32, _u32, _u32, _f64]),
+    "cb_conn_pending_del": (_i32, [_vp, _u32, _u32]),
+    "cb_conn_pending_clear": (None, [_vp]),
+    "cb_conn_pending_count_for": (_u32, [_vp, _u32]),
+    "cb_conn_pending_keys": (_u32, [_vp, _c.POINTER(_u64), _u32]),
+    "cb_conn_cancel": (_i64, [_vp, _u32, _u32]),
+    "cb_conn_cancel_piece": (_i64, [_vp, _u32]),
+    "cb_conn_cancel_all": (_i64, [_vp]),
+    "cb_conn_slot_add": (_i64, [_vp, _u32, _vp, _i32]),
+    "cb_conn_slot_remove": (None, [_vp, _u32]),
+    "cb_conn_slot_clear_all": (None, [_vp]),
+    "cb_conn_slot_pos": (_u32, [_vp, _u32]),
+    "cb_conn_slot_set_pos": (None, [_vp, _u32, _u32]),
+    "cb_conn_slot_set_allowed": (None, [_vp, _u32, _i32]),
+    "cb_conn_refill": (_i64, [_vp, _u32, _i32, _f64, _i32]),
+    "cb_conn_drain": (_i64, [_vp, _u32, _vp, _u32]),
+    "cb_piece_accept": (_i32, [_vp, _u32, _vp, _u32]),
+}
+
+
+def _candidates():
+    explicit = os.environ.get("CBTORRENT_NATIVE_LIB")
+    if explicit:
+        yield Path(explicit)
+        return
+    for name in _LIB_NAMES:
+        yield _PACKAGE_DIR / "_native" / name
+    for name in _LIB_NAMES:
+        yield _PACKAGE_DIR.parent / "zig-out" / "lib" / name
+
+
+def _load():
+    if os.name != "posix":
+        raise OSError("the native core needs a POSIX selector event loop")
+    tried = []
+    for path in _candidates():
+        if not path.is_file():
+            tried.append(str(path))
+            continue
+        lib = ctypes.CDLL(str(path))
+        version = lib.cb_abi_version()
+        if version != ABI_VERSION:
+            raise OSError(f"{path} has ABI {version}, expected {ABI_VERSION}; rebuild it")
+        for name, (restype, argtypes) in _SIGNATURES.items():
+            try:
+                fn = getattr(lib, name)
+            except AttributeError as error:
+                raise OSError(f"{path} lacks {name}; rebuild it") from error
+            fn.restype = restype
+            fn.argtypes = argtypes
+        return lib, path
+    raise OSError("libcbcore not found (tried " + ", ".join(tried) + ")")
+
+
+_MODE = os.environ.get("CBTORRENT_NATIVE", "auto").strip().lower()
+lib = None
+LIB_PATH = None
+LOAD_ERROR = None
+if _MODE not in ("0", "off", "false", "no"):
+    try:
+        lib, LIB_PATH = _load()
+    except OSError as error:
+        LOAD_ERROR = str(error)
+        if _MODE in ("1", "on", "require", "required"):
+            raise ImportError(f"CBTORRENT_NATIVE={_MODE} but the native core is unavailable: {error}") from error
+
+_enabled = lib is not None
+
+
+def active() -> bool:
+    """True when new connections, stores, and piece buffers use the native core."""
+    return _enabled
+
+
+@contextlib.contextmanager
+def disabled():
+    """Temporarily use the pure-Python path (tests and A/B measurements)."""
+    global _enabled
+    previous = _enabled
+    _enabled = False
+    try:
+        yield
+    finally:
+        _enabled = previous
+
+
+def status() -> dict:
+    return dict(
+        active=active(), library=str(LIB_PATH) if LIB_PATH else None, error=LOAD_ERROR,
+        sha1_accelerated=bool(lib.cb_sha1_accelerated()) if lib is not None else False,
+    )
+
+
+# ------------------------------------------------------------------ errors
+
+_STORE_ERRORS = {
+    -100_000: (OSError, "payload changed or is shorter than the torrent"),
+    -100_001: (OSError, "storage is closed"),
+    -100_002: (OSError, "write exceeded manifest bounds"),
+    -100_003: (ValueError, "payload must be a regular file"),
+    -100_004: (ValueError, "partial payload file must have no hard links"),
+}
+_CONN_ERRORS = {
+    -200_000: (ValueError, "oversized peer message"),
+    -200_001: (ValueError, "truncated piece message"),
+    -200_002: (ValueError, "unsolicited or incorrectly sized block"),
+    -200_003: (ConnectionResetError, "connection already closed"),
+    -200_004: (ValueError, "too many pieces in flight on one connection"),
+}
+
+
+def error_for(code: int, filename=None) -> Exception:
+    known = _STORE_ERRORS.get(code) or _CONN_ERRORS.get(code)
+    if known is not None:
+        kind, text = known
+        return kind(text)
+    number = -code
+    error = OSError(number, os.strerror(number))  # maps to ConnectionResetError etc.
+    if filename is not None:
+        error.filename = str(filename)
+    return error
+
+
+def _address(buffer):
+    """(argument, keepalive) for a bytes-like object passed by pointer."""
+    if type(buffer) is bytes:
+        return buffer, None
+    if isinstance(buffer, (bytearray, memoryview)) and len(buffer):
+        try:
+            view = (_c.c_char * len(buffer)).from_buffer(buffer)
+            return view, view
+        except (TypeError, ValueError, BufferError):
+            pass
+    data = bytes(buffer)
+    return data, None
+
+
+def sha1(data) -> bytes:
+    arg, _keep = _address(data)
+    out = _c.create_string_buffer(20)
+    lib.cb_sha1(arg, len(data), out)
+    return out.raw
+
+
+# ------------------------------------------------------------------- store
+
+class NativeStore:
+    """Hash-verified positional I/O over files Python already prepared."""
+
+    def __init__(self, root, rels, lengths, piece_length, hashes, *, writable, check_size,
+                 max_open=MAX_OPEN_FILES):
+        if not rels or len(rels) != len(lengths):
+            raise ValueError("store needs one length per file")
+        joined = b"".join(hashes)
+        encoded = [os.fsencode(rel) for rel in rels]
+        rel_array = (_c.c_char_p * len(encoded))(*encoded)
+        len_array = (_u64 * len(lengths))(*lengths)
+        err = _i32(0)
+        handle = lib.cb_store_open(os.fsencode(str(root)), len(encoded), rel_array, len_array,
+                                   piece_length, len(hashes), joined, int(writable),
+                                   int(check_size), max_open, _c.byref(err))
+        if not handle:
+            raise error_for(err.value, root)
+        self._h = handle
+        self.npieces = len(hashes)
+        self.piece_length = piece_length
+        self.total = sum(lengths)
+
+    def verify(self, index, data) -> bool:
+        arg, _keep = _address(data)
+        return lib.cb_store_verify(self._h, index, arg, len(data)) == 0
+
+    def verify_write(self, index, data) -> bool:
+        """True when written; False on a hash/size mismatch (nothing written)."""
+        arg, _keep = _address(data)
+        rc = lib.cb_store_verify_write(self._h, index, arg, len(data))
+        if rc < 0:
+            raise error_for(rc)
+        return rc == 0
+
+    def read(self, start, length) -> bytes:
+        out = _c.create_string_buffer(length)
+        rc = lib.cb_store_read(self._h, start, out, length)
+        if rc < 0:
+            raise error_for(rc)
+        return out.raw
+
+    def rehash(self, *, threads=None, stop_on_mismatch=False):
+        """(verified indices, lowest mismatching index or None)."""
+        if threads is None:
+            # Each worker holds one piece in memory; keep the total near 256 MiB.
+            threads = max(1, min(8, os.cpu_count() or 1, (256 << 20) // max(1, self.piece_length)))
+        out = (_c.c_uint8 * max(1, self.npieces))()
+        first_bad = _u32(NO_MISMATCH)
+        count = lib.cb_store_rehash(self._h, threads, out, int(stop_on_mismatch), _c.byref(first_bad))
+        if count < 0:
+            raise error_for(count)
+        verified = {i for i, ok in enumerate(bytes(out)[:self.npieces]) if ok}
+        bad = None if first_bad.value == NO_MISMATCH else first_bad.value
+        return verified, bad
+
+    @property
+    def handle(self):
+        return self._h
+
+    def close(self, *, sync=False):
+        handle, self._h = self._h, None
+        if handle:
+            rc = lib.cb_store_close(handle, int(sync))
+            lib.cb_store_free(handle)
+            if rc < 0:
+                raise error_for(rc)
+
+    def __del__(self):
+        handle = getattr(self, "_h", None)
+        if handle and lib is not None:
+            self._h = None
+            lib.cb_store_free(handle)
+
+
+# -------------------------------------------------------------- connection
+
+class NativeConnection:
+    """A TCP connection whose bytes live in the Zig core.
+
+    Implements the StreamReader/StreamWriter subset that Peer, MSE, and the
+    seed server use, plus the native piece pipeline used by Peer.
+    """
+
+    def __init__(self, loop, sock):
+        handle = lib.cb_conn_new(sock.fileno(), DEFAULT_FRAME_LIMIT)
+        if not handle:
+            raise MemoryError("cannot allocate native connection")
+        self._h = handle
+        self._loop = loop
+        self._sock = sock
+        self._fd = sock.fileno()
+        self._eof = False
+        self._exc = None
+        self._closing = False
+        self._finalized = False
+        self._reading = False
+        self._writing = False
+        self.write_paused = False
+        self._read_waiter = None
+        self._read_want = 1  # wake the reader only once this much is buffered
+        self._drain_waiter = None
+        self._closed_future = loop.create_future()
+        self._close_timer = None
+        try:
+            peername = sock.getpeername()
+        except OSError:
+            peername = None
+        try:
+            sockname = sock.getsockname()
+        except OSError:
+            sockname = None
+        self._extra = {"peername": peername, "sockname": sockname, "socket": sock}
+        self._events = (Event * MAX_EVENTS)()
+        self._event_view = memoryview(self._events).cast("B")
+        self._keys = (_u64 * 4096)()
+        self._start_reading()
+
+    # -- event-loop plumbing ------------------------------------------------
+
+    def _start_reading(self):
+        if not self._reading and not self._closing and not self._eof:
+            self._loop.add_reader(self._fd, self._on_readable)
+            self._reading = True
+
+    def _stop_reading(self):
+        if self._reading:
+            self._loop.remove_reader(self._fd)
+            self._reading = False
+
+    def _wake_reader(self):
+        waiter = self._read_waiter
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
+
+    def _wake_drain(self):
+        waiter = self._drain_waiter
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
+
+    def _on_readable(self):
+        result = lib.cb_conn_pump(self._h)
+        if result < 0:
+            self._abort(error_for(result))
+            return
+        if result & 1:
+            self._eof = True
+            self._stop_reading()
+        elif result & 2:
+            self._stop_reading()  # back-pressure until the parser catches up
+        if result & 1 or (result >> 2 and self._read_waiter is not None
+                          and lib.cb_conn_buffered(self._h) >= self._read_want):
+            self._wake_reader()
+        elif result & 2:
+            self._wake_reader()  # paused while full: let the consumer drain
+
+    def _maybe_resume_reading(self):
+        if (not self._reading and not self._eof and not self._closing
+                and lib.cb_conn_buffered(self._h) <= READ_LOW_WATER):
+            self._start_reading()
+
+    def _on_writable(self):
+        self._after_queue(lib.cb_conn_flush(self._h))
+
+    def _after_queue(self, queued):
+        """React to the queued-byte count (or error) returned by a write op."""
+        if queued < 0:
+            if queued != -200_003:
+                self._abort(error_for(queued))
+            return
+        if queued > 0:
+            if not self._writing and not self._finalized:
+                self._loop.add_writer(self._fd, self._on_writable)
+                self._writing = True
+            if queued > WRITE_HIGH_WATER:
+                self.write_paused = True
+        else:
+            if self._writing:
+                self._loop.remove_writer(self._fd)
+                self._writing = False
+            if self._closing:
+                self._finalize()
+        if self.write_paused and queued <= WRITE_LOW_WATER:
+            self.write_paused = False
+            self._wake_drain()
+
+    def _abort(self, exc):
+        if self._exc is None:
+            self._exc = exc
+        self._eof = True
+        self._closing = True
+        self._finalize()
+
+    def _finalize(self):
+        if self._finalized:
+            return
+        self._finalized = True
+        self._stop_reading()
+        if self._writing:
+            self._loop.remove_writer(self._fd)
+            self._writing = False
+        if self._close_timer is not None:
+            self._close_timer.cancel()
+            self._close_timer = None
+        lib.cb_conn_mark_closed(self._h)
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._eof = True
+        self.write_paused = False
+        self._wake_reader()
+        self._wake_drain()
+        if not self._closed_future.done():
+            self._closed_future.set_result(None)
+
+    async def _wait_data(self, want=1):
+        """Wait until `want` bytes are buffered (or EOF/error)."""
+        if self._eof or self._exc is not None:
+            return
+        self._start_reading()
+        waiter = self._loop.create_future()
+        self._read_waiter = waiter
+        self._read_want = max(1, want)
+        try:
+            await waiter
+        finally:
+            if self._read_waiter is waiter:
+                self._read_waiter = None
+                self._read_want = 1
+
+    # -- StreamReader subset ------------------------------------------------
+
+    @property
+    def buffered(self) -> int:
+        return lib.cb_conn_buffered(self._h)
+
+    def need(self) -> int:
+        """Bytes required before the next frame can be parsed."""
+        return lib.cb_conn_need(self._h)
+
+    def take(self, n: int) -> bytes:
+        if n <= 0:
+            return b""
+        data = _c.string_at(lib.cb_conn_rptr(self._h), n)
+        lib.cb_conn_consume(self._h, n)
+        if not self._reading:
+            self._maybe_resume_reading()
+        return data
+
+    def frame_len(self) -> int:
+        """Payload length of the next complete frame, or -1 when incomplete."""
+        size = lib.cb_conn_frame_len(self._h)
+        if size < -1:
+            raise error_for(size)
+        return size
+
+    def take_frame(self, size: int) -> bytes:
+        """Consume one complete frame and return its body (without the length)."""
+        data = _c.string_at(lib.cb_conn_rptr(self._h) + 4, size) if size else b""
+        lib.cb_conn_consume(self._h, 4 + size)
+        if not self._reading:
+            self._maybe_resume_reading()
+        return data
+
+    def consumed(self):
+        if not self._reading:
+            self._maybe_resume_reading()
+
+    async def read(self, n: int = -1) -> bytes:
+        while not self.buffered:
+            if self._exc is not None:
+                raise self._exc
+            if self._eof:
+                return b""
+            await self._wait_data()
+        avail = self.buffered
+        return self.take(avail if n < 0 or n >= avail else n)
+
+    async def readexactly(self, n: int) -> bytes:
+        if n < 0:
+            raise ValueError("readexactly size must be non-negative")
+        while self.buffered < n:
+            if self._exc is not None and not self.buffered:
+                raise self._exc
+            if self._eof:
+                raise asyncio.IncompleteReadError(self.take(self.buffered), n)
+            await self._wait_data(n)
+        return self.take(n)
+
+    def at_eof(self) -> bool:
+        return self._eof and not self.buffered
+
+    # -- StreamWriter subset ------------------------------------------------
+
+    def write(self, data) -> None:
+        if self._exc is not None:
+            raise self._exc
+        if self._closing:
+            raise ConnectionResetError("connection already closed")
+        arg, _keep = _address(data)
+        queued = lib.cb_conn_write(self._h, arg, len(data))
+        self._after_queue(queued)
+        if queued < 0:
+            raise self._exc or error_for(queued)
+
+    def kick(self):
+        """Flush bytes queued by append-only native operations."""
+        if not self._finalized:
+            self._after_queue(lib.cb_conn_flush(self._h))
+        if self._exc is not None:
+            raise self._exc
+
+    async def drain(self) -> None:
+        if self._exc is not None:
+            raise self._exc
+        if self._closing:
+            raise ConnectionResetError("connection already closed")
+        while self.write_paused:
+            waiter = self._loop.create_future()
+            self._drain_waiter = waiter
+            try:
+                await waiter
+            finally:
+                if self._drain_waiter is waiter:
+                    self._drain_waiter = None
+            if self._exc is not None:
+                raise self._exc
+            if self._closing and self.write_paused:
+                raise ConnectionResetError("connection already closed")
+
+    def close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self._stop_reading()
+        self._eof = True  # no further reads; wake anyone waiting for data
+        self._wake_reader()
+        queued = lib.cb_conn_flush(self._h) if not self._finalized else 0
+        if queued > 0:
+            # Like asyncio transports, flush what is queued before closing.
+            self._after_queue(queued)
+            self._close_timer = self._loop.call_later(5.0, self._finalize)
+        else:
+            self._finalize()
+
+    async def wait_closed(self) -> None:
+        await asyncio.shield(self._closed_future)
+
+    def is_closing(self) -> bool:
+        return self._closing or self._exc is not None
+
+    def get_extra_info(self, name, default=None):
+        value = self._extra.get(name)
+        return default if value is None else value
+
+    # -- native piece pipeline ---------------------------------------------
+
+    def set_frame_limit(self, limit: int):
+        lib.cb_conn_set_frame_limit(self._h, limit)
+
+    def send_block(self, store, index, offset, length, start):
+        if self._exc is not None:
+            raise self._exc
+        if self._closing:
+            raise ConnectionResetError("connection already closed")
+        queued = lib.cb_conn_send_block(self._h, store.handle, index, offset, length, start)
+        if queued in _STORE_ERRORS:
+            raise error_for(queued)
+        self._after_queue(queued)
+        if queued < 0:
+            raise self._exc or error_for(queued)
+        return 13 + length
+
+    def cancel(self, index, offset) -> int:
+        n = lib.cb_conn_cancel(self._h, index, offset)
+        if n > 0:
+            self.kick()
+        return max(0, n)
+
+    def _cancel_result(self, r):
+        if r < 0:
+            raise error_for(r)
+        return r >> 16, r & 0xFFFF
+
+    def cancel_piece(self, index):
+        return self._cancel_result(lib.cb_conn_cancel_piece(self._h, index))
+
+    def cancel_all(self):
+        return self._cancel_result(lib.cb_conn_cancel_all(self._h))
+
+    def refill(self, limit, choked, now, telemetry):
+        r = lib.cb_conn_refill(self._h, limit, int(choked), now, int(telemetry))
+        if r < 0:
+            raise self._exc or error_for(r)
+        return r >> 8, r & 0xFF
+
+    def drain_pieces(self, budget):
+        """(events, status, consumed_bytes); events are (index, offset, length, flags, sent)."""
+        r = lib.cb_conn_drain(self._h, budget, self._events, MAX_EVENTS)
+        if r < 0:
+            raise error_for(r)
+        n = r & 0xFFFF
+        events = list(_EVENT.iter_unpack(self._event_view[:n * _EVENT.size])) if n else ()
+        self.consumed()
+        return events, (r >> 16) & 0xFF, r >> 24
+
+    def slot_add(self, index, buffer, steal):
+        slot = lib.cb_conn_slot_add(self._h, index, buffer.state_address, int(steal))
+        if slot < 0:
+            raise error_for(slot)
+        return slot
+
+    def slot_remove(self, slot):
+        lib.cb_conn_slot_remove(self._h, slot)
+
+    def slot_clear_all(self):
+        lib.cb_conn_slot_clear_all(self._h)
+
+    def slot_pos(self, slot):
+        return lib.cb_conn_slot_pos(self._h, slot)
+
+    def slot_set_pos(self, slot, pos):
+        lib.cb_conn_slot_set_pos(self._h, slot, pos)
+
+    def slot_set_allowed(self, slot, allowed):
+        lib.cb_conn_slot_set_allowed(self._h, slot, int(allowed))
+
+    def pending_len(self):
+        return lib.cb_conn_pending_len(self._h)
+
+    def pending_count_for(self, index):
+        return lib.cb_conn_pending_count_for(self._h, index)
+
+    def pending_keys(self):
+        n = lib.cb_conn_pending_keys(self._h, self._keys, len(self._keys))
+        return [(k >> 32, k & 0xFFFF_FFFF) for k in self._keys[:n]]
+
+    def __del__(self):
+        handle = getattr(self, "_h", None)
+        if handle and lib is not None:
+            self._h = None
+            if not getattr(self, "_finalized", True):
+                try:
+                    self._sock.close()
+                except Exception:
+                    pass
+            lib.cb_conn_free(handle)
+
+
+class NativePending:
+    """The `Peer.pending` mapping, stored in the native request table."""
+    __slots__ = ("_h", "_conn")
+
+    def __init__(self, conn: NativeConnection):
+        self._conn = conn
+        self._h = conn._h
+
+    def __len__(self):
+        return lib.cb_conn_pending_len(self._h)
+
+    def __bool__(self):
+        return lib.cb_conn_pending_len(self._h) > 0
+
+    def get(self, key, default=None):
+        index, offset = key
+        if not (0 <= index <= 0xFFFF_FFFF and 0 <= offset <= 0xFFFF_FFFF):
+            return default
+        value = lib.cb_conn_pending_get(self._h, index, offset)
+        return default if value < 0 else value
+
+    def __getitem__(self, key):
+        value = self.get(key)
+        if value is None:
+            raise KeyError(key)
+        return value
+
+    def __contains__(self, key):
+        return self.get(key) is not None
+
+    def __setitem__(self, key, length):
+        index, offset = key
+        if lib.cb_conn_pending_put(self._h, index, offset, length, math.nan) < 0:
+            raise MemoryError("cannot record pending request")
+
+    def __delitem__(self, key):
+        index, offset = key
+        if not lib.cb_conn_pending_del(self._h, index, offset):
+            raise KeyError(key)
+
+    def pop(self, key, default=None):
+        value = self.get(key)
+        if value is None:
+            return default
+        del self[key]
+        return value
+
+    def __iter__(self):
+        return iter(self._conn.pending_keys())
+
+    def keys(self):
+        return self._conn.pending_keys()
+
+    def clear(self):
+        lib.cb_conn_pending_clear(self._h)
+
+
+async def open_connection(host, port):
+    """Connect like asyncio.open_connection, returning (conn, conn)."""
+    loop = asyncio.get_running_loop()
+    infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+    if not infos:
+        raise OSError(f"getaddrinfo({host!r}) returned no addresses")
+    last = None
+    for family, kind, proto, _, address in infos:
+        sock = socket.socket(family, kind, proto)
+        try:
+            sock.setblocking(False)
+            await loop.sock_connect(sock, address)
+        except OSError as error:
+            sock.close()
+            last = error
+            continue
+        except BaseException:
+            sock.close()
+            raise
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        try:
+            conn = NativeConnection(loop, sock)
+        except BaseException:
+            sock.close()
+            raise
+        return conn, conn
+    raise last
+
+
+class NativeServer:
+    """A listening socket whose accepted connections are NativeConnections."""
+
+    def __init__(self, loop, sock, callback):
+        self._loop, self._sock, self._callback = loop, sock, callback
+        self.sockets = (sock,)
+        self._open = True
+        loop.add_reader(sock.fileno(), self._on_accept)
+
+    def _on_accept(self):
+        for _ in range(64):
+            try:
+                client, _address_ = self._sock.accept()
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                return  # e.g. EMFILE: retry on the next readiness
+            try:
+                client.setblocking(False)
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                conn = NativeConnection(self._loop, client)
+            except BaseException:
+                client.close()
+                raise
+            try:
+                self._callback(conn, conn)
+            except Exception as error:  # mirror asyncio: log, drop the client
+                conn.close()
+                self._loop.call_exception_handler(dict(
+                    message="native server connection callback failed", exception=error))
+
+    def close(self):
+        if self._open:
+            self._open = False
+            self._loop.remove_reader(self._sock.fileno())
+            self._sock.close()
+
+    async def wait_closed(self):
+        return None
+
+
+async def start_server(callback, host, port):
+    loop = asyncio.get_running_loop()
+    infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+    if not infos:
+        raise OSError(f"cannot resolve listen address {host!r}")
+    family, kind, proto, _, address = infos[0]
+    sock = socket.socket(family, kind, proto)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if family == socket.AF_INET6:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        sock.bind(address)
+        sock.listen(128)
+        sock.setblocking(False)
+    except BaseException:
+        sock.close()
+        raise
+    return NativeServer(loop, sock, callback)
+
+
+# ------------------------------------------------------------------- build
+
+def build(optimize="ReleaseFast", zig=None) -> Path:
+    """Build libcbcore with Zig and copy it into cbtorrent/_native/."""
+    zig = zig or os.environ.get("ZIG") or shutil.which("zig")
+    if not zig:
+        raise SystemExit("zig not found; put Zig 0.15 on PATH or set ZIG=/path/to/zig")
+    root = _PACKAGE_DIR.parent
+    if not (root / "build.zig").is_file():
+        raise SystemExit(f"build.zig not found next to the package ({root})")
+    subprocess.run([zig, "build", f"-Doptimize={optimize}"], cwd=root, check=True)
+    built = next((root / "zig-out" / "lib" / n for n in _LIB_NAMES
+                  if (root / "zig-out" / "lib" / n).is_file()), None)
+    if built is None:
+        raise SystemExit("zig build finished but libcbcore was not produced")
+    target_dir = _PACKAGE_DIR / "_native"
+    target_dir.mkdir(exist_ok=True)
+    target = target_dir / built.name
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    shutil.copyfile(built, tmp)
+    os.replace(tmp, target)
+    return target
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["build"]:
+        optimize = argv[1] if len(argv) > 1 else "ReleaseFast"
+        print(build(optimize))
+        return 0
+    for key, value in status().items():
+        print(f"{key}: {value}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

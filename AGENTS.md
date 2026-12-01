@@ -8,6 +8,8 @@ protocol correctness and useful measurements before optimizing a policy.
 
 - Python 3.11+; the runtime and tests use the standard library.
 - Run `python -m unittest discover -s tests -v` from the repository root.
+- Optional native core: `python -m cbtorrent.native build` (Zig 0.15), then
+  `zig build test` and the suite with `CBTORRENT_NATIVE=require` and `=off`.
 - Run `python -m cbtorrent benchmark --trials 3 --report benchmarks/my-run.json`
   for a paired local TCP comparison. Reports are exclusive writes: use a new name.
 - Keep tests local and deterministic. Public torrents are not CI fixtures.
@@ -32,6 +34,11 @@ protocol correctness and useful measurements before optimizing a policy.
   (`FlowNetPolicy` / `NeuralPolicy`), the default and sole peer policy. Do not
   train with benchmark ground truth or future peer behavior.
 - `metrics.py` / `benchmark.py`: measurement definitions and paired experiments.
+- `native.py` + `native/src/*.zig` (`build.zig`): optional Zig data plane (sockets,
+  framing, request table, block assembly, SHA-1, positional disk I/O). It moves
+  bytes only; scheduling and every policy call stay in Python. Keep the pure-Python
+  path working, bump `ABI_VERSION` in both `root.zig` and `native.py` on any
+  signature or struct change, and test both modes (`CBTORRENT_NATIVE=off|require`).
 
 Keep PRs focused, fetch before starting a branch, and preserve other agents'
 work. Document changed measurement definitions in README. A benchmark win in a

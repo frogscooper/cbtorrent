@@ -46,6 +46,68 @@ python -m pip install -e .
 cbtorrent --help
 ```
 
+Optional native data plane (needs [Zig 0.15](https://ziglang.org/download/); Linux
+and other POSIX systems):
+
+```bash
+python -m cbtorrent.native build   # zig build -Doptimize=ReleaseFast, copied into cbtorrent/_native/
+python -m cbtorrent.native         # shows whether it loaded and whether SHA-NI is in use
+```
+
+## Native core (Zig)
+
+The byte-moving core can run in Zig (`native/src/`, loaded by `cbtorrent/native.py`
+through `ctypes`). Python keeps every decision: piece picking, claims, stealing,
+endgame, choking, and every FlowNet call. The ML policy code is unchanged and sees
+the same calls with the same arguments, including the per-block in-flight count.
+
+| Native (Zig) | Python |
+| --- | --- |
+| Non-blocking TCP reads and writes, BEP 3 framing, bounded buffers and back-pressure | Handshakes, extension/PEX/control messages, MSE/PE, uTP |
+| Outstanding-request table, REQUEST batching, PIECE validation and assembly, CANCELs | Which pieces to claim, when to stop, abandon, or race (client.py + policy) |
+| SHA-1 (SHA-NI when the CPU has it), verify-and-write, multi-threaded resume rehash | Creating, checking, and publishing files; the verified set |
+| Upload blocks read from disk straight into the socket buffer | Choking, request queues, rate limits |
+
+Without the library, or with `CBTORRENT_NATIVE=off`, the pure-Python path runs as
+before. `CBTORRENT_NATIVE=require` fails at import if the library is missing or
+stale (it checks an ABI version); `CBTORRENT_NATIVE_LIB` points at a specific
+build. MSE-encrypted and uTP connections always use the Python transport.
+
+Safety rules match the Python path: nothing is written before its SHA-1 matches;
+files below the storage root are opened component by component with `O_NOFOLLOW`
+(a directory swapped for a symlink fails the write); partial files must be regular
+with one link; frames are size-checked before buffering; and a PIECE that was not
+requested, or has the wrong length, is a protocol error.
+
+Measured with `benchmarks/run_native_throughput.py` (unthrottled loopback, 512 MiB,
+4 seeders in a separate process, 5 trials per mode, 0 failures,
+[report](benchmarks/native-throughput-20261130.json)):
+
+| Piece size | Python MiB/s | Native MiB/s | Downloader CPU (s) Python → native | Resume rehash (s) |
+| --- | --- | --- | --- | --- |
+| 64 KiB | 84 | 102 | 7.03 → 5.87 | 0.34 → 0.05 |
+| 256 KiB | 177 | 241 | 3.54 → 2.74 | 0.31 → 0.05 |
+| 1 MiB | 228 | 251 | 2.84 → 2.59 | 0.32 → 0.06 |
+
+Protocol overhead and wasted bytes were identical in both modes. The rate-limited
+`benchmark` suite shows no difference in completion time, CPU, or bytes
+([native](benchmarks/native-core-baseline-20261130.json),
+[python](benchmarks/python-core-baseline-20261130.json)): those scenarios are bound
+by injected link rates, not CPU. These are localhost results; on public swarms the
+network is usually the bottleneck, so expect lower CPU and faster resume rather
+than faster downloads. What remains per block is the Python stream loop and the
+policy's own telemetry work.
+
+Measurement notes: benchmark reports now include `native_core` (whether the Zig
+core and SHA-NI were active), and `code_sha256` also covers `native.py` and
+`storage.py`. When the last owner of a partly downloaded piece leaves (abandoned,
+evicted, or failed), its buffer is now parked and resumed by the next claim
+instead of discarded. A resumed buffer is treated as mixed-source (`raced`):
+its bytes count toward `endgame_verified_bytes`, it is never a single-peer rate
+sample for the policy, and a hash failure retries it without endgame. Before this,
+a slow owner abandoned after another peer had stolen most of its piece could make
+the download restart that piece indefinitely.
+
 ### Desktop GUI
 
 Stdlib tkinter only. Idle window when argv is empty. `gui` remains an explicit alias.
@@ -651,7 +713,7 @@ for the full flag list.
 
 ## Limits
 
-Not present: v2 torrents, PCP and IPv6 port mapping, IPv6 DHT, and UDP hole-punching beyond standard BEP 29 uTP. Outbound connections participate in bounded Tit-for-Tat reciprocity (`ChokeController`: up to 4 upload slots, 3 ranked by recent verified download bytes plus 1 rotating optimistic slot, serving only hash-verified pieces and advertising `HAVE` only to peers missing that piece), alongside the incoming upload listener. CLI `download` and `seed` default to `--encryption auto` (plaintext first with automatic MSE/PE fallback) and `--transport auto` (TCP first with automatic BEP 29 uTP fallback), while Python APIs (`download()`, `SeedServer`) default to `encryption="off"` and `transport="tcp"` for deterministic tests. Peer recovery is bounded within one run; bans do not persist across restarts, while `--policy neural` optionally loads/saves non-identifying aggregate link priors (`--network-priors`, zero IPs/info-hashes/filenames) and applies cross-peer bufferbloat control (`congestion_scale`). Piece SHA-1 verification and disk writes run on a single serialized background I/O worker off the event loop. Publication uses an exclusive hard link in the same directory when the filesystem supports it; otherwise the completed `.part` file remains. Local fixtures and basic qBittorrent TCP transfers are validated; public-swarm interoperability remains open work.
+Not present: v2 torrents, PCP and IPv6 port mapping, IPv6 DHT, and UDP hole-punching beyond standard BEP 29 uTP. Outbound connections participate in bounded Tit-for-Tat reciprocity (`ChokeController`: up to 4 upload slots, 3 ranked by recent verified download bytes plus 1 rotating optimistic slot, serving only hash-verified pieces and advertising `HAVE` only to peers missing that piece), alongside the incoming upload listener. CLI `download` and `seed` default to `--encryption auto` (plaintext first with automatic MSE/PE fallback) and `--transport auto` (TCP first with automatic BEP 29 uTP fallback), while Python APIs (`download()`, `SeedServer`) default to `encryption="off"` and `transport="tcp"` for deterministic tests. Peer recovery is bounded within one run; bans do not persist across restarts, while `--policy neural` optionally loads/saves non-identifying aggregate link priors (`--network-priors`, zero IPs/info-hashes/filenames) and applies cross-peer bufferbloat control (`congestion_scale`). Piece SHA-1 verification and disk writes run on a single serialized background I/O worker off the event loop (with the native core: one GIL-free verify-and-write call on a two-thread pool, and multi-threaded resume rehashing). Publication uses an exclusive hard link in the same directory when the filesystem supports it; otherwise the completed `.part` file remains. Local fixtures and basic qBittorrent TCP transfers are validated; public-swarm interoperability remains open work.
 
 CLI and GUI runs persist confirmed public IPv4 DHT routing contacts in
 `~/.cbtorrent/dht_nodes.json` (at most 128 global contacts, 24-hour TTL,
@@ -666,7 +728,9 @@ DHT `PORT` exchange are not implemented.
 See [AGENTS.md](AGENTS.md) for architecture notes and shared-agent working rules.
 Short technical explanations and learning exercises live in [PR notes](docs/PR_NOTES.md); release history is in the [changelog](CHANGELOG.md).
 CI runs the unit suite and the installed CLI on Windows and Linux (Python 3.11 and 3.13).
-An additional Linux job checks local qBittorrent interoperability.
+An additional Linux job checks local qBittorrent interoperability. A `native-core` job
+builds the Zig library, runs `zig build test`, and runs the full suite and qBittorrent
+interoperability with `CBTORRENT_NATIVE=require`.
 
 Protocol references: [BEP 3](https://www.bittorrent.org/beps/bep_0003.html),
 [BEP 23](https://www.bittorrent.org/beps/bep_0023.html),

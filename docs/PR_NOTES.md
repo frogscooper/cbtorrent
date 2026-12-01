@@ -659,3 +659,25 @@ cannot start. The 16px and 32px rasters drop the black peer dots on purpose.
 **Try yourself:** Move `icon-256.png` aside and open the GUI. The window should
 still appear. Put the file back afterward. GitHub has no social-preview API:
 upload `cbtorrent/assets/social.png` under Settings → Social preview.
+
+## [#28 — Native data plane in Zig](https://github.com/frogscooper/cbtorrent/pull/28)
+
+**What changed:** Plain TCP connections, piece assembly, SHA-1, and disk I/O can
+run in a Zig library (`libcbcore`). Python still decides everything, and FlowNet
+is untouched. Without the library, the old Python path runs.
+
+**How it works:** `NativeConnection` hands a socket to Zig. On each refill, Zig
+queues REQUESTs from the connection's "hand" of claimed pieces. On each read, it
+checks every PIECE against its request table and copies the block into a
+`NativePieceBuffer`, whose bitmaps Python can also read. `_download_stream_native()`
+replays each block to the policy callbacks with the same arguments as before.
+
+**Rule:** Zig only moves bytes. Verified pieces still go through `Storage`, which
+writes nothing until the SHA-1 matches.
+
+**Read first:** `_download_stream_native()` in `cbtorrent/wire.py`, then
+`Conn.refill`/`Conn.drain` in `native/src/conn.zig`, then `tests/test_native.py`.
+
+**Try yourself:** Build with `python -m cbtorrent.native build`, then run
+`benchmarks/run_native_throughput.py --piece-kib 64` with a new report name.
+Set `CBTORRENT_NATIVE=off` and compare.

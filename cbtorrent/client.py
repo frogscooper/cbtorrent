@@ -25,6 +25,9 @@ from .webseed import WebSeedClient, WebSeedError
 from .wire import Peer, PieceBuffer, iter_mask_indices, message, open_fast_connection
 
 
+MAX_PARKED_PIECES = 64
+
+
 class DownloadError(Exception):
     def __init__(self, message, report):
         super().__init__(message)
@@ -145,11 +148,38 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         nonlocal remaining_mask, claimed_mask
         remaining.discard(index)
         claimed.discard(index)
+        parked.pop(index, None)
         bit = ~(1 << index)
         remaining_mask &= bit
         claimed_mask &= bit
     retry_at, failures = {}, {}
     pieces, isolated, endgame_pending = {}, set(), set()
+    # Partial assemblies whose last owner left (abandoned, evicted, or failed
+    # after another peer stole blocks into them). The next claim resumes them
+    # instead of discarding verified-later bytes; without this, an abandoned
+    # owner of a stolen piece could make the download restart it indefinitely.
+    parked = {}
+
+    def park(index, work):
+        if work.invalid or not work.received_bytes or index not in remaining or MAX_PARKED_PIECES <= 0:
+            return
+        while len(parked) >= MAX_PARKED_PIECES:
+            parked.pop(next(iter(parked)))
+        parked[index] = work
+
+    def new_or_parked(index):
+        """A fresh PieceBuffer, or a parked partial one marked mixed-source.
+
+        A resumed buffer holds bytes from earlier owners, so it is `raced`:
+        a hash failure is handled as a mixed-source piece and its completion is
+        never a single-peer service sample for the policy.
+        """
+        work = parked.pop(index, None)
+        if work is None:
+            return PieceBuffer(torrent.piece_size(index))
+        work.in_flight.clear()
+        work.raced = True
+        return work
     committing = set()
     stalled_tasks = set()
     evicted_tasks = set()
@@ -555,7 +585,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 mark_claimed(index)
                 work = pieces.get(index)
                 if work is None:
-                    work = pieces[index] = PieceBuffer(torrent.piece_size(index))
+                    work = pieces[index] = new_or_parked(index)
                 work.owners.add(address)
                 if duplicate is not None:
                     work.raced = True
@@ -633,7 +663,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 work.owners.discard(address)
                 if not work.owners:
                     unmark_claimed(index)
-                    pieces.pop(index, None)
+                    if pieces.pop(index, None) is work:
+                        park(index, work)
             if duplicate is not None:
                 endgame_pending.discard(duplicate)
             if peer is not None and (interrupted or (work is not None and work.raced)):
@@ -767,7 +798,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             work.owners.discard(address)
             if not work.owners:
                 unmark_claimed(index)
-                pieces.pop(index, None)
+                if pieces.pop(index, None) is work:
+                    park(index, work)
 
         try:
             async with asyncio.timeout(piece_timeout) as deadline:
@@ -806,12 +838,12 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         abundant = bool(hasattr(policy, "prefer_abundant") and policy.prefer_abundant(address, ctx))
                         index = pick_piece(useful_mask, abundant=abundant)
                         mark_claimed(index)
-                        work = pieces[index] = PieceBuffer(torrent.piece_size(index))
+                        work = pieces[index] = new_or_parked(index)
                         work.owners.add(address)
                         owned[index] = work
                         claims[0] += 1
                         if state.index < 0 or state.index not in owned:
-                            state.index, state.size, state.received = index, torrent.piece_size(index), 0
+                            state.index, state.size, state.received = index, torrent.piece_size(index), work.received_bytes
                         schedule_changed.set()
                         return index, work
                     # No unclaimed piece available for this peer: co-download unrequested

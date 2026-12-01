@@ -5,6 +5,11 @@ into `<output>.part` and publish via hard link + unlink; multi-file torrents
 write verified pieces directly into sparse files inside `<output>.part/` using a
 bounded LRU FD cache and publish atomically in O(1) via `os.rename` with zero
 extra disk space or copy pass.
+
+When the Zig core is built (native.py), Python still creates, checks, and
+publishes the files; the native store then performs SHA-1 verification and
+positional reads/writes without the GIL, and resume rehashes pieces on several
+threads. The verified set is only updated after a native verify-and-write.
 """
 import asyncio
 from bisect import bisect_right
@@ -16,6 +21,7 @@ from pathlib import Path
 import stat
 import threading
 
+from . import native
 from .filepaths import reject_symlinks
 
 MAX_OPEN_FILES = 64
@@ -35,6 +41,7 @@ class Storage:
         self._io_lock = threading.Lock()
         self._executor = None
         self._hash_executor = None
+        self.native_store = None
 
         reject_symlinks(self.output)
         reject_symlinks(self.part)
@@ -58,6 +65,14 @@ class Storage:
             if not stat.S_ISREG(saved.st_mode) or saved.st_nlink != 1:
                 raise ValueError("partial payload must be a regular file with no hard links")
         self.stream = self.part.open("r+b" if resume and self.part.exists() else "x+b", buffering=0)
+        if native.active():
+            # Size first, then hash: bytes past the old end read as zeros and fail
+            # verification unless the torrent's piece really is all zeros.
+            self.stream.truncate(self.torrent.length)
+            self.stream.close()
+            self.stream = None
+            self._open_native([self.part.name], [self.torrent.length], self.part.parent, resume)
+            return
         if resume:
             for index, expected in enumerate(self.torrent.hashes):
                 self.stream.seek(index * self.torrent.piece_length)
@@ -103,6 +118,10 @@ class Storage:
                     if file.length:
                         fh.truncate(file.length)
 
+        if native.active():
+            self._open_native(["/".join(f.path) for f in self.torrent.files],
+                              [f.length for f in self.torrent.files], self.part, resume)
+            return
         if resume:
             with self._io_lock:
                 for index, expected in enumerate(self.torrent.hashes):
@@ -110,6 +129,16 @@ class Storage:
                     data = self._read_at_locked(index * self.torrent.piece_length, size)
                     if len(data) == size and sha1(data).digest() == expected:
                         self.verified.add(index)
+
+    def _open_native(self, rels, lengths, root, resume):
+        root = Path(os.path.abspath(root))
+        reject_symlinks(root)
+        self.native_store = native.NativeStore(
+            root, rels, lengths, self.torrent.piece_length, self.torrent.hashes,
+            writable=True, check_size=False, max_open=MAX_OPEN_FILES)
+        if resume:
+            verified, _ = self.native_store.rehash()
+            self.verified.update(verified)
 
     def _pool(self):
         if self._executor is None:
@@ -122,6 +151,10 @@ class Storage:
         return self._hash_executor
 
     def _verify_hash(self, index, data):
+        if self.native_store is not None:
+            if not self.native_store.verify(index, data):
+                raise ValueError("cannot commit an unverified piece")
+            return
         if len(data) != self.torrent.piece_size(index) or sha1(data).digest() != self.torrent.hashes[index]:
             raise ValueError("cannot commit an unverified piece")
 
@@ -214,14 +247,29 @@ class Storage:
             index += 1
         return bytes(out)
 
+    def _native_write(self, index, data):
+        store = self.native_store
+        if store is None:
+            raise OSError("storage is closed")
+        if not store.verify_write(index, data):
+            raise ValueError("cannot commit an unverified piece")
+        self.verified.add(index)
+
     def write(self, index, data):
+        if self.native_store is not None:
+            return self._native_write(index, data)
         # Run SHA-1 outside the I/O lock so hashing never blocks concurrent reads.
         self._verify_hash(index, data)
         self._write_verified(index, data)
 
     async def write_async(self, index, data):
-        """Hash on a parallel GIL-releasing SHA-1 pool, then write on a serialized I/O thread."""
+        """Hash on a parallel GIL-releasing SHA-1 pool, then write on a serialized I/O thread.
+
+        Natively, one GIL-free call verifies and writes on the hash pool.
+        """
         loop = asyncio.get_running_loop()
+        if self.native_store is not None:
+            return await loop.run_in_executor(self._hash_pool(), self._native_write, index, data)
         await loop.run_in_executor(self._hash_pool(), self._verify_hash, index, data)
         return await loop.run_in_executor(self._pool(), self._write_verified, index, data)
 
@@ -230,6 +278,9 @@ class Storage:
             raise ValueError("invalid or unavailable block")
         if offset + length > self.torrent.piece_size(index):
             raise ValueError("block crosses piece boundary")
+        store = self.native_store
+        if store is not None:
+            return store.read(index * self.torrent.piece_length + offset, length)
         with self._io_lock:
             data = self._read_at_locked(index * self.torrent.piece_length + offset, length)
         if len(data) != length:
@@ -239,6 +290,9 @@ class Storage:
     def _close_stream(self):
         with self._io_lock:
             self._closed = True
+            store, self.native_store = self.native_store, None
+            if store is not None:
+                store.close(sync=False)
             if self.stream is not None:
                 self.stream.close()
                 self.stream = None
@@ -250,6 +304,11 @@ class Storage:
                     pass
 
     def _fsync_and_close_locked(self):
+        if self.native_store is not None:
+            store, self.native_store = self.native_store, None
+            store.close(sync=True)
+            self._closed = True
+            return
         if not self.torrent.multi_file:
             if self.stream is not None:
                 self.stream.flush()
