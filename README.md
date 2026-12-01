@@ -233,8 +233,8 @@ python -m cbtorrent "magnet:?xt=urn:btih:INFO_HASH" --output downloads/result
 Replace `INFO_HASH` with a 40-character hex or 32-character base32 v1 hash.
 Repeated `tr` tracker URLs and `x.pe=HOST:PORT` peers are supported; percent-encode
 tracker URLs containing query parameters. `--peer` also works. Discovery uses
-trackers and IPv4 DHT by default; `--no-trackers` and `--no-dht` disable them in
-both stages. At least one discovered peer must support BEP 9 metadata exchange.
+trackers and DHT by default (the metadata stage uses the IPv4 DHT only);
+`--no-trackers` and `--no-dht` disable them in both stages. At least one discovered peer must support BEP 9 metadata exchange.
 
 The UI shows **Finding peers and fetching metadata** before payload progress.
 BEP 10 negotiates each peer's extension ID; BEP 9 fetches 16 KiB metadata blocks.
@@ -343,7 +343,7 @@ done; keep seeding with `seed` if you want to stay available.
 
 ### DHT discovery
 
-The CLI and desktop GUI enable IPv4 DHT for public torrents. It discovers peers
+The CLI and desktop GUI enable DHT for public torrents, over IPv4 and IPv6. It discovers peers
 by info hash and announces the verified-piece listener's **TCP** port, using
 [BEP 5](https://www.bittorrent.org/beps/bep_0005.html) `get_peers` and
 `announce_peer`. Trackers and explicit peers remain available when DHT fails.
@@ -371,8 +371,15 @@ no usable peers waits for the initial lookup, bounded by the smaller of `--timeo
 and 15 seconds, then reports failure if none are usable. Existing transfers do not
 wait for DHT. The node uses an ephemeral UDP port on `--listen-host`; announcements
 use the separately bound TCP port. Both sockets close on completion or cancellation.
-An IPv6-only listening address leaves IPv4 DHT unavailable; explicit IPv6 peers and
-trackers still work. There is no automatic NAT mapping.
+The default wildcard `--listen-host` runs two nodes: an IPv4 node (BEP 5) and an
+IPv6 node ([BEP 32](https://www.bittorrent.org/beps/bep_0032.html)), each with its
+own UDP socket, routing table, and lookup loop; the IPv6 node exchanges `nodes6`
+contacts and 18-byte peer values and never mixes in IPv4 contacts. A specific
+listen address runs only its own family's node. A family that cannot start (no
+IPv6 on the host) records a setup error in `dht_errors` (prefixed `ipv6`) and the
+other continues. The IPv6 node announces the local TCP port, since a NAT port
+mapping only changes the IPv4 port. `--no-ipv6` turns IPv6 off everywhere (see
+[IPv6](#ipv6)).
 
 Replies must match both the transaction and source endpoint. Announces require a
 secret, expiring token bound to the source IP and info hash. Sent packets are capped
@@ -716,6 +723,35 @@ size and failure counts before the medians. First results:
 The report then also has `paired_cpu_vs_baseline`, and each summary row has
 `median_cpu_seconds` and `transport_totals`.
 
+### IPv6
+
+With the default wildcard `--listen-host` (`0.0.0.0` or `::`), cbtorrent is
+dual-stack:
+
+- the upload listener accepts on IPv4 and IPv6 at the same port;
+- DHT runs an IPv4 and an IPv6 node (BEP 32, above);
+- a tracker named by host name is announced to over IPv4 and IPv6 in parallel
+  (BEP 7), since a tracker registers each announce's source address. Results
+  are merged; once one family answers, the other gets 2 s more. A UDP announce
+  over IPv6 is answered with 18-byte peers (BEP 15). An IP-literal tracker URL is
+  announced to once, over its own family;
+- IPv6 peers from trackers, DHT, and PEX are dialed like IPv4 ones. With the
+  native core, IPv6 connections use the same Zig data plane.
+
+IPv6 usually has no NAT, so peers can reach the listener without port mapping,
+but a host firewall still has to admit them. uTP, port mapping, and the magnet
+metadata stage's DHT remain IPv4-only. `--no-ipv6` (Python: `ipv6=False`) keeps
+everything on IPv4 and drops discovered IPv6 peers; explicit `--peer` entries are
+kept. `family_stats` in download reports splits outbound connections and wire
+bytes by family (`ipv4`, `ipv6`, `name` for host names) and counts `candidates`,
+the known peer addresses per family. `run_live.py --arm dual= --arm ipv4=--no-ipv6`
+pairs dual-stack against IPv4-only on live swarms.
+
+Measurement change: with IPv6 on, `dht_requests`, `dht_failures`, and `dht_peers`
+sum both DHT nodes, and `tracker_response_bytes` sums both families' announces
+(`tracker_requests` still counts one per announce), so these counters are not
+comparable with IPv4-only reports from before this change.
+
 Download reports include `transport_stats`: outbound connections and their wire
 bytes per transport (`tcp`, `tcp+mse`, `utp`, `utp+mse`), counted when each
 connection closes (open ones at report time). MSE handshake bytes and incoming
@@ -741,8 +777,8 @@ and MSE carried at most 1.3% of bytes in any download.
 - Handshake, bitfield/have, BEP 6 Fast Extension (`HAVE_ALL`, `HAVE_NONE`, `SUGGEST_PIECE`, `REJECT_REQUEST`, `ALLOWED_FAST`), choke, pipelined 16 KiB requests, and bounded outbound Tit-for-Tat reciprocity (`ChokeController`)
 - Concurrent pieces, rarest-first among known peers, bounded connection cache, safe hash-verified resume, and direct sparse multi-file storage with instant O(1) directory publication (zero 2× disk space copy)
 - Incoming upload listener during downloads; standalone seed server (TCP + optional uTP and MSE)
-- HTTP(S) and IPv4 UDP trackers; explicit IPv4/IPv6 peers
-- Bounded IPv4 DHT discovery, announcements, KRPC query responses, and persistent routing-table cache
+- HTTP(S) and UDP trackers over IPv4 and IPv6 (BEP 7/15); explicit IPv4/IPv6 peers; dual-stack listener
+- Bounded IPv4 (BEP 5) and IPv6 (BEP 32) DHT discovery, announcements, KRPC query responses, and persistent routing-table cache
 - Bounded IPv4/IPv6 peer exchange for verified public torrents
 - Bounded pure-stdlib BEP 19 HTTP(S) WebSeeds (`url-list` range seeding with SSRF guard and SHA-1 verification; `--no-webseeds` to disable)
 - V1 magnets, BEP 10 extension negotiation, and hash-verified BEP 9 metadata exchange
@@ -760,14 +796,14 @@ for the full flag list.
 
 ## Limits
 
-Not present: v2 torrents, PCP and IPv6 port mapping, IPv6 DHT, and UDP hole-punching beyond standard BEP 29 uTP. Outbound connections participate in bounded Tit-for-Tat reciprocity (`ChokeController`: up to 4 upload slots, 3 ranked by recent verified download bytes plus 1 rotating optimistic slot, serving only hash-verified pieces and advertising `HAVE` only to peers missing that piece), alongside the incoming upload listener. CLI `download` and `seed` default to `--encryption auto` (plaintext first with automatic MSE/PE fallback) and `--transport auto` (TCP first with automatic BEP 29 uTP fallback), while Python APIs (`download()`, `SeedServer`) default to `encryption="off"` and `transport="tcp"` for deterministic tests. Peer recovery is bounded within one run; bans do not persist across restarts, while `--policy neural` optionally loads/saves non-identifying aggregate link priors (`--network-priors`, zero IPs/info-hashes/filenames) and applies cross-peer bufferbloat control (`congestion_scale`). Piece SHA-1 verification and disk writes run on a single serialized background I/O worker off the event loop (with the native core: one GIL-free verify-and-write call on a two-thread pool, and multi-threaded resume rehashing). Publication uses an exclusive hard link in the same directory when the filesystem supports it; otherwise the completed `.part` file remains. Local fixtures and basic qBittorrent TCP transfers are validated; public-swarm interoperability remains open work.
+Not present: v2 torrents, PCP and IPv6 port mapping or firewall pinholes, IPv6 uTP, and UDP hole-punching beyond standard BEP 29 uTP. Outbound connections participate in bounded Tit-for-Tat reciprocity (`ChokeController`: up to 4 upload slots, 3 ranked by recent verified download bytes plus 1 rotating optimistic slot, serving only hash-verified pieces and advertising `HAVE` only to peers missing that piece), alongside the incoming upload listener. CLI `download` and `seed` default to `--encryption auto` (plaintext first with automatic MSE/PE fallback) and `--transport auto` (TCP first with automatic BEP 29 uTP fallback), while Python APIs (`download()`, `SeedServer`) default to `encryption="off"` and `transport="tcp"` for deterministic tests. Peer recovery is bounded within one run; bans do not persist across restarts, while `--policy neural` optionally loads/saves non-identifying aggregate link priors (`--network-priors`, zero IPs/info-hashes/filenames) and applies cross-peer bufferbloat control (`congestion_scale`). Piece SHA-1 verification and disk writes run on a single serialized background I/O worker off the event loop (with the native core: one GIL-free verify-and-write call on a two-thread pool, and multi-threaded resume rehashing). Publication uses an exclusive hard link in the same directory when the filesystem supports it; otherwise the completed `.part` file remains. Local fixtures and basic qBittorrent TCP transfers are validated; public-swarm interoperability remains open work.
 
-CLI and GUI runs persist confirmed public IPv4 DHT routing contacts in
-`~/.cbtorrent/dht_nodes.json` (at most 128 global contacts, 24-hour TTL,
+CLI and GUI runs persist confirmed public DHT routing contacts in
+`~/.cbtorrent/dht_nodes.json` (at most 128 global contacts: up to 96 IPv4 and 32 IPv6, 24-hour TTL,
 atomic replacement, `--no-dht-cache` to disable; Python APIs opt in with
 `dht_cache=DhtCache(path)`). Stale caches fall back automatically to bootstrap
 routers; private torrents never read or write the cache. Full bucket
-refresh/replacement probing, BEP 42 node-ID hardening, IPv6 DHT, and TCP
+refresh/replacement probing, BEP 42 node-ID hardening, and TCP
 DHT `PORT` exchange are not implemented.
 
 ## Contributing

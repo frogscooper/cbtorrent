@@ -26,8 +26,9 @@ protocol correctness and useful measurements before optimizing a policy.
 - `seeder.py`: upload listener and verified file source.
 - `tracker.py`: HTTP(S)/UDP announces. All network operations need deadlines and
   input size limits; keep cancellation effective.
-- `dht.py`: bounded IPv4 KRPC, discovery and announcements. Disable DHT for private
-  torrents; use injected loopback bootstrap nodes in tests, never public routers.
+- `dht.py`: bounded KRPC, discovery and announcements; one node per address
+  family (IPv4 BEP 5, IPv6 BEP 32). Disable DHT for private torrents; use
+  injected loopback bootstrap nodes in tests, never public routers.
 - `magnet.py` / `extensions.py`: bounded BEP 9/10 metadata exchange. Verify the
   raw info hash and validate the manifest before handing metadata to `client.py`.
 - `policy.py` / `neural.py`: observations, scheduling context, and FlowNet
