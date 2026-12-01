@@ -786,7 +786,7 @@ then `tests/test_lsd.py`.
 `python -m unittest tests.test_lsd`. Which test notices you discovering yourself?
 
 
-## [#PRNUM — Read-only `verify` command](https://github.com/frogscooper/cbtorrent/pull/PRNUM)
+## [#36 — Read-only `verify` command](https://github.com/frogscooper/cbtorrent/pull/36)
 
 **What changed:** `python -m cbtorrent verify TORRENT --file PATH` checks a finished
 download against its torrent and says which pieces and files are wrong, without
