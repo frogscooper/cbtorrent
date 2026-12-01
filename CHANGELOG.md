@@ -14,7 +14,7 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   matching announces as `lsd` candidates. Strict bounded parsing, cookie
   self-filtering, per-source admission limits, never for private torrents.
   CLI `--no-lsd` for `download`, `seed`, and `gui`; Python `download(use_lsd=False)`
-  by default. Reports add `lsd_*` counters and `lsd_errors` (#PR).
+  by default. Reports add `lsd_*` counters and `lsd_errors` (#35).
 
 - Optional Zig data plane (`native/src/`, `build.zig`, `cbtorrent/native.py`):
   native TCP framing, request table, block assembly, CANCEL handling, uploads

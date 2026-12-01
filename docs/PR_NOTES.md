@@ -764,7 +764,7 @@ then `NativeMseTests` in `tests/test_native.py`.
 Restore and rebuild.
 
 
-## [#PR — Local Service Discovery (BEP 14)](https://github.com/frogscooper/cbtorrent/pull/PR)
+## [#35 — Local Service Discovery (BEP 14)](https://github.com/frogscooper/cbtorrent/pull/35)
 
 **What changed:** cbtorrent can now find peers on your own LAN. Public downloads
 and seeds shout a small `BT-SEARCH` datagram to a multicast group, and listen for
