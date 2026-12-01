@@ -27,7 +27,7 @@ import sys
 import threading
 from pathlib import Path
 
-ABI_VERSION = 4
+ABI_VERSION = 5
 BLOCK = 16 * 1024
 READ_LOW_WATER = 1024 * 1024
 WRITE_HIGH_WATER = 256 * 1024
@@ -72,6 +72,8 @@ _SIGNATURES = {
     "cb_rc4_clone": (_vp, [_vp]),
     "cb_rc4_free": (None, [_vp]),
     "cb_rc4_crypt": (None, [_vp, _vp, _vp, _sz]),
+    "cb_create_hash": (_i64, [_c.c_char_p, _u32, _c.POINTER(_c.c_char_p), _c.POINTER(_u64),
+                              _u64, _u32, _vp]),
     "cb_store_open": (_vp, [_c.c_char_p, _u32, _c.POINTER(_c.c_char_p), _c.POINTER(_u64),
                             _u64, _u32, _c.c_char_p, _i32, _i32, _u32, _c.POINTER(_i32)]),
     "cb_store_free": (None, [_vp]),
@@ -193,8 +195,9 @@ def status() -> dict:
 
 # ------------------------------------------------------------------ errors
 
+SHORT_ERROR = "payload changed or is shorter than the torrent"
 _STORE_ERRORS = {
-    -100_000: (OSError, "payload changed or is shorter than the torrent"),
+    -100_000: (OSError, SHORT_ERROR),
     -100_001: (OSError, "storage is closed"),
     -100_002: (OSError, "write exceeded manifest bounds"),
     -100_003: (ValueError, "payload must be a regular file"),
@@ -290,6 +293,31 @@ class NativeRC4:
         if handle and lib is not None:
             self._h = None
             lib.cb_rc4_free(handle)
+
+
+# ------------------------------------------------------------------ create
+
+def create_hashes(root, rels, lengths, piece_length, threads) -> bytes:
+    """Concatenated piece SHA-1s of files `rels` (laid end to end) below `root`.
+
+    Runs on `threads` native workers without the GIL. Paths are opened with
+    O_NOFOLLOW from `root`, files must be regular and still `lengths[i]` bytes.
+    """
+    total = sum(lengths)
+    npieces = -(-total // piece_length)
+    if not npieces:
+        return b""
+    encoded = [os.fsencode(rel) for rel in rels]
+    rel_array = (_c.c_char_p * len(encoded))(*encoded)
+    len_array = (_u64 * len(lengths))(*lengths)
+    out = _c.create_string_buffer(npieces * 20)
+    rc = lib.cb_create_hash(os.fsencode(str(root)), len(encoded), rel_array, len_array,
+                            piece_length, max(1, threads), out)
+    if rc < 0:
+        raise error_for(rc, root)
+    if rc != npieces:
+        raise OSError("native create hashed an unexpected piece count")
+    return out.raw
 
 
 # ------------------------------------------------------------------- store

@@ -1,7 +1,14 @@
+from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from hashlib import sha1
 from pathlib import Path
+import errno as errno_mod
 import os
+import stat
+import threading
+
+from . import native
 
 from .bencode import decode, encode
 from .filepaths import component, open_payload, path_key, reject_symlinks
@@ -150,9 +157,163 @@ class Torrent:
         return min(self.piece_length, self.length - index * self.piece_length)
 
 
-def create(source: Path, destination: Path, *, piece_length=256 * 1024, trackers=(), nodes=(), webseeds=()):
-    """Create v1 metainfo for a file or directory using a bounded piece buffer."""
-    if not 1 <= piece_length <= 16 * 1024 * 1024:
+AUTO_MIN_PIECE = 256 * 1024
+AUTO_MAX_PIECE = 16 * 1024 * 1024
+AUTO_TARGET_PIECES = 2000
+HASH_CHUNK = 8 * 1024 * 1024  # bytes read per hashing work unit (whole pieces)
+
+
+def auto_piece_length(total):
+    """Smallest power of two >= 256 KiB giving at most ~2000 pieces (max 16 MiB).
+
+    Equals the fixed 256 KiB default for payloads up to 500 MiB.
+    """
+    length = AUTO_MIN_PIECE
+    while length < AUTO_MAX_PIECE and total > length * AUTO_TARGET_PIECES:
+        length *= 2
+    return length
+
+
+def _hash_threads():
+    # Each worker holds one HASH_CHUNK (or one piece, if larger) in memory.
+    return max(1, min(8, os.cpu_count() or 1))
+
+
+def _is_link(info):
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+_DIR_FD = os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
+_READ_FLAGS = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+               | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+
+
+def _open_below(root, parts, length):
+    """Open root/parts without following links; it must be a regular file of `length` bytes."""
+    if _DIR_FD:
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        directory = os.open(root, dir_flags)
+        try:
+            for part in parts[:-1]:
+                child = os.open(part, dir_flags, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            fd = os.open(parts[-1], _READ_FLAGS, dir_fd=directory)
+        finally:
+            os.close(directory)
+    else:
+        path = Path(root).joinpath(*parts)
+        reject_symlinks(path)
+        fd = os.open(path, _READ_FLAGS)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"payload must be a regular file: {Path(root).joinpath(*parts)}")
+        if info.st_size != length:
+            raise ValueError("source changed while creating torrent")
+        return os.fdopen(fd, "rb", buffering=0)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _python_hashes(root, inputs, piece_length, threads):
+    """Piece SHA-1s over files laid end to end, hashed on a thread pool.
+
+    Workers take chunks of whole pieces, fill a reused per-thread buffer with
+    large readinto calls that cross file boundaries, and hash memoryview slices;
+    hashlib and file reads release the GIL, so chunks run in parallel.
+    """
+    total = sum(length for _, length in inputs)
+    per_chunk = max(1, HASH_CHUNK // piece_length) * piece_length
+    starts, offset = [], 0
+    for _, length in inputs:
+        starts.append(offset)
+        offset += length
+    ends = [s + length for s, (_, length) in zip(starts, inputs)]
+    local = threading.local()
+
+    def work(chunk):
+        start = chunk * per_chunk
+        size = min(per_chunk, total - start)
+        buffer = getattr(local, "buffer", None)
+        if buffer is None:
+            buffer = local.buffer = bytearray(min(per_chunk, total))
+        view = memoryview(buffer)[:size]
+        pos, index = 0, bisect_right(ends, start)
+        while pos < size:
+            parts, length = inputs[index]
+            take = min(size - pos, ends[index] - start - pos)
+            if take:
+                with _open_below(root, parts, length) as stream:
+                    stream.seek(start + pos - starts[index])
+                    done = 0
+                    while done < take:
+                        n = stream.readinto(view[pos + done:pos + take])
+                        if not n:
+                            raise ValueError("source changed while creating torrent")
+                        done += n
+                pos += take
+            index += 1
+        return b"".join(sha1(view[i:i + piece_length]).digest() for i in range(0, size, piece_length))
+
+    chunks = range(-(-total // per_chunk))
+    if threads <= 1 or len(chunks) <= 1:
+        return b"".join(map(work, chunks))
+    pool = ThreadPoolExecutor(max_workers=min(threads, len(chunks)), thread_name_prefix="cbtorrent-create")
+    try:
+        return b"".join(pool.map(work, chunks))
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+def _source_error(error):
+    """Map an OSError from reopening a payload file to the create() error, or None."""
+    code = getattr(error, "errno", None)
+    if code == errno_mod.ELOOP:
+        return ValueError("payload path must not be a symbolic link")
+    if code in (errno_mod.ENOTDIR, errno_mod.ENOENT) or str(error) == native.SHORT_ERROR:
+        return ValueError("source changed while creating torrent")
+    return None
+
+
+def _native_hashes(root, inputs, piece_length, threads):
+    try:
+        return native.create_hashes(root, ["/".join(parts) for parts, _ in inputs],
+                                    [length for _, length in inputs], piece_length, threads)
+    except OSError as error:
+        mapped = _source_error(error)
+        if mapped is None:
+            raise
+        raise mapped from error
+
+
+def piece_hashes(root, inputs, piece_length, *, threads=None):
+    """Concatenated piece hashes of `inputs` ((path parts, length) below `root`)."""
+    if not sum(length for _, length in inputs):
+        return b""
+    threads = _hash_threads() if threads is None else max(1, threads)
+    if native.active():
+        return _native_hashes(root, inputs, piece_length, threads)
+    try:
+        return _python_hashes(root, inputs, piece_length, threads)
+    except OSError as error:
+        mapped = _source_error(error)
+        if mapped is None:
+            raise
+        raise mapped from error
+
+
+def create(source: Path, destination: Path, *, piece_length=256 * 1024, trackers=(), nodes=(), webseeds=(),
+           threads=None):
+    """Create v1 metainfo for a file or directory.
+
+    `piece_length` may be "auto" (see auto_piece_length). Pieces are hashed in
+    parallel (native core if active, else a hashlib thread pool) with bounded
+    buffers; the output is byte-identical to sequential hashing.
+    """
+    if piece_length != "auto" and not 1 <= piece_length <= 16 * 1024 * 1024:
         raise ValueError("piece length must be between 1 byte and 16 MiB")
     source, destination = Path(source), Path(destination)
     reject_symlinks(source)
@@ -166,48 +327,38 @@ def create(source: Path, destination: Path, *, piece_length=256 * 1024, trackers
             directory_count += 1
             if directory_count + len(dirs) > MAX_FILES:
                 raise ValueError("source has too many directories")
+            sizes = {}
             for name in dirs + names:
                 candidate = Path(directory) / name
-                reject_symlinks(candidate)
+                info = os.lstat(candidate)
+                if _is_link(info):
+                    raise ValueError(f"payload path must not be a symbolic link: {candidate.absolute()}")
                 component(name.encode("utf-8"))
+                sizes[name] = info
             for name in names:
                 candidate = Path(directory) / name
-                with open_payload(candidate) as stream:
-                    length = os.fstat(stream.fileno()).st_size
-                entries.append({b"length": length,
+                if not stat.S_ISREG(sizes[name].st_mode):
+                    raise ValueError(f"payload must be a regular file: {candidate}")
+                entries.append({b"length": sizes[name].st_size,
                                 b"path": [p.encode("utf-8") for p in candidate.relative_to(source).parts]})
                 if len(entries) > MAX_FILES:
                     raise ValueError("source has too many files")
         entries.sort(key=lambda e: e[b"path"])
         files, length = manifest(entries)
-        inputs = [(source.joinpath(*f.path), f.length) for f in files]
+        root, inputs = source, [(f.path, f.length) for f in files]
         layout = {b"files": entries}
     else:
         with open_payload(source) as stream:
             length = os.fstat(stream.fileno()).st_size
-        inputs = [(source, length)]
+        root, inputs = source.parent, [((source.name,), length)]
         layout = {b"length": length}
-    hashes, block = [], bytearray()
+    if piece_length == "auto":
+        piece_length = auto_piece_length(length)
     if (length + piece_length - 1) // piece_length > (16 * 1024 * 1024) // 20:
         raise ValueError("piece hashes exceed metainfo size limit")
-    for path, size in inputs:
-        with open_payload(path) as stream:
-            remaining = size
-            while remaining:
-                data = stream.read(min(remaining, piece_length - len(block)))
-                if not data:
-                    raise ValueError("source changed while creating torrent")
-                block.extend(data)
-                remaining -= len(data)
-                if len(block) == piece_length:
-                    hashes.append(sha1(block).digest())
-                    block.clear()
-            if stream.read(1):
-                raise ValueError("source changed while creating torrent")
-    if block:
-        hashes.append(sha1(block).digest())
+    pieces = piece_hashes(root, inputs, piece_length, threads=threads)
     info = {b"name": source.name.encode("utf-8"), **layout,
-            b"piece length": piece_length, b"pieces": b"".join(hashes)}
+            b"piece length": piece_length, b"pieces": pieces}
     root = {b"info": info, b"created by": b"cbtorrent/0.2"}
     if trackers:
         root[b"announce"] = trackers[0].encode("utf-8")
