@@ -123,6 +123,29 @@ network is usually the bottleneck, so expect lower CPU and faster resume rather
 than faster downloads. What remains per block is the Python stream loop and the
 policy's own telemetry work.
 
+Downloader CPU outside the data plane is measured with
+`benchmarks/profile_download.py` (`profile` for a cProfile of one download,
+`compare` for a paired A/B of two source trees). Its fixture is swarm-shaped:
+4 full and 28 partial seeders (half the pieces each, gaining one piece and sending
+HAVE every 50 ms) in a separate process, 200 dead addresses, 256 MiB, FlowNet with
+the CLI defaults; each download runs in a fresh process and `cpu_seconds` is that
+process's `process_time`. Against the scheduler that rescanned every known peer
+and every available piece per decision, the incremental bookkeeping cut median
+CPU (paired ratio, 5 pairs per cell, 0 of 80 runs failed,
+[report](benchmarks/download-cpu-20261201-final.json)):
+
+| Piece size, seeder rate | Python ms/MiB | Native ms/MiB |
+| --- | --- | --- |
+| 64 KiB, unthrottled | 16.2 → 12.8 (0.79) | 17.2 → 12.7 (0.79) |
+| 256 KiB, unthrottled | 7.4 → 6.2 (0.88) | 6.7 → 5.6 (0.83) |
+| 64 KiB, 512 KiB/s per connection | 30.7 → 24.0 (0.78) | 29.5 → 23.6 (0.76) |
+| 256 KiB, 512 KiB/s per connection | 18.9 → 17.8 (0.89) | 21.3 → 19.0 (0.91) |
+
+Wasted payload stayed 0 and protocol overhead within the run-to-run spread; the
+throttled downloads took the same wall time (~16.2–16.6 s). The policy receives
+the same inputs as before (checked by `tests/test_download_cpu.py`), so this is
+CPU per MiB, not a scheduling change, and says nothing about public-swarm speed.
+
 Measurement notes: benchmark reports now include `native_core` (whether the Zig
 core and SHA-NI were active), and `code_sha256` also covers `native.py` and
 `storage.py`. When the last owner of a partly downloaded piece leaves (abandoned,

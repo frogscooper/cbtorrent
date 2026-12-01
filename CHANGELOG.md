@@ -160,6 +160,13 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 
 ### Changed
 
+- Lower downloader CPU per MiB with identical scheduling inputs: piece rarity is
+  counted with bit-sliced big-int adders instead of per-bit loops, untried peers
+  are tracked incrementally, tail availability shares equal frozensets, peer
+  membership uses a set, and HAVE fan-out (downloader and `SeedServer.have`)
+  writes directly and awaits only backpressured peers. Paired loopback medians:
+  0.76–0.91x CPU in both modes, 0 of 80 runs failed
+  (`benchmarks/download-cpu-20261201-final.json`, `benchmarks/profile_download.py`) (#39).
 - Download reports add `transport_stats` (outbound connections and wire bytes per
   `tcp`, `tcp+mse`, `utp`, `utp+mse`) and `native_core`; `benchmarks/run_live.py`
   adds `--native-modes` to pair `CBTORRENT_NATIVE` modes, with median CPU,

@@ -831,3 +831,25 @@ then `tests/test_verify.py`.
 
 **Try yourself:** Corrupt one byte of a downloaded file, run `verify --json`, and
 work out by hand from `piece_length` why that piece number is reported.
+
+
+## [#39 — Less downloader CPU per MiB](https://github.com/frogscooper/cbtorrent/pull/39)
+
+**What changed:** the scheduler stops redoing whole-swarm work for every decision.
+Downloads use 9–24% less CPU (median, both modes) on a loopback swarm.
+
+**How it works:** `rarity_buckets` counts how many peers have each piece with
+big-int "adders" (bit `j` of every piece's count lives in one integer), instead of
+looping over every set bit. `UntriedPeers` keeps the never-observed addresses as a
+set and folds in new `observations` keys from a cursor. `add_peer` keeps a `known`
+set beside the `peers` list. HAVE fan-out writes to each peer at once and only
+awaits peers whose send buffer is full.
+
+**Rule:** FlowNet must see exactly what the old rescans produced: the tests build
+both and compare them, including inside a real partial swarm.
+
+**Read first:** `rarity_buckets` and `UntriedPeers` in `cbtorrent/client.py`, then
+`tests/test_download_cpu.py`.
+
+**Try yourself:** Work through `rarity_buckets([0b011, 0b110], 0b111)` by hand and
+check that the middle piece ends up in the last (most common) group.

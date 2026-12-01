@@ -307,8 +307,19 @@ class SeedServer:
                     pass
 
     async def have(self, index):
-        results = await asyncio.gather(*(peer.send(message(4, struct.pack("!I", index)))
-                                         for peer in tuple(self.peers)), return_exceptions=True)
+        """HAVE to every incoming peer; failed writes are returned, not raised."""
+        frame = message(4, struct.pack("!I", index))
+        results, waits = [], {}
+        for peer in tuple(self.peers):
+            try:
+                if peer.send_nowait(frame):
+                    waits[len(results)] = peer.drain()
+                results.append(None)
+            except Exception as error:
+                results.append(error)
+        if waits:
+            for slot, outcome in zip(waits, await asyncio.gather(*waits.values(), return_exceptions=True)):
+                results[slot] = outcome
         return results
 
     async def close(self):
