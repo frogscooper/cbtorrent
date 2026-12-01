@@ -27,7 +27,9 @@ from collections import deque
 import os
 import socket
 import struct
-from time import monotonic
+# perf_counter: monotonic everywhere, and sub-millisecond on Windows, where
+# time.monotonic ticks every ~15.6 ms (too coarse for LEDBAT delay samples).
+from time import perf_counter
 
 UTP_VERSION = 1
 
@@ -88,7 +90,7 @@ def seq_le(a: int, b: int) -> bool:
 
 
 def timestamp_us(now: float | None = None) -> int:
-    t = monotonic() if now is None else now
+    t = perf_counter() if now is None else now
     return int(t * 1_000_000) & 0xFFFFFFFF
 
 
@@ -883,7 +885,7 @@ class _UtpProtocol(asyncio.DatagramProtocol):
 class UtpEndpoint:
     """Single UDP socket multiplexing up to `max_connections` BEP 29 uTP streams."""
 
-    def __init__(self, *, on_accept=None, max_connections: int = 64, clock=monotonic,
+    def __init__(self, *, on_accept=None, max_connections: int = 64, clock=perf_counter,
                  drop_hook=None):
         if max_connections < 1:
             raise ValueError("max_connections must be >= 1")

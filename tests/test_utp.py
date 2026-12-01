@@ -291,10 +291,11 @@ class UtpStreamTests(unittest.IsolatedAsyncioTestCase):
             sender = asyncio.create_task(send())
             # Nobody reads: the receiver must stop at its buffer limit and the
             # sender must stop at the advertised window and its own send limit.
-            for _ in range(100):
-                await asyncio.sleep(0.02)
-                if cconn._advertised_wnd() < MSS:
-                    break
+            # Windows loopback (15 ms timer ticks) fills the buffer much more
+            # slowly than Linux, so wait on the condition, not a fixed time.
+            async with asyncio.timeout(20):
+                while cconn._advertised_wnd() >= MSS:
+                    await asyncio.sleep(0.02)
             await asyncio.sleep(0.2)
             self.assertLessEqual(len(cconn._recv_buf), MAX_RECV_BUF)
             self.assertLess(cconn._advertised_wnd(), MSS)
