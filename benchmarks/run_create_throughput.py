@@ -59,9 +59,16 @@ c0, w0 = resource.getrusage(resource.RUSAGE_SELF), time.perf_counter()
 fn(source, out, piece_length=plen)
 wall = time.perf_counter() - w0
 c1 = resource.getrusage(resource.RUSAGE_SELF)
+# ru_maxrss survives exec on Linux (it would report the parent's peak); VmHWM does not.
+hwm = None
+try:
+    with open("/proc/self/status") as status:
+        hwm = next(int(line.split()[1]) for line in status if line.startswith("VmHWM:"))
+except (OSError, StopIteration):
+    pass
 print(json.dumps(dict(native=native.active(), wall_seconds=wall,
                       cpu_seconds=(c1.ru_utime + c1.ru_stime) - (c0.ru_utime + c0.ru_stime),
-                      max_rss_kib=c1.ru_maxrss)))
+                      peak_rss_kib=hwm)))
 """
 
 
@@ -174,7 +181,7 @@ def run(args):
                      wall_seconds=summary([r["wall_seconds"] for r in group]),
                      cpu_seconds=summary([r["cpu_seconds"] for r in group]),
                      mib_per_s_median=statistics.median(r["mib_per_s"] for r in group),
-                     max_rss_kib_max=max(r["max_rss_kib"] for r in group))
+                     peak_rss_kib_max=max((r["peak_rss_kib"] or 0) for r in group))
         if legacy:
             entry["speedup_vs_legacy_median"] = (statistics.median(r["wall_seconds"] for r in legacy)
                                                  / entry["wall_seconds"]["median"])

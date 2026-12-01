@@ -763,3 +763,27 @@ then `NativeMseTests` in `tests/test_native.py`.
 `python -m cbtorrent.native build`, then `python -m unittest tests.test_native`.
 Restore and rebuild.
 
+
+## [#PR — Faster torrent creation](https://github.com/frogscooper/cbtorrent/pull/PR)
+
+**What changed:** `python -m cbtorrent create` now hashes pieces on up to 8
+threads, so it runs about 3–5x faster. The resulting `.torrent` bytes are the
+same as before. A new option, `--piece-length auto`, picks a larger piece size
+for big payloads.
+
+**How it works:** First, `create()` walks the source and builds the file list.
+Then `piece_hashes()` splits the joined files into chunks of whole pieces, about
+8 MiB each. Each worker reads one chunk at a time, even when it crosses files,
+and hashes each piece in it. With the native core this runs in Zig
+(`native/src/create.zig`). Without it, Python runs a `hashlib` thread pool.
+
+**Rule:** workers reopen every file from the source root without following
+links, then check that it is still a regular file of the same size. If not,
+`create` fails with "source changed".
+
+**Read first:** `piece_hashes` and `_python_hashes` in `cbtorrent/metainfo.py`,
+then `tests/test_create.py`.
+
+**Try yourself:** In `_open_below`, delete the `st_size != length` check. Then
+run `CBTORRENT_NATIVE=off python -m unittest tests.test_create`. Which file
+change now goes unnoticed?

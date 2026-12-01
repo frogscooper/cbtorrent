@@ -8,6 +8,17 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 
 ### Added
 
+- Parallel piece hashing for `create`. The native core gains `cb_create_hash`
+  (ABI 5): Zig workers hash 8 MiB chunks with SHA-NI, opening paths with
+  `O_NOFOLLOW` and rechecking file type and size. Without the native core, a
+  `hashlib` thread pool does the same. The directory walk now uses one `lstat`
+  per entry. Output is byte-identical to before. Medians: 2 GiB file 1.44–3.09 s
+  → 0.35–0.91 s native (0.47–1.03 s Python); 6000-file tree 2.80–6.00 s →
+  0.77–1.33 s native (1.01–1.72 s Python). Peak RSS is about 100 MiB
+  (`benchmarks/create-throughput-20261201.json`, 5 trials, 0 failures).
+  `create --piece-length auto` picks a power of two of at least 256 KiB with at
+  most ~2000 pieces; the default stays 256 KiB (#PR).
+
 - Optional Zig data plane (`native/src/`, `build.zig`, `cbtorrent/native.py`):
   native TCP framing, request table, block assembly, CANCEL handling, uploads
   from disk, SHA-NI SHA-1, GIL-free verify-and-write, and multi-threaded resume
