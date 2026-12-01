@@ -247,10 +247,8 @@ class DhtNode:
         if self._transport is None:
             loop = asyncio.get_running_loop()
             async with asyncio.timeout(BIND_TIMEOUT):
-                # Let asyncio create the socket: a pre-built IPv6 socket passed
-                # with sock= got no replies on the Windows Proactor loop. IPv4-
-                # mapped senders on a dual-stack IPv6 socket are dropped by
-                # endpoint() in receive(), so the two DHTs still never mix.
+                # IPv4-mapped senders on a dual-stack IPv6 socket are dropped
+                # by endpoint() in receive(), so the two DHTs never mix.
                 self._transport, _ = await loop.create_datagram_endpoint(
                     lambda: _Protocol(self), local_addr=(self.bind_host, self.bind_port),
                     family=socket.AF_INET if self.family == 4 else socket.AF_INET6)
@@ -271,6 +269,10 @@ class DhtNode:
             raise OSError("DHT node is not running")
         if len(packet) > MAX_PACKET:
             raise ValueError("DHT packet exceeds 1200 bytes")
+        if self.family == 6:
+            # Windows' Proactor sendto parses a 2-tuple as IPv4 only; the
+            # 4-tuple form (flowinfo, scope_id) works on every platform.
+            address = (address[0], address[1], 0, 0)
         self._transport.sendto(packet, address)
         self.metrics.dht_sent_bytes += len(packet)
 
@@ -405,6 +407,21 @@ class DhtNode:
 
     async def _resolve(self):
         async def resolve(host, port):
+            # IP literals need no resolver: use one of this node's family as
+            # is and skip the other family's. Sending them to getaddrinfo could
+            # queue behind slow DNS work in the shared executor.
+            try:
+                literal = ipaddress.ip_address(host)
+            except ValueError:
+                literal = None
+            if literal is not None:
+                if literal.version != self.family:
+                    return []
+                try:
+                    return [endpoint(str(literal), port, self.family)]
+                except ValueError as error:
+                    self.note(f"bootstrap {format_endpoint((host, port))}: {describe_error(error)}")
+                    return []
             try:
                 async with asyncio.timeout(self.query_timeout):
                     infos = await asyncio.get_running_loop().getaddrinfo(

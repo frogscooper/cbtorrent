@@ -177,8 +177,11 @@ class Ipv6NetworkTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(disc.first_done.wait(), 5.0)
         finally:
             await disc.close()
-        self.assertIn(("127.0.0.1", 7004), found)
-        self.assertIn(("::1", 7006), found)
+        self.assertIn(("127.0.0.1", 7004), found, disc.errors)
+        self.assertIn(("::1", 7006), found, disc.errors)
+        # Literal bootstrap addresses of the other family are skipped, not
+        # sent to the resolver (and not reported as failures).
+        self.assertFalse([e for e in disc.errors if "bootstrap" in e], disc.errors)
 
     async def test_udp_tracker_over_ipv6_returns_18_byte_peers(self):
         loop = asyncio.get_running_loop()
