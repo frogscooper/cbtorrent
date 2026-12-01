@@ -875,3 +875,28 @@ both and compare them, including inside a real partial swarm.
 
 **Try yourself:** Work through `rarity_buckets([0b011, 0b110], 0b111)` by hand and
 check that the middle piece ends up in the last (most common) group.
+
+
+## [#41 — Faster upload serving](https://github.com/frogscooper/cbtorrent/pull/41)
+
+**What changed:** Seeding now answers bursts of REQUESTs in one step, instead of
+waking a Python task and writing a separate message for each 16 KiB block.
+
+**How it works:** When bytes arrive, the connection's `on_data` callback calls
+`Peer._serve_step`. Natively, `cb_conn_serve` in `native/src/conn.zig` turns the
+REQUEST frames at the head of the buffer into PIECE messages, reading from
+`Store.readVerified`'s window cache. In Python, `_serve_step_py` joins them into
+one write. Anything else stays in the buffer for `receive()`.
+
+**Rule:** serve only verified pieces, only to an unchoked interested peer, and
+stop at 256 KiB queued. The native bitmap is set from Python's `verified` set.
+Encrypted connections skip the callback because it measured slower there.
+
+**Read first:** `Peer._serve_step` and `_serve_step_py` in `cbtorrent/wire.py`,
+then `tests/test_upload.py`.
+
+**Try yourself:** Delete `self.am_choking or` from the first check in
+`_serve_step_py` and run `CBTORRENT_NATIVE=off python -m unittest tests.test_upload`.
+Which test fails? Now remove the `index not in verified` check instead: why does
+nothing fail? (Look at `FileSource.read`.)
+

@@ -12,7 +12,7 @@ const Conn = conn.Conn;
 const PieceState = conn.PieceState;
 const Event = conn.Event;
 
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 
 export fn cb_abi_version() u32 {
     return ABI_VERSION;
@@ -179,6 +179,16 @@ export fn cb_conn_queued(c: *Conn) u64 {
 
 export fn cb_conn_send_block(c: *Conn, s: *Store, index: u32, offset: u32, length: u32, abs: u64) i64 {
     return c.sendBlock(s, index, offset, length, abs);
+}
+
+/// Allow serve() to upload piece `index` (0xFFFFFFFF = all). 0, or -1.
+export fn cb_conn_serve_allow(c: *Conn, s: *const Store, index: u32) i32 {
+    return if (c.serveAllow(index, s.npieces)) 0 else -1;
+}
+
+/// Answer buffered REQUESTs from the store; see Conn.serve. Status or error.
+export fn cb_conn_serve(c: *Conn, s: *Store, max_frames: u32, write_limit: u64, out: *conn.ServeResult) i64 {
+    return c.serve(s, max_frames, write_limit, out);
 }
 
 export fn cb_conn_pending_len(c: *Conn) u32 {
