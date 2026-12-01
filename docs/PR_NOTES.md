@@ -681,3 +681,22 @@ writes nothing until the SHA-1 matches.
 **Try yourself:** Build with `python -m cbtorrent.native build`, then run
 `benchmarks/run_native_throughput.py --piece-kib 64` with a new report name.
 Set `CBTORRENT_NATIVE=off` and compare.
+
+## [#29 — Native RC4 for encrypted connections](https://github.com/frogscooper/cbtorrent/pull/29)
+
+**What changed:** Encrypted (MSE/PE) connections used an RC4 cipher written in
+Python. It generated one byte per loop step, so every encrypted peer together
+shared about 5 MiB/s. RC4 now runs in Zig at hundreds of MiB/s.
+
+**How it works:** `RC4(key)` in `cbtorrent/mse.py` returns a `native.NativeRC4`
+when the native core is active. It has the same `crypt`/`clone` methods, so the
+handshake and stream wrappers did not change. The RC4 state lives in Zig.
+
+**Rule:** both sides must produce the exact same keystream, or every byte is
+garbage. Tests compare it with the Python cipher and with RFC 6229 vectors.
+
+**Read first:** `native/src/rc4.zig`, `RC4.__new__` in `cbtorrent/mse.py`, then
+`test_rc4_matches_python_cipher_across_chunking_and_clone`.
+
+**Try yourself:** In `rc4.zig`, change `s[(si + sj) & 0xff]` to `s[si]`, rebuild,
+and run that test. Then undo the change and rebuild.

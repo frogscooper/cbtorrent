@@ -24,9 +24,10 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
-ABI_VERSION = 2
+ABI_VERSION = 3
 BLOCK = 16 * 1024
 READ_LOW_WATER = 1024 * 1024
 WRITE_HIGH_WATER = 256 * 1024
@@ -67,6 +68,10 @@ _SIGNATURES = {
     "cb_sha1_accelerated": (_i32, []),
     "cb_sha1_force_portable": (None, [_i32]),
     "cb_sha1": (None, [_vp, _sz, _vp]),
+    "cb_rc4_new": (_vp, [_vp, _sz, _sz]),
+    "cb_rc4_clone": (_vp, [_vp]),
+    "cb_rc4_free": (None, [_vp]),
+    "cb_rc4_crypt": (None, [_vp, _vp, _vp, _sz]),
     "cb_store_open": (_vp, [_c.c_char_p, _u32, _c.POINTER(_c.c_char_p), _c.POINTER(_u64),
                             _u64, _u32, _c.c_char_p, _i32, _i32, _u32, _c.POINTER(_i32)]),
     "cb_store_free": (None, [_vp]),
@@ -233,6 +238,56 @@ def sha1(data) -> bytes:
     out = _c.create_string_buffer(20)
     lib.cb_sha1(arg, len(data), out)
     return out.raw
+
+
+# --------------------------------------------------------------------- rc4
+
+_RC4_SCRATCH_MAX = 4 * 1024 * 1024
+_rc4_local = threading.local()  # the native call releases the GIL: one scratch per thread
+
+
+class NativeRC4:
+    """RC4 keystream state in Zig; same API and bytes as mse.RC4."""
+    __slots__ = ("_h",)
+
+    def __init__(self, key: bytes, discard: int):
+        if not key:
+            raise ValueError("RC4 key must be non-empty")
+        handle = lib.cb_rc4_new(bytes(key), len(key), discard)
+        if not handle:
+            raise MemoryError("cannot allocate RC4 state")
+        self._h = handle
+
+    def crypt(self, data) -> bytes:
+        n = len(data)
+        if not n:
+            return b""
+        arg, _keep = _address(data)
+        if n > _RC4_SCRATCH_MAX:
+            out = _c.create_string_buffer(n)
+            lib.cb_rc4_crypt(self._h, arg, out, n)
+            return out.raw
+        # Encrypt into a reused per-thread buffer, then make one copy out:
+        # no zero-fill of a fresh buffer and no second copy through `.raw`.
+        scratch = getattr(_rc4_local, "buf", None)
+        if scratch is None or len(scratch) < n:
+            scratch = _rc4_local.buf = _c.create_string_buffer(max(n, 64 * 1024))
+        lib.cb_rc4_crypt(self._h, arg, scratch, n)
+        return _c.string_at(scratch, n)
+
+    def clone(self) -> "NativeRC4":
+        copy = object.__new__(NativeRC4)
+        handle = lib.cb_rc4_clone(self._h)
+        if not handle:
+            raise MemoryError("cannot allocate RC4 state")
+        copy._h = handle
+        return copy
+
+    def __del__(self):
+        handle = getattr(self, "_h", None)
+        if handle and lib is not None:
+            self._h = None
+            lib.cb_rc4_free(handle)
 
 
 # ------------------------------------------------------------------- store

@@ -49,6 +49,33 @@ class NativeUnitTests(unittest.TestCase):
         finally:
             native.lib.cb_sha1_force_portable(0)
 
+    def test_rc4_matches_python_cipher_across_chunking_and_clone(self):
+        from cbtorrent.mse import RC4
+        rng = random.Random(8)
+        for trial in range(40):
+            key = rng.randbytes(rng.choice((1, 5, 16, 20, 64)))
+            discard = rng.choice((0, 1024, 3))
+            data = rng.randbytes(rng.randrange(0, 20_000))
+            with native.disabled():
+                reference = RC4(key, discard=discard)
+            fast = RC4(key, discard=discard)
+            self.assertIsInstance(fast, native.NativeRC4)
+            pos, forked = 0, None
+            while pos < len(data):
+                step = rng.choice((1, 7, 68, 4096, 16397))
+                chunk = data[pos:pos + step]
+                arg = bytearray(chunk) if trial % 2 else chunk  # bytes and bytearray inputs
+                self.assertEqual(fast.crypt(arg), reference.crypt(chunk), (trial, pos))
+                if forked is None and pos > 100:
+                    forked, forked_ref = fast.clone(), reference.clone()
+                pos += step
+            if forked is not None:
+                tail = rng.randbytes(500)
+                self.assertEqual(forked.crypt(tail), forked_ref.crypt(tail))
+        self.assertEqual(RC4(b"k").crypt(b""), b"")
+        with self.assertRaises(ValueError):
+            RC4(b"")
+
     def test_native_piece_buffer_matches_python_piece_buffer(self):
         rng = random.Random(5)
         size = 5 * BLOCK_SIZE + 1234
@@ -357,6 +384,25 @@ class NativeDownloadTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     for server in servers:
                         await server.close()
+                    source.close()
+
+    async def test_encrypted_download_across_native_and_python_rc4(self):
+        src, payload, torrent = self._torrent(2 * 1024 * 1024 + 99, 65536, name="mse.bin")
+        for seed_native, leech_native in ((True, False), (False, True), (True, True)):
+            with self.subTest(seed_native=seed_native, leech_native=leech_native):
+                with (native.disabled() if not seed_native else _null()):
+                    source = FileSource(torrent, src)
+                    server = SeedServer(torrent, source, encryption="require")
+                    port = await server.start()
+                try:
+                    out = self.root / f"mse-{seed_native}-{leech_native}.bin"
+                    with (native.disabled() if not leech_native else _null()):
+                        report = await self._download(torrent, [port], out, encryption="require")
+                    self.assertTrue(report["complete"])
+                    self.assertEqual(out.read_bytes(), payload)
+                    self.assertEqual(report["hash_failures"], 0)
+                finally:
+                    await server.close()
                     source.close()
 
     async def test_corrupt_peer_is_caught_by_native_verification(self):

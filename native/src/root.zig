@@ -4,13 +4,14 @@ const std = @import("std");
 const sha1 = @import("sha1.zig");
 const store = @import("store.zig");
 const conn = @import("conn.zig");
+const rc4 = @import("rc4.zig");
 
 const Store = store.Store;
 const Conn = conn.Conn;
 const PieceState = conn.PieceState;
 const Event = conn.Event;
 
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 export fn cb_abi_version() u32 {
     return ABI_VERSION;
@@ -26,6 +27,24 @@ export fn cb_sha1_force_portable(on: i32) void {
 
 export fn cb_sha1(data: [*]const u8, len: usize, out: *[20]u8) void {
     sha1.hash(data[0..len], out);
+}
+
+// -------------------------------------------------------------------- rc4
+
+export fn cb_rc4_new(key: [*]const u8, len: usize, discard: usize) ?*rc4.Rc4 {
+    return rc4.create(key[0..len], discard);
+}
+
+export fn cb_rc4_clone(r: *rc4.Rc4) ?*rc4.Rc4 {
+    return rc4.clone(r);
+}
+
+export fn cb_rc4_free(r: *rc4.Rc4) void {
+    rc4.destroy(r);
+}
+
+export fn cb_rc4_crypt(r: *rc4.Rc4, in: [*]const u8, out: [*]u8, n: usize) void {
+    r.crypt(in[0..n], out[0..n]);
 }
 
 // ------------------------------------------------------------------ store
@@ -231,4 +250,5 @@ test {
     _ = sha1;
     _ = store;
     _ = conn;
+    _ = rc4;
 }

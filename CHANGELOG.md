@@ -17,6 +17,9 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   (`benchmarks/run_native_throughput.py`, `benchmarks/native-throughput-20261130.json`).
   Benchmark reports add `native_core`; `code_sha256` also covers `native.py`
   and `storage.py` (#28).
+- Native MSE/PE RC4 cipher (`native/src/rc4.zig`): encrypted loopback downloads
+  went from 6 to 179 MiB/s (`benchmarks/native-rc4-throughput-20261130.json`);
+  `run_native_throughput.py` gains `--encryption require` (#29).
 - Desktop window icon and README mark from the packaged catboy `cb` logo
   (`cbtorrent/assets`) (#27).
 - BEP 10 `reqq` queue-depth negotiation (advertising `reqq=250`, parsing and

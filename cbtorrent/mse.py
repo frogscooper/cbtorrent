@@ -11,6 +11,8 @@ from hashlib import sha1
 import os
 import struct
 
+from . import native
+
 # Standard 768-bit Oakley/MSE prime P and generator G=2.
 DH_P = int(
     "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1"
@@ -36,9 +38,19 @@ class MseError(ValueError):
 
 
 class RC4:
-    """Pure-Python RC4 stream cipher with MSE 1024-byte initial discard."""
+    """RC4 stream cipher with MSE 1024-byte initial discard.
+
+    With the native core active, RC4(key) returns a native.NativeRC4 (same
+    bytes, same `crypt`/`clone` API); this pure-Python class is the fallback
+    and the reference the native cipher is tested against.
+    """
 
     __slots__ = ("_s", "_i", "_j")
+
+    def __new__(cls, key: bytes, *, discard: int = RC4_DISCARD):
+        if cls is RC4 and native.active():
+            return native.NativeRC4(key, discard)
+        return object.__new__(cls)
 
     def __init__(self, key: bytes, *, discard: int = RC4_DISCARD):
         if not key:
