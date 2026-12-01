@@ -700,6 +700,28 @@ it. Results describe those swarms, from one network, at one time. Read the sampl
 size and failure counts before the medians. First results:
 [live experiment](benchmarks/LIVE_EXPERIMENT.md).
 
+`--native-modes off,require` runs each policy once per `CBTORRENT_NATIVE` mode
+(variants `flownet@python`, `flownet@native`) and pairs them against the first.
+The report then also has `paired_cpu_vs_baseline`, and each summary row has
+`median_cpu_seconds` and `transport_totals`.
+
+Download reports include `transport_stats`: outbound connections and their wire
+bytes per transport (`tcp`, `tcp+mse`, `utp`, `utp+mse`), counted when each
+connection closes (open ones at report time). MSE handshake bytes and incoming
+connections are not included, so the transport sums can be slightly below
+`wire_received_bytes`/`wire_sent_bytes`. `native_core` records whether the Zig
+data plane was active.
+
+Native core vs pure Python on public swarms
+([report](benchmarks/live-native-vs-python-20261130.json)): Debian, Arch, and Kali
+netinst ISOs, 3 rounds, FlowNet, CLI defaults, one home Wi-Fi connection with no
+incoming peers. All 18 downloads completed. Paired native/Python ratios over 9
+pairs: completion time median 1.11 (range 0.82–1.85), CPU median 0.98 (0.75–1.14).
+Neither is distinguishable from swarm noise: these downloads were network-bound,
+and their CPU (10–18 s per download, about 15 ms per MiB) went mostly to work
+outside the data plane, not to framing or hashing. uTP carried no connections
+and MSE carried at most 1.3% of bytes in any download.
+
 ## Implemented
 
 - Bounded bencoding; single-file and multi-file v1 metainfo; canonical info hashing

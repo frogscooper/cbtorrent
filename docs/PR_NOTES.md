@@ -719,3 +719,24 @@ kernel grows the window as needed.
 
 **Try yourself:** Run `ss -tmi` during a download and watch `rcv_space` grow.
 Then set `SO_RCVBUF` again and compare.
+
+## [#32 — Traffic per transport](https://github.com/frogscooper/cbtorrent/pull/32)
+
+**What changed:** Download reports now say how many connections, and how many
+bytes, went over plain TCP, encrypted TCP, uTP, and encrypted uTP.
+`run_live.py --native-modes off,require` compares the Zig core and pure Python on
+real swarms.
+
+**How it works:** `open_peer()` labels each connection when it opens. When that
+`Peer` closes, its byte counters are added to the label's totals. Connections
+still open are added when the report is built.
+
+**What it found:** 18 live downloads, all completed. uTP was never used, and
+encryption carried almost nothing. Native and Python matched in speed and CPU.
+That is why porting uTP is on hold.
+
+**Read first:** `open_transport()` and `transport_report()` in
+`cbtorrent/client.py`, then the `transport_stats` test in `tests/test_smoke.py`.
+
+**Try yourself:** Download with `--transport utp` and check that only `utp`
+appears in `transport_stats`.

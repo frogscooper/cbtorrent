@@ -383,6 +383,7 @@ class Peer:
         self.on_upload_interest = on_upload_interest
         self.handshake_done = False
         self.handshaken = False
+        self.on_close = None  # called once with this Peer when close() starts
         self._advertised = set()
         self._rbuf = bytearray()
         self._rpos = 0
@@ -1259,6 +1260,9 @@ class Peer:
             self.pending.clear()
 
     async def close(self):
+        callback, self.on_close = self.on_close, None
+        if callback is not None:
+            callback(self)
         self.writer.close()
         try:
             async with asyncio.timeout(self.timeout):
