@@ -854,6 +854,28 @@ earlier block differed is banned.
 `python -m unittest tests.test_magnet`; the slow-peer duplication test fails. Restore it.
 
 
+## [#40 — Faster uTP transport](https://github.com/frogscooper/cbtorrent/pull/40)
+
+**What changed:** uTP moves about 2.5x more data per second on loopback at half
+the CPU, and no longer mistakes reordered packets for lost ones.
+
+**How it works:** `UtpEndpoint._read_ready` reads a batch of datagrams, hands each
+to `UtpConnection.on_packet`, then calls `_after_batch` once per connection, which
+sends new data and a single ACK. `_process_acks` removes acknowledged and SACKed
+packets; a hole is resent only after three later packets are SACKed *and* a packet
+sent `_reo_wnd()` after it has arrived. `on_tick` runs the tail-loss timer, then
+the retransmission timeout.
+
+**Rule:** LEDBAT stays in charge: cwnd is halved at most once per window of data,
+drops to one packet on timeout, and every buffer keeps its bound.
+
+**Read first:** `_process_acks` and `on_tick` in `cbtorrent/utp.py`, then
+`tests/test_utp.py`.
+
+**Try yourself:** Make `_reo_wnd` return `0.0`, run
+`python -m unittest tests.test_utp`, and read the failing assertion: how many
+packets were resent although none was lost?
+
 ## [#39 — Less downloader CPU per MiB](https://github.com/frogscooper/cbtorrent/pull/39)
 
 **What changed:** the scheduler stops redoing whole-swarm work for every decision.

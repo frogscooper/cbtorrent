@@ -178,6 +178,19 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   committed code (`benchmarks/magnet-startup-20261201-confirm.json`, 5 trials,
   0 failures) reproduces the gains; its "after" medians are within 20 ms of these (#38).
 
+- Faster BEP 29 uTP (`cbtorrent/utp.py`): on selector loops the endpoint drains up
+  to 256 datagrams per wakeup and answers each batch with one deferred ACK;
+  frames are built once and re-stamped on resend; SACKed packets leave the send
+  window; one connection-level retransmission timer (go-back-N after a timeout,
+  cwnd back to one packet); at most one cwnd halving per window of data; and a
+  RACK-style (RFC 8985) reordering window plus tail-loss timer, so reordering
+  smaller than an RTT is no longer treated as loss. Loopback, 9 paired trials per
+  arm, 0 failures: 23.1 → 55.0 MiB/s clean, 1.6 → 1.9 MiB/s at 1% loss, 0.8 → 6.8
+  MiB/s with jitter-induced reordering, about half the CPU per MiB
+  (`benchmarks/utp-paired-20261201.json`). qBittorrent v5.3 interop 16/16.
+  Writers expose `get_extra_info("utp_stats")`. New
+  `benchmarks/run_utp_throughput.py` and `tests/test_utp.py` (#40).
+
 - Lower downloader CPU per MiB with identical scheduling inputs: piece rarity is
   counted with bit-sliced big-int adders instead of per-bit loops, untried peers
   are tracked incrementally, tail availability shares equal frozensets, peer
