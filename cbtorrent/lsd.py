@@ -251,7 +251,10 @@ class LsdService:
             return False
         self.last_sent = now
         try:
-            self.transport.sendto(self.packet, self.group)
+            # Windows' Proactor sendto parses a (host, port) tuple as IPv4
+            # only; the 4-tuple form works for IPv6 on every platform.
+            target = self.group if self.family == socket.AF_INET else (*self.group[:2], 0, 0)
+            self.transport.sendto(self.packet, target)
         except OSError as error:
             self._error(error)
             return False
