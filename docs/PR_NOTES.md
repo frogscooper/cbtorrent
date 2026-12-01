@@ -832,7 +832,7 @@ then `tests/test_verify.py`.
 **Try yourself:** Corrupt one byte of a downloaded file, run `verify --json`, and
 work out by hand from `piece_length` why that piece number is reported.
 
-## [#PR — Parallel magnet metadata](https://github.com/frogscooper/cbtorrent/pull/PR)
+## [#38 — Parallel magnet metadata](https://github.com/frogscooper/cbtorrent/pull/38)
 
 **What changed:** A magnet's info dictionary is now fetched from up to 8 peers
 at once. Before, each of 3 workers fetched the whole dictionary from a single
