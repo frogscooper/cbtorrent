@@ -247,22 +247,13 @@ class DhtNode:
         if self._transport is None:
             loop = asyncio.get_running_loop()
             async with asyncio.timeout(BIND_TIMEOUT):
-                if self.family == 4:
-                    self._transport, _ = await loop.create_datagram_endpoint(
-                        lambda: _Protocol(self), local_addr=(self.bind_host, self.bind_port),
-                        family=socket.AF_INET)
-                else:
-                    # IPv6-only, so IPv4-mapped traffic never reaches the IPv6 DHT.
-                    sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-                    try:
-                        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-                        sock.bind((self.bind_host, self.bind_port))
-                        sock.setblocking(False)
-                        self._transport, _ = await loop.create_datagram_endpoint(
-                            lambda: _Protocol(self), sock=sock)
-                    except BaseException:
-                        sock.close()
-                        raise
+                # Let asyncio create the socket: a pre-built IPv6 socket passed
+                # with sock= got no replies on the Windows Proactor loop. IPv4-
+                # mapped senders on a dual-stack IPv6 socket are dropped by
+                # endpoint() in receive(), so the two DHTs still never mix.
+                self._transport, _ = await loop.create_datagram_endpoint(
+                    lambda: _Protocol(self), local_addr=(self.bind_host, self.bind_port),
+                    family=socket.AF_INET if self.family == 4 else socket.AF_INET6)
         return self.port
 
     async def close(self):
