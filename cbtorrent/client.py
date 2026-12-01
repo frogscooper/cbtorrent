@@ -5,6 +5,7 @@ import math
 import os
 from dataclasses import asdict
 from hashlib import sha1
+from itertools import islice
 from pathlib import Path
 from time import perf_counter
 
@@ -49,6 +50,78 @@ class MixedPieceError(ValueError):
 # instead of idling a piece transfer. Connected peers that have not unchoked us
 # yet wait outside this limit, bounded by max_connections.
 DIAL_AHEAD = 8
+
+
+def rarity_buckets(masks, full_mask):
+    """Piece masks grouped by how many of `masks` have each piece, rarest first.
+
+    Same result as counting every set bit of every mask into per-piece totals
+    and grouping pieces by total (empty groups omitted), but bit-sliced: a
+    ripple-carry counter over whole masks costs O(len(masks) * log(len(masks)))
+    big-int operations instead of one Python step per available piece.
+    """
+    counters = []  # counters[j] has bit i set when bit j of piece i's count is 1
+    for mask in masks:
+        carry = mask
+        for j, counter in enumerate(counters):
+            counters[j] = counter ^ carry
+            carry &= counter
+            if not carry:
+                break
+        else:
+            if carry:
+                counters.append(carry)
+    groups = {0: full_mask}
+    for j, counter in enumerate(counters):
+        bit = 1 << j
+        split = {}
+        for count, group in groups.items():
+            high = group & counter
+            if group ^ high:
+                split[count] = group ^ high
+            if high:
+                split[count | bit] = high
+        groups = split
+    return tuple(groups[count] for count in sorted(groups))
+
+
+def tail_availability(sessions, tail_mask):
+    """{address: frozenset of tail pieces it has}; equal masks share one frozenset."""
+    shared, result = {}, {}
+    for address, session in sessions.items():
+        masked = session.available_mask & tail_mask
+        pieces = shared.get(masked)
+        if pieces is None:
+            pieces = shared[masked] = frozenset(iter_mask_indices(masked))
+        result[address] = pieces
+    return result
+
+
+class UntriedPeers:
+    """Known addresses that have no observation yet, kept incrementally.
+
+    `observations` only ever gains keys, and dicts iterate in insertion order,
+    so keys added since the last count are folded in from a cursor instead of
+    rescanning every known address for each scheduling context.
+    """
+
+    def __init__(self, peers, observations):
+        self._observations = observations
+        self._untried = {address for address in peers if address not in observations}
+        self._cursor = len(observations)
+
+    def add(self, address):
+        if address not in self._observations:
+            self._untried.add(address)
+
+    def count(self, retired, busy, sessions, retry_at, now):
+        """How many untried addresses could be dialed now (not busy, connected, or backing off)."""
+        observations = self._observations
+        if self._cursor != len(observations):
+            self._untried.difference_update(islice(observations, self._cursor, None))
+            self._cursor = len(observations)
+        return sum(1 for address in self._untried if address not in retired and address not in busy
+                   and address not in sessions and retry_at.get(address, 0) <= now)
 
 
 def loopback_host(host):
@@ -193,6 +266,14 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     failure_phases = {}
     peer_id = b"-CB0002-" + os.urandom(12)
     peer_sources = {address: "explicit" for address in peers}
+    known = set(peers)  # mirrors `peers` for O(1) membership tests
+    untried = UntriedPeers(peers, observations)
+
+    def add_peer(address, source):
+        peers.append(address)
+        known.add(address)
+        untried.add(address)
+        peer_sources.setdefault(address, source)
     pex_referrers = {}
     pex_sources, pex_hosts = {}, set()
     pex_task = None
@@ -229,12 +310,11 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             for address in addresses:
                 if len(peers) >= 500 or len(pex_hosts) >= 200 or len(source_hosts) >= 25:
                     break
-                if address[0] in pex_hosts or address in peers:
+                if address[0] in pex_hosts or address in known:
                     continue
                 source_hosts.add(address[0])
                 pex_hosts.add(address[0])
-                peers.append(address)
-                peer_sources.setdefault(address, "pex")
+                add_peer(address, "pex")
                 pex_referrers[address] = remote
                 metrics.pex_peers += 1
                 schedule_changed.set()
@@ -323,13 +403,21 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             schedule_changed.set()
 
     async def notify_have(index, exclude=None):
+        # Plain writes, not a task per peer: only peers under write
+        # backpressure are awaited. A failed write is ignored, as before.
         bit = 1 << index
-        targets = [other for other in tuple(sessions.values())
-                   if other is not exclude and other.handshake_done and other.seen_message
-                   and not other.writer.is_closing() and not (other.available_mask & bit)]
-        if targets:
-            await asyncio.gather(*(other.advertise_have(index) for other in targets),
-                                 return_exceptions=True)
+        backlogged = []
+        for other in tuple(sessions.values()):
+            if (other is exclude or not other.handshake_done or not other.seen_message
+                    or other.writer.is_closing() or other.available_mask & bit):
+                continue
+            try:
+                if other.advertise_have_nowait(index):
+                    backlogged.append(other.drain())
+            except Exception:
+                pass
+        if backlogged:
+            await asyncio.gather(*backlogged, return_exceptions=True)
 
     async def refresh_pex():
         while True:
@@ -412,9 +500,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                                     event=event, timeout=t_lim)
             metrics.tracker_response_bytes += result.response_bytes
             for address in result.peers:
-                if address not in peers and len(peers) < 500:
-                    peers.append(address)
-                    peer_sources.setdefault(address, "tracker")
+                if address not in known and len(peers) < 500:
+                    add_peer(address, "tracker")
                     schedule_changed.set()
             intervals[url] = perf_counter() + max(1, result.interval)
             started_trackers.add(url)
@@ -739,14 +826,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             if not partial:
                 rarity_cache[:] = [now, None, None, n_sess]
             else:
-                counts = [0] * num_pieces
-                for avail_mask in partial:
-                    for idx in iter_mask_indices(avail_mask):
-                        counts[idx] += 1
-                by_count: dict[int, int] = {}
-                for idx, cnt in enumerate(counts):
-                    by_count[cnt] = by_count.get(cnt, 0) | (1 << idx)
-                asc = tuple(by_count[c] for c in sorted(by_count))
+                asc = rarity_buckets(partial, full_mask)
                 rarity_cache[:] = [now, asc, asc[::-1], n_sess]
         buckets = rarity_cache[2] if abundant else rarity_cache[1]
         if buckets is None:
@@ -786,13 +866,10 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         tail_indices = tuple(iter_mask_indices(tail_mask)) if tail_mask else ()
         now = perf_counter()
         busy_now = set(tasks.values()) | {address for address, _ in dialing.values()}
-        unexplored = sum(1 for p in peers if p not in retired and p not in busy_now
-                         and p not in sessions and p not in observations
-                         and retry_at.get(p, 0) <= now)
+        unexplored = untried.count(retired, busy_now, sessions, retry_at, now)
         return SchedulingContext(
             now, unclaimed_cnt, {i: torrent.piece_size(i) for i in tail_indices},
-            {p: frozenset(iter_mask_indices(session.available_mask & tail_mask))
-             for p, session in sessions.items()} if tail_mask else {},
+            tail_availability(sessions, tail_mask) if tail_mask else {},
             active.copy(), slots[0], torrent.piece_length,
             total_pieces=num_pieces, unexplored_count=unexplored,
             max_connections=max_connections,
@@ -1084,9 +1161,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         if remaining and use_dht and not torrent.private:
             def found_peers(addresses):
                 for address in addresses:
-                    if address not in peers and len(peers) < 500:
-                        peers.append(address)
-                        peer_sources.setdefault(address, "dht")
+                    if address not in known and len(peers) < 500:
+                        add_peer(address, "dht")
                         schedule_changed.set()
             discovery = DhtDiscovery(torrent, port, metrics, bootstrap=dht_bootstrap,
                                      timeout=min(timeout, 15.0), on_peers=found_peers,
@@ -1095,9 +1171,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         if remaining and use_lsd and not torrent.private:
             def lsd_peers(addresses):
                 for address in addresses:
-                    if address not in peers and len(peers) < 500:
-                        peers.append(address)
-                        peer_sources.setdefault(address, "lsd")
+                    if address not in known and len(peers) < 500:
+                        add_peer(address, "lsd")
                         metrics.lsd_peers += 1
                         schedule_changed.set()
             # Announce the local listen port: LAN peers reach us directly,

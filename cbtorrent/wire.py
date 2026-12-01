@@ -498,12 +498,62 @@ class Peer:
         await self.send(message(0 if choke else 1))
 
     async def advertise_have(self, index: int):
+        if self.advertise_have_nowait(index):
+            await self.drain()
+
+    def advertise_have_nowait(self, index: int) -> bool:
+        """Queue a HAVE without a coroutine; True when the caller must await drain().
+
+        Lets one verified piece fan out to every peer with plain writes instead
+        of a task per peer; only connections under write backpressure wait.
+        """
         if (not self.handshake_done or not self.seen_message
                 or self.writer.is_closing()
                 or (self.available_mask & (1 << index)) or index in self._advertised):
-            return
+            return False
         self._advertised.add(index)
-        await self.send(message(4, struct.pack("!I", index)))
+        return self.send_nowait(message(4, struct.pack("!I", index)))
+
+    def send_nowait(self, data) -> bool:
+        """The synchronous half of send(): queue `data` and count it.
+
+        Returns True when the transport is over its high-water mark (or is a
+        plain stream writer), so `await self.drain()` must follow, as in send().
+        """
+        nc = self._nc
+        if nc is not None:
+            nc.write(data)
+            self.metrics.wire_sent_bytes += len(data)
+            self.sent_bytes += len(data)
+            return nc.write_paused
+        fp = self._fast_proto
+        if fp is not None:
+            if fp._exc is not None:
+                raise fp._exc
+            if fp.transport is None or fp.transport.is_closing():
+                raise ConnectionResetError("connection already closed")
+            fp.transport.write(data)
+            self.metrics.wire_sent_bytes += len(data)
+            self.sent_bytes += len(data)
+            return not fp._drain_event.is_set()
+        if self.writer.is_closing():
+            raise ConnectionResetError("connection already closed")
+        self.writer.write(data)
+        self.metrics.wire_sent_bytes += len(data)
+        self.sent_bytes += len(data)
+        return True
+
+    async def drain(self):
+        """Wait out write backpressure after send_nowait(), bounded like send()."""
+        async with asyncio.timeout(self.timeout):
+            if self._nc is not None:
+                if self._nc.write_paused:
+                    await self._nc.drain()
+            elif self._fast_proto is not None:
+                if not self._fast_proto._drain_event.is_set():
+                    await self._fast_proto.drain()
+            else:
+                await self.writer.drain()
 
     async def read(self, size):
         if size == 0:
@@ -522,35 +572,8 @@ class Peer:
     async def send(self, data):
         # Writing to a dropped connection only makes asyncio log
         # "socket.send() raised exception." for every further write.
-        nc = self._nc
-        if nc is not None:
-            nc.write(data)
-            self.metrics.wire_sent_bytes += len(data)
-            self.sent_bytes += len(data)
-            if nc.write_paused:
-                async with asyncio.timeout(self.timeout):
-                    await nc.drain()
-            return
-        fp = self._fast_proto
-        if fp is not None:
-            if fp._exc is not None:
-                raise fp._exc
-            if fp.transport is None or fp.transport.is_closing():
-                raise ConnectionResetError("connection already closed")
-            fp.transport.write(data)
-            self.metrics.wire_sent_bytes += len(data)
-            self.sent_bytes += len(data)
-            if not fp._drain_event.is_set():
-                async with asyncio.timeout(self.timeout):
-                    await fp.drain()
-            return
-        if self.writer.is_closing():
-            raise ConnectionResetError("connection already closed")
-        self.writer.write(data)
-        self.metrics.wire_sent_bytes += len(data)
-        self.sent_bytes += len(data)
-        async with asyncio.timeout(self.timeout):
-            await self.writer.drain()
+        if self.send_nowait(data):
+            await self.drain()
 
     async def handshake(self, peer_id):
         await self.send(PROTOCOL + RESERVED + self.torrent.info_hash + peer_id)
