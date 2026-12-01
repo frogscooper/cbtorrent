@@ -217,73 +217,77 @@ class _RecordingPolicy(FlowNetPolicy):
 class SwarmSchedulingTests(unittest.IsolatedAsyncioTestCase):
     async def test_policy_inputs_equal_full_rescans_in_a_partial_swarm(self):
         """Every rarity rebuild, tail map, and unexplored count matches the old rescans."""
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            src = root / "src.bin"
-            src.write_bytes(random.Random(5).randbytes(96 * 16384 + 1000))
-            torrent = create(src, root / "t.torrent", piece_length=16384)
-            count = len(torrent.hashes)
-            rng = random.Random(9)
-            source = FileSource(torrent, src)
-            self.addCleanup(source.close)
-            servers, sources = [], []
-            for share in (1.0, 1.0, 0.3, 0.5, 0.6, 0.7):
-                part = source
-                if share < 1.0:
-                    part = FileSource.__new__(FileSource)
-                    part.__dict__.update(source.__dict__)
-                    part.verified = set(rng.sample(range(count), int(count * share)))
-                sources.append(part)
-                servers.append(SeedServer(torrent, part, max_clients=8))
-            ports = [await server.start("127.0.0.1", 0) for server in servers]
-            for server in servers:
-                self.addAsyncCleanup(server.close)
-            dead = []
-            for _ in range(3):
-                with socket.socket() as sock:
-                    sock.bind(("127.0.0.1", 0))
-                    dead.append(sock.getsockname()[1])
+        # Registered first so it runs last: Windows cannot delete files the
+        # seed servers and sources still hold until their cleanups close them.
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        tmp = tmpdir.name
+        root = Path(tmp)
+        src = root / "src.bin"
+        src.write_bytes(random.Random(5).randbytes(96 * 16384 + 1000))
+        torrent = create(src, root / "t.torrent", piece_length=16384)
+        count = len(torrent.hashes)
+        rng = random.Random(9)
+        source = FileSource(torrent, src)
+        self.addCleanup(source.close)
+        servers, sources = [], []
+        for share in (1.0, 1.0, 0.3, 0.5, 0.6, 0.7):
+            part = source
+            if share < 1.0:
+                part = FileSource.__new__(FileSource)
+                part.__dict__.update(source.__dict__)
+                part.verified = set(rng.sample(range(count), int(count * share)))
+            sources.append(part)
+            servers.append(SeedServer(torrent, part, max_clients=8))
+        ports = [await server.start("127.0.0.1", 0) for server in servers]
+        for server in servers:
+            self.addAsyncCleanup(server.close)
+        dead = []
+        for _ in range(3):
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                dead.append(sock.getsockname()[1])
 
-            rebuilds, tails, haves = [0], [0], []
-            real_buckets, real_have = client.rarity_buckets, Peer.advertise_have_nowait
+        rebuilds, tails, haves = [0], [0], []
+        real_buckets, real_have = client.rarity_buckets, Peer.advertise_have_nowait
 
-            def checked_buckets(masks, full_mask):
-                got = real_buckets(masks, full_mask)
-                self.assertEqual(got, reference_buckets(masks, full_mask.bit_length()))
-                rebuilds[0] += 1
-                return got
+        def checked_buckets(masks, full_mask):
+            got = real_buckets(masks, full_mask)
+            self.assertEqual(got, reference_buckets(masks, full_mask.bit_length()))
+            rebuilds[0] += 1
+            return got
 
-            def checked_tail(sessions, tail_mask):
-                got = tail_availability(sessions, tail_mask)
-                self.assertEqual(got, reference_tail(sessions, tail_mask))
-                tails[0] += 1
-                return got
+        def checked_tail(sessions, tail_mask):
+            got = tail_availability(sessions, tail_mask)
+            self.assertEqual(got, reference_tail(sessions, tail_mask))
+            tails[0] += 1
+            return got
 
-            def recorded_have(peer, index):
-                sent = real_have(peer, index)
-                if index in peer._advertised:
-                    haves.append((id(peer), index))
-                return sent
+        def recorded_have(peer, index):
+            sent = real_have(peer, index)
+            if index in peer._advertised:
+                haves.append((id(peer), index))
+            return sent
 
-            policy = _RecordingPolicy()
-            _CheckedUntried.checks = 0
-            with (mock.patch.object(client, "rarity_buckets", checked_buckets),
-                  mock.patch.object(client, "tail_availability", checked_tail),
-                  mock.patch.object(client, "UntriedPeers", _CheckedUntried),
-                  mock.patch.object(Peer, "advertise_have_nowait", recorded_have)):
-                report = await download(
-                    torrent, [("127.0.0.1", p) for p in ports + dead], root / "out.bin",
-                    policy=policy, use_trackers=False, use_dht=False, use_pex=False,
-                    timeout=5, piece_timeout=20, retry_delay=0.05)
-            self.assertTrue(report["complete"])
-            self.assertEqual((root / "out.bin").read_bytes(), src.read_bytes())
-            self.assertGreater(rebuilds[0], 0)
-            self.assertGreater(tails[0], 0)
-            self.assertGreater(_CheckedUntried.checks, 0)
-            self.assertTrue(policy.contexts)
-            # A HAVE fan-out never repeats a piece to the same connection.
-            self.assertTrue(haves)
-            self.assertEqual(len(haves), len(set(haves)))
+        policy = _RecordingPolicy()
+        _CheckedUntried.checks = 0
+        with (mock.patch.object(client, "rarity_buckets", checked_buckets),
+              mock.patch.object(client, "tail_availability", checked_tail),
+              mock.patch.object(client, "UntriedPeers", _CheckedUntried),
+              mock.patch.object(Peer, "advertise_have_nowait", recorded_have)):
+            report = await download(
+                torrent, [("127.0.0.1", p) for p in ports + dead], root / "out.bin",
+                policy=policy, use_trackers=False, use_dht=False, use_pex=False,
+                timeout=5, piece_timeout=20, retry_delay=0.05)
+        self.assertTrue(report["complete"])
+        self.assertEqual((root / "out.bin").read_bytes(), src.read_bytes())
+        self.assertGreater(rebuilds[0], 0)
+        self.assertGreater(tails[0], 0)
+        self.assertGreater(_CheckedUntried.checks, 0)
+        self.assertTrue(policy.contexts)
+        # A HAVE fan-out never repeats a piece to the same connection.
+        self.assertTrue(haves)
+        self.assertEqual(len(haves), len(set(haves)))
 
 
 if __name__ == "__main__":
