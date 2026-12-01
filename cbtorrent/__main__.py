@@ -96,7 +96,7 @@ async def seed_file(args):
             await asyncio.gather(*(update(url, "stopped") for url in tuple(started)))
 
 
-HEADLESS_COMMANDS = frozenset({"download", "seed", "create", "inspect", "benchmark", "gui"})
+HEADLESS_COMMANDS = frozenset({"download", "seed", "create", "inspect", "verify", "benchmark", "gui"})
 
 
 def normalize_argv(argv):
@@ -119,7 +119,7 @@ def build_parser():
     parser = argparse.ArgumentParser(
         description=(
         "Desktop GUI is the default (run with no arguments).\n"
-        "Use a subcommand for headless/CLI: download, seed, create, inspect, benchmark, gui."))
+        "Use a subcommand for headless/CLI: download, seed, create, inspect, verify, benchmark, gui."))
     commands = parser.add_subparsers(dest="command", required=False)
     get = commands.add_parser("download", help="download and share verified pieces")
     get.add_argument("torrent", help=".torrent path or quoted v1 magnet URI")
@@ -181,6 +181,14 @@ def build_parser():
     make.add_argument("--piece-length", type=int, default=256 * 1024)
     info = commands.add_parser("inspect", help="show torrent metadata")
     info.add_argument("torrent", type=Path)
+    check = commands.add_parser(
+        "verify", help="read-only hash check of a completed download (exit 0 ok, 1 bad/missing, 2 error)")
+    check.add_argument("torrent", type=Path)
+    check.add_argument("--file", type=Path, required=True,
+                       help="downloaded file, or root directory containing the torrent files")
+    check.add_argument("--json", action="store_true", help="print the full JSON report")
+    check.add_argument("--report", type=Path, help="also save the JSON report (new file only)")
+    check.add_argument("--progress", action="store_true", help="print hashing progress to stderr")
     bench = commands.add_parser("benchmark", help="paired local-TCP heuristic/bandit trials")
     bench.add_argument("--trials", type=int, default=3)
     bench.add_argument("--size-mib", type=float, default=1)
@@ -224,11 +232,34 @@ def write_report(path, report):
             stream.write("\n")
 
 
+def run_verify(args):
+    """Exit 0 when complete and correct, 1 for bad or missing pieces, 2 for usage/IO errors."""
+    from .verify import format_report, stderr_progress, verify_payload
+    try:
+        if args.report is not None and (args.report.exists() or args.report.is_symlink()):
+            raise FileExistsError(f"report already exists: {args.report}")
+        torrent = Torrent.load(args.torrent)
+        report = verify_payload(torrent, args.file,
+                                progress=stderr_progress if args.progress else None)
+        if args.report is not None:
+            # Exclusive create; unlike other reports, never create parent directories.
+            with args.report.open("x", encoding="utf-8") as stream:
+                json.dump(report, stream, indent=2)
+                stream.write("\n")
+    except (OSError, ValueError, OverflowError) as error:
+        print(f"verify: {describe_error(error)}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2) if args.json else format_report(report))
+    return 0 if report["complete"] else 1
+
+
 def main(argv=None):
     argv = normalize_argv(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(argv)
     if not args.command:
         args = build_parser().parse_args(["gui"])
+    if args.command == "verify":
+        return run_verify(args)
     try:
         report_path = getattr(args, "report", None)
         if report_path and report_path.exists():
