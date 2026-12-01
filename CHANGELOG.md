@@ -8,6 +8,14 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 
 ### Added
 
+- BEP 14 Local Service Discovery (`cbtorrent/lsd.py`): public downloads and
+  seeds announce on the LAN multicast group (`239.192.152.143:6771`, IPv6
+  `[ff15::efc0:988f]:6771` best effort) at start and every 5 minutes, and admit
+  matching announces as `lsd` candidates. Strict bounded parsing, cookie
+  self-filtering, per-source admission limits, never for private torrents.
+  CLI `--no-lsd` for `download`, `seed`, and `gui`; Python `download(use_lsd=False)`
+  by default. Reports add `lsd_*` counters and `lsd_errors` (#PR).
+
 - Optional Zig data plane (`native/src/`, `build.zig`, `cbtorrent/native.py`):
   native TCP framing, request table, block assembly, CANCEL handling, uploads
   from disk, SHA-NI SHA-1, GIL-free verify-and-write, and multi-threaded resume

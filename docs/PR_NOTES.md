@@ -763,3 +763,24 @@ then `NativeMseTests` in `tests/test_native.py`.
 `python -m cbtorrent.native build`, then `python -m unittest tests.test_native`.
 Restore and rebuild.
 
+
+## [#PR — Local Service Discovery (BEP 14)](https://github.com/frogscooper/cbtorrent/pull/PR)
+
+**What changed:** cbtorrent can now find peers on your own LAN. Public downloads
+and seeds shout a small `BT-SEARCH` datagram to a multicast group, and listen for
+other clients doing the same.
+
+**How it works:** `LsdService` in `cbtorrent/lsd.py` owns one multicast socket: it
+announces at start and every 5 minutes, and parses what it hears. `LsdDiscovery`
+runs IPv4 (and IPv6 when possible) for one torrent. In `client.py`, each new peer
+— source IP plus announced port — joins the same candidate list as DHT and PEX,
+tagged `lsd`.
+
+**Rule:** announces are untrusted. Parsing is strict and size-bounded, our own
+cookie is ignored, each sender is rate-limited, and private torrents never use LSD.
+
+**Read first:** `parse_announce` and `LsdService._received` in `cbtorrent/lsd.py`,
+then `tests/test_lsd.py`.
+
+**Try yourself:** In `_received`, remove the cookie check and run
+`python -m unittest tests.test_lsd`. Which test notices you discovering yourself?

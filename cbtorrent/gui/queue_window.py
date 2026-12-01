@@ -31,7 +31,7 @@ def create_window(torrent: Path | None = None, output: Path | None = None, *, pe
         timeout=15.0, piece_timeout=120.0, pipeline=8, concurrency=4,
         max_connections=16, policy_name="flownet",
         session_path: Path | None = None, use_dht=True, dht_bootstrap=None, metadata_timeout=60.0, root=None,
-        port_mapping=False):
+        port_mapping=False, use_lsd=True):
     _NO_DISPLAY = (
         "Desktop GUI needs a display and tkinter. Install the OS tk package "
         "(e.g. python3-tk) or use `cbtorrent download` instead."
@@ -55,7 +55,7 @@ def create_window(torrent: Path | None = None, output: Path | None = None, *, pe
     selected_id: list[str | None] = [None]
     download_opts = dict(
         peers=list(peers), resume=resume, use_trackers=use_trackers,
-        use_dht=use_dht, dht_bootstrap=dht_bootstrap,
+        use_dht=use_dht, dht_bootstrap=dht_bootstrap, use_lsd=use_lsd,
         listen_host=listen_host, listen_port=listen_port, timeout=timeout,
         piece_timeout=piece_timeout, pipeline=pipeline, concurrency=concurrency,
         max_connections=max_connections, port_mapping=port_mapping,
@@ -266,6 +266,7 @@ def create_window(torrent: Path | None = None, output: Path | None = None, *, pe
                 meta, download_opts["peers"], output_path, resume=use_resume,
                 use_trackers=download_opts["use_trackers"],
                 use_dht=download_opts["use_dht"], dht_bootstrap=download_opts["dht_bootstrap"],
+                use_lsd=download_opts["use_lsd"],
                 listen_host=download_opts["listen_host"],
                 listen_port=download_opts["listen_port"],
                 timeout=download_opts["timeout"],
