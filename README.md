@@ -752,6 +752,19 @@ sum both DHT nodes, and `tracker_response_bytes` sums both families' announces
 (`tracker_requests` still counts one per announce), so these counters are not
 comparable with IPv4-only reports from before this change.
 
+Dual-stack vs IPv4-only on public swarms
+([report](benchmarks/live-ipv6-vs-ipv4-20261201.json)): Debian and Arch netinst
+ISOs, 4 rounds, FlowNet, native core, CLI defaults, one home Wi-Fi connection with
+native IPv6. ufw drops unsolicited inbound, so every peer was outbound. All 16
+downloads completed. Paired IPv4-only/dual-stack ratios over 8 pairs: completion
+time median 1.00 (range 0.79–1.34), CPU median 0.94 (0.84–1.15), so dual-stack
+used slightly more CPU (two DHT nodes, two announces) and was no faster. IPv6
+carried 23% of connections and 24% of received bytes overall (0–53% per
+download); one Arch dual-stack download found no IPv6 peers because its IPv6 DHT
+lookup got no replies. Dual-stack trials exited 0.13–0.15 s after completion,
+like IPv4-only ones. This is one network at one time; well-seeded ISOs are
+bandwidth-bound here, so more peers did not mean faster downloads.
+
 Download reports include `transport_stats`: outbound connections and their wire
 bytes per transport (`tcp`, `tcp+mse`, `utp`, `utp+mse`), counted when each
 connection closes (open ones at report time). MSE handshake bytes and incoming

@@ -777,7 +777,8 @@ opens a second, IPv6-only listener. Peer connections need no change: the Zig dat
 plane takes any socket.
 
 **Rule:** the two DHTs never share contacts, and a slow IPv6 path must never delay
-IPv4 results (a 2 s grace after the first answer).
+IPv4 results (a 2 s grace after the first answer). On two live swarms dual-stack was
+no faster (median ratio 1.00 over 8 pairs) though IPv6 carried 24% of bytes.
 
 **Read first:** `DhtDiscovery` in `cbtorrent/dht.py`, `_dual` in
 `cbtorrent/tracker.py`, then `tests/test_ipv6.py`.
