@@ -5,13 +5,14 @@ const sha1 = @import("sha1.zig");
 const store = @import("store.zig");
 const conn = @import("conn.zig");
 const rc4 = @import("rc4.zig");
+const create = @import("create.zig");
 
 const Store = store.Store;
 const Conn = conn.Conn;
 const PieceState = conn.PieceState;
 const Event = conn.Event;
 
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
 export fn cb_abi_version() u32 {
     return ABI_VERSION;
@@ -45,6 +46,22 @@ export fn cb_rc4_free(r: *rc4.Rc4) void {
 
 export fn cb_rc4_crypt(r: *rc4.Rc4, in: [*]const u8, out: [*]u8, n: usize) void {
     r.crypt(in[0..n], out[0..n]);
+}
+
+// ----------------------------------------------------------------- create
+
+/// Hash the pieces of `nfiles` files below `root` (torrent creation) into
+/// out[0 .. npieces*20] on `threads` workers. Returns npieces or a negative code.
+export fn cb_create_hash(
+    root: [*:0]const u8,
+    nfiles: u32,
+    rels: [*]const [*:0]const u8,
+    lengths: [*]const u64,
+    piece_length: u64,
+    threads: u32,
+    out: [*]u8,
+) i64 {
+    return create.hashFilesAt(root, nfiles, rels, lengths, piece_length, threads, out);
 }
 
 // ------------------------------------------------------------------ store
@@ -262,4 +279,5 @@ test {
     _ = store;
     _ = conn;
     _ = rc4;
+    _ = create;
 }
