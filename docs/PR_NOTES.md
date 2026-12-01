@@ -719,6 +719,3 @@ kernel grows the window as needed.
 
 **Try yourself:** Run `ss -tmi` during a download and watch `rcv_space` grow.
 Then set `SO_RCVBUF` again and compare.
-
-Also included: unused helpers in `webseed.py` (`_ssl_context`, `_resolved_urls`)
-that nothing calls yet.

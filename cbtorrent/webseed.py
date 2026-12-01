@@ -15,14 +15,6 @@ from urllib.parse import quote, urljoin, urlsplit
 MAX_HEADER_BYTES = 16 * 1024
 MAX_REDIRECTS = 3
 MAX_RANGE_BYTES = 4 * 1024 * 1024
-_SSL_CTX: ssl.SSLContext | None = None
-
-
-def _ssl_context() -> ssl.SSLContext:
-    global _SSL_CTX
-    if _SSL_CTX is None:
-        _SSL_CTX = ssl.create_default_context()
-    return _SSL_CTX
 
 
 class WebSeedError(OSError):
@@ -61,7 +53,6 @@ class WebSeedClient:
         self._conn_key: tuple[str, str, int] | None = None
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
-        self._resolved_urls: dict[str, str] = {}
 
     def _file_url(self, file_parts: tuple[str, ...] | None = None) -> str:
         if file_parts is None:
