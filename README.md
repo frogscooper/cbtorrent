@@ -405,6 +405,35 @@ Local two-terminal smoke test: omit `--tracker` when creating, seed with
 complete file before serving and runs until Ctrl+C. A download exits when the file is
 done; keep seeding with `seed` if you want to stay available.
 
+### Verify a completed download
+
+```bash
+python -m cbtorrent verify sample.torrent --file sample.bin
+python -m cbtorrent verify folder.torrent --file downloads/my-folder --json --report verify-run.json
+```
+
+`verify` hashes every piece of a finished file (or multi-file root directory)
+against the torrent and changes nothing: it never creates, truncates, or writes
+payload files. `--report` is an exclusive write of the same JSON that `--json`
+prints, and its parent directory must already exist. `--progress` prints piece
+counts to stderr (the native engine reports only start and end).
+
+Each piece is *ok*, *bad* (all bytes present, SHA-1 differs), or *missing* (some
+byte lies past the end of a short or absent file). The report lists piece runs
+as inclusive `[first, last]` pairs, `bytes` totals per class, and each problem
+file with its expected `length`, actual `size` (`null` when absent), a `status`
+of `ok`, `missing`, or `size_mismatch`, and the bad/missing pieces it overlaps.
+A bad piece that crosses a file boundary is listed under every file it touches.
+`elapsed_seconds` covers the layout scan plus hashing; `mib_per_second` is
+`bytes.hashed` (bytes of present pieces) over that time.
+
+When the Zig core is active and every file exists, hashing runs on the native
+store's multi-threaded rehash (`engine: "native"`); otherwise Python hashes the
+pieces in order. Both give identical classifications. Payload paths follow the
+download and seed rules: symlinks anywhere in the path and non-regular files are
+refused. Exit codes: `0` complete and correct, `1` any bad or missing piece or a
+file of the wrong size, `2` usage or I/O errors (including refused paths).
+
 ### DHT discovery
 
 The CLI and desktop GUI enable IPv4 DHT for public torrents. It discovers peers

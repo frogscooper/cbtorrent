@@ -8,6 +8,12 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 
 ### Added
 
+- `python -m cbtorrent verify TORRENT --file PATH [--json] [--report FILE] [--progress]`
+  (`cbtorrent/verify.py`): read-only per-piece check of a completed single- or
+  multi-file download. Reports ok/bad/missing pieces and bytes, the files holding
+  bad or missing pieces, elapsed time and MiB/s. Uses the native parallel rehash
+  when active, else Python. Exit 0 complete, 1 bad/missing, 2 usage/I/O error.
+
 - BEP 14 Local Service Discovery (`cbtorrent/lsd.py`): public downloads and
   seeds announce on the LAN multicast group (`239.192.152.143:6771`, IPv6
   `[ff15::efc0:988f]:6771` best effort) at start and every 5 minutes, and admit
