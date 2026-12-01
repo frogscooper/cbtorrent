@@ -764,7 +764,7 @@ then `NativeMseTests` in `tests/test_native.py`.
 Restore and rebuild.
 
 
-## #NN — IPv6: dual-stack listener, BEP 32 DHT, and dual-family tracker announces
+## [#34](https://github.com/frogscooper/cbtorrent/pull/34) — IPv6: dual-stack listener, BEP 32 DHT, and dual-family tracker announces
 
 **What changed:** cbtorrent now finds and serves peers over IPv6 too. With the
 default `--listen-host 0.0.0.0` it listens on both families at one port, runs an

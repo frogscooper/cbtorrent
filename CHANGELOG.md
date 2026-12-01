@@ -34,7 +34,7 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   and redacts bare IPv6 addresses. The DHT cache stores IPv6 contacts. Live
   Debian/Arch swarms, 4 rounds, 16/16 completed: IPv4-only/dual completion
   ratio median 1.00 (0.79–1.34, 8 pairs); IPv6 carried 24% of received bytes
-  (`benchmarks/live-ipv6-vs-ipv4-20261201.json`; outbound peers only) (#NN).
+  (`benchmarks/live-ipv6-vs-ipv4-20261201.json`; outbound peers only) (#34).
 - Desktop window icon and README mark from the packaged catboy `cb` logo
   (`cbtorrent/assets`) (#27).
 - BEP 10 `reqq` queue-depth negotiation (advertising `reqq=250`, parsing and
