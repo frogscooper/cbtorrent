@@ -160,7 +160,7 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   MiB/s with jitter-induced reordering, about half the CPU per MiB
   (`benchmarks/utp-paired-20261201.json`). qBittorrent v5.3 interop 16/16.
   Writers expose `get_extra_info("utp_stats")`. New
-  `benchmarks/run_utp_throughput.py` and `tests/test_utp.py`.
+  `benchmarks/run_utp_throughput.py` and `tests/test_utp.py` (#40).
 
 - Download reports add `transport_stats` (outbound connections and wire bytes per
   `tcp`, `tcp+mse`, `utp`, `utp+mse`) and `native_core`; `benchmarks/run_live.py`

@@ -809,7 +809,7 @@ then `tests/test_verify.py`.
 work out by hand from `piece_length` why that piece number is reported.
 
 
-## Faster uTP transport
+## [#40 — Faster uTP transport](https://github.com/frogscooper/cbtorrent/pull/40)
 
 **What changed:** uTP moves about 2.5x more data per second on loopback at half
 the CPU, and no longer mistakes reordered packets for lost ones.
