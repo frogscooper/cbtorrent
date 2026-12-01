@@ -700,3 +700,22 @@ garbage. Tests compare it with the Python cipher and with RFC 6229 vectors.
 
 **Try yourself:** In `rc4.zig`, change `s[(si + sj) & 0xff]` to `s[si]`, rebuild,
 and run that test. Then undo the change and rebuild.
+
+## [#31 — Python TCP receive buffers](https://github.com/frogscooper/cbtorrent/pull/31)
+
+**What changed:** When the native core is off, and for encrypted connections,
+peers use the Python transport `_FastTcpProtocol` in `cbtorrent/wire.py`. It no
+longer sets `SO_RCVBUF`, and it buffers up to 4 MiB before pausing (was 1 MiB).
+
+**How it works:** On Linux, setting `SO_RCVBUF` fixes the socket's receive buffer
+and turns off kernel auto-tuning. A far-away fast peer can only send one window
+per round trip, so a fixed 256 KiB window limits it. Without the setting, the
+kernel grows the window as needed.
+
+**Tradeoff:** Each connection can now hold four times more unparsed data, up to
+256 MiB across 64 connections.
+
+**Read first:** `_FastTcpProtocol.connection_made` and `data_received`.
+
+**Try yourself:** Run `ss -tmi` during a download and watch `rcv_space` grow.
+Then set `SO_RCVBUF` again and compare.
