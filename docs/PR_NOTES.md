@@ -787,3 +787,47 @@ then `tests/test_create.py`.
 **Try yourself:** In `_open_below`, delete the `st_size != length` check. Then
 run `CBTORRENT_NATIVE=off python -m unittest tests.test_create`. Which file
 change now goes unnoticed?
+
+## [#35 — Local Service Discovery (BEP 14)](https://github.com/frogscooper/cbtorrent/pull/35)
+
+**What changed:** cbtorrent can now find peers on your own LAN. Public downloads
+and seeds shout a small `BT-SEARCH` datagram to a multicast group, and listen for
+other clients doing the same.
+
+**How it works:** `LsdService` in `cbtorrent/lsd.py` owns one multicast socket: it
+announces at start and every 5 minutes, and parses what it hears. `LsdDiscovery`
+runs IPv4 (and IPv6 when possible) for one torrent. In `client.py`, each new peer
+— source IP plus announced port — joins the same candidate list as DHT and PEX,
+tagged `lsd`.
+
+**Rule:** announces are untrusted. Parsing is strict and size-bounded, our own
+cookie is ignored, each sender is rate-limited, and private torrents never use LSD.
+
+**Read first:** `parse_announce` and `LsdService._received` in `cbtorrent/lsd.py`,
+then `tests/test_lsd.py`.
+
+**Try yourself:** In `_received`, remove the cookie check and run
+`python -m unittest tests.test_lsd`. Which test notices you discovering yourself?
+
+
+## [#36 — Read-only `verify` command](https://github.com/frogscooper/cbtorrent/pull/36)
+
+**What changed:** `python -m cbtorrent verify TORRENT --file PATH` checks a finished
+download against its torrent and says which pieces and files are wrong, without
+touching the files.
+
+**How it works:** `_Layout` in `cbtorrent/verify.py` first looks at every file
+(refusing symlinks and special files) and records how many bytes exist. A piece
+with any byte past the end of a short or absent file is *missing*; the rest are
+hashed: by the Zig store's parallel `rehash` when it is active and every file
+exists, otherwise by Python. A present piece that fails SHA-1 is *bad*.
+`verify_payload` then maps pieces back to the files they overlap.
+
+**Rule:** read-only. Payload files are opened read-only and never created or
+resized; only `--report` is written, exclusively. Exit 0 ok, 1 bad/missing, 2 error.
+
+**Read first:** `verify_payload` and `_Layout.present` in `cbtorrent/verify.py`,
+then `tests/test_verify.py`.
+
+**Try yourself:** Corrupt one byte of a downloaded file, run `verify --json`, and
+work out by hand from `piece_length` why that piece number is reported.
