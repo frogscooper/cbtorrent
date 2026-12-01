@@ -809,7 +809,7 @@ then `tests/test_verify.py`.
 work out by hand from `piece_length` why that piece number is reported.
 
 
-## [#PRNUM — Less downloader CPU per MiB](https://github.com/frogscooper/cbtorrent/pull/PRNUM)
+## [#39 — Less downloader CPU per MiB](https://github.com/frogscooper/cbtorrent/pull/39)
 
 **What changed:** the scheduler stops redoing whole-swarm work for every decision.
 Downloads use 9–24% less CPU (median, both modes) on a loopback swarm.
