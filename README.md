@@ -860,10 +860,45 @@ and their CPU (10–18 s per download, about 15 ms per MiB) went mostly to work
 outside the data plane, not to framing or hashing. uTP carried no connections
 and MSE carried at most 1.3% of bytes in any download.
 
+### uTP throughput (loopback)
+
+`benchmarks/run_utp_throughput.py` compares this checkout's BEP 29 uTP with
+another checkout (`--baseline-root`) on one machine. Each run is a fresh seeder
+process and a fresh downloader process with one connection; arms are interleaved
+and rotated per trial, and each process runs from its own checkout (the report
+records the imported `utp_module`). `cpu_seconds` is per process: the downloader
+around `download()`, the seeder from listening until shutdown. Networks:
+`clean` (direct loopback), `lossy` (a relay process drops each datagram with
+probability `--loss` and delays it `--delay-ms` each way), and `reorder` (the
+relay drops nothing and delays each datagram `--delay-ms` plus uniform
+0..`--jitter-ms`). TCP runs on `clean` only, for context. uTP writers also expose
+per-connection counters through `get_extra_info("utp_stats")` (packets, ACKs,
+fast/timeout/spurious retransmits, SACKed packets, timeouts, cwnd, rto).
+
+Batched receive with deferred ACKs, prebuilt frames, SACKed packets leaving the
+window, one retransmission timer, and a RACK reordering window
+([report](benchmarks/utp-paired-20261201.json); baseline `origin/improvements`
+7cad528; 9 trials per arm, 0 failures, every output byte-identical; Python 3.14,
+16 CPUs, `CBTORRENT_NATIVE=off`; median, with per-trial range):
+
+| uTP arm | before | after | downloader CPU per MiB |
+|---|---|---|---|
+| clean, 64 MiB | 23.1 (17.4–25.6) MiB/s | 55.0 (45.8–58.5) MiB/s | 38.2 → 18.5 ms |
+| lossy (1%, 5 ms), 16 MiB | 1.6 (1.5–1.9) MiB/s | 1.9 (1.7–1.9) MiB/s | 45.6 → 27.3 ms |
+| reorder (5 ms + 0–4 ms), 16 MiB | 0.8 (0.8–0.8) MiB/s | 6.8 (6.1–7.3) MiB/s | 62.3 → 32.0 ms |
+
+The new code was faster in 9/9 paired trials on clean and reorder, 8/9 on lossy.
+TCP on the same machine: 127 MiB/s. At 1% loss, throughput is set by congestion control (one cwnd
+halving per lossy window), not per-packet cost. Before, any 3 SACKs counted as a
+loss, so reordering caused spurious resends and halvings. Loopback with an
+artificial relay says nothing about public swarms; qBittorrent v5.3 uTP and
+MSE-over-uTP interop still passes
+([report](benchmarks/qbittorrent-utp-interop-20261201.json), 16/16 cases).
+
 ## Implemented
 
 - Bounded bencoding; single-file and multi-file v1 metainfo; canonical info hashing
-- TCP and BEP 29 uTP (`cbtorrent/utp.py`, LEDBAT delay congestion control, SACK/retransmit, `--transport tcp|auto|utp`)
+- TCP and BEP 29 uTP (`cbtorrent/utp.py`, LEDBAT delay congestion control, SACK, RACK-style fast retransmit, batched receive with deferred ACKs, `--transport tcp|auto|utp`)
 - MSE/PE protocol encryption (`cbtorrent/mse.py`, 768-bit DH + RC4 with bounded padding and deadlines, `--encryption off|auto|prefer|require`)
 - Handshake, bitfield/have, BEP 6 Fast Extension (`HAVE_ALL`, `HAVE_NONE`, `SUGGEST_PIECE`, `REJECT_REQUEST`, `ALLOWED_FAST`), choke, pipelined 16 KiB requests, and bounded outbound Tit-for-Tat reciprocity (`ChokeController`)
 - Concurrent pieces, rarest-first among known peers, bounded connection cache, safe hash-verified resume, and direct sparse multi-file storage with instant O(1) directory publication (zero 2× disk space copy)
