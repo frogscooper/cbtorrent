@@ -8,6 +8,7 @@ from hashlib import sha1
 from pathlib import Path
 from time import perf_counter
 
+from . import native
 from .metrics import Metrics
 from .dht import DhtDiscovery
 from .diagnostics import describe_error, install_reset_filter
@@ -335,8 +336,40 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             await asyncio.gather(*(peer.pex_update() for peer in connected
                                    if peer.handshaken), return_exceptions=True)
 
+    # Outbound connections per transport, and their wire bytes: closed sessions are
+    # added when they close, live ones at report time (MSE handshake bytes excluded).
+    transport_stats = {}
+    transport_live = {}
+
+    def transport_entry(name):
+        return transport_stats.setdefault(
+            name, dict(connections=0, wire_received_bytes=0, wire_sent_bytes=0))
+
+    def close_transport(peer):
+        name = transport_live.pop(id(peer), None)
+        if name is not None:
+            entry = transport_entry(name)
+            entry["wire_received_bytes"] += peer.received_bytes
+            entry["wire_sent_bytes"] += peer.sent_bytes
+
+    def open_transport(peer, name):
+        transport_entry(name)["connections"] += 1
+        transport_live[id(peer)] = name
+        peer.on_close = close_transport
+
+    def transport_report():
+        totals = {name: dict(entry) for name, entry in transport_stats.items()}
+        for peer in sessions.values():
+            name = transport_live.get(id(peer))
+            if name is not None:
+                totals[name]["wire_received_bytes"] += peer.received_bytes
+                totals[name]["wire_sent_bytes"] += peer.sent_bytes
+        return totals
+
     def report(complete=False):
         result = metrics.report(complete=complete)
+        result["transport_stats"] = transport_report()
+        result["native_core"] = native.active()
         result["policy"] = type(policy).__name__
         result["peer_observations"] = {f"{host}:{peer_port}": asdict(value)
                                        for (host, peer_port), value in observations.items()}
@@ -502,6 +535,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 raise
         peer = Peer(reader, writer, torrent, metrics, timeout, pex=make_pex(writer),
                     upload_source=storage, on_upload_interest=choke_wake.set)
+        name = ("utp" if transport == "utp" or address in utp_peers else "tcp") + ("+mse" if use_mse else "")
+        open_transport(peer, name)
         sessions[address] = peer
         step[0] = "handshake"
         try:

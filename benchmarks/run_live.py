@@ -4,6 +4,10 @@ Run from the checkout:
     python benchmarks/run_live.py --torrent A.torrent --torrent B.torrent \
         --policies heuristic,adaptive --rounds 3 --report benchmarks/live-NEW.json
 
+`--native-modes off,require` runs every policy once per CBTORRENT_NATIVE mode
+(variants such as `flownet@python` and `flownet@native`), paired against the
+first mode, to compare the pure-Python and Zig data planes on real swarms.
+
 Each trial is a separate `python -m cbtorrent download` process with a hard
 wall-clock deadline, writing into a fresh temporary directory that is deleted
 afterwards. Within each round the policies run back to back in a seeded random
@@ -16,6 +20,7 @@ these swarms at this time from this network, not public swarms in general.
 """
 import argparse
 import json
+import os
 import platform
 import random
 import re
@@ -37,7 +42,13 @@ KEPT_METRICS = ("complete", "completion_seconds", "elapsed_seconds", "cpu_second
                 "hash_failures", "peers_banned", "endgame_duplicate_bytes",
                 "tracker_requests", "tracker_failures", "dht_requests", "dht_failures",
                 "dht_peers", "pex_peers", "policy_seconds", "peer_failure_phases",
-                "incoming_peers", "policy_diagnostics")
+                "incoming_peers", "policy_diagnostics", "transport_stats", "native_core")
+NATIVE_MODES = ("off", "auto", "require")
+MODE_LABEL = {"off": "python", "auto": "auto", "require": "native"}
+
+
+def variant_name(policy, mode):
+    return policy if mode is None else f"{policy}@{MODE_LABEL[mode]}"
 
 
 ADDRESS = re.compile(r"\[[0-9A-Fa-f:.]+\](:\d+)?|\b(?:\d{1,3}\.){3}\d{1,3}(:\d+)?\b")
@@ -54,16 +65,18 @@ def label(torrent):
     return text if text.startswith("magnet:") else Path(text).name
 
 
-def plan(torrents, policies, rounds, seed):
-    """Return trials in run order: per round, per torrent, policies shuffled."""
+def plan(torrents, policies, rounds, seed, native_modes=(None,)):
+    """Return trials in run order: per round, per torrent, variants shuffled."""
     rng = random.Random(seed)
     trials = []
+    variants = [(policy, mode) for policy in policies for mode in native_modes]
     for round_index in range(rounds):
         for torrent in torrents:
-            order = list(policies)
+            order = list(variants)
             rng.shuffle(order)
-            for position, policy in enumerate(order):
+            for position, (policy, mode) in enumerate(order):
                 trials.append(dict(round=round_index, torrent=torrent, policy=policy,
+                                   native_mode=mode, variant=variant_name(policy, mode),
                                    position=position))
     return trials
 
@@ -82,8 +95,11 @@ def run_trial(trial, deadline, extra_args, command=download_command):
     started = time.monotonic()
     outcome, stderr_tail, exit_code = "ok", "", None
     try:
+        env = None
+        if trial.get("native_mode") is not None:
+            env = dict(os.environ, CBTORRENT_NATIVE=trial["native_mode"])
         process = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True,
-                                 errors="replace", timeout=deadline)
+                                 errors="replace", timeout=deadline, env=env)
         exit_code = process.returncode
         stderr_tail = process.stderr[-2000:]
         if exit_code != 0:
@@ -118,19 +134,30 @@ def median(values):
     return statistics.median(values) if values else None
 
 
-def summarize(rows, policies):
-    """Per torrent and policy: counts, medians over completed runs, failures."""
+def transport_totals(metrics_list):
+    """Sum per-transport connections and wire bytes over completed runs."""
+    totals = {}
+    for m in metrics_list:
+        for name, entry in (m.get("transport_stats") or {}).items():
+            slot = totals.setdefault(name, dict(connections=0, wire_received_bytes=0, wire_sent_bytes=0))
+            for key in slot:
+                slot[key] += entry.get(key, 0)
+    return totals
+
+
+def summarize(rows, variants):
+    """Per torrent and variant: counts, medians over completed runs, failures."""
     summary = []
     for torrent in dict.fromkeys(r["torrent"] for r in rows):
-        for policy in policies:
-            runs = [r for r in rows if r["torrent"] == torrent and r["policy"] == policy]
+        for variant in variants:
+            runs = [r for r in rows if r["torrent"] == torrent and r.get("variant", r["policy"]) == variant]
             done = [r["metrics"] for r in runs if r["complete"]]
             phases = {}
             for r in runs:
                 for phase, count in ((r["metrics"] or {}).get("peer_failure_phases") or {}).items():
                     phases[phase] = phases.get(phase, 0) + count
             summary.append(dict(
-                torrent=torrent, policy=policy, attempts=len(runs), completed=len(done),
+                torrent=torrent, variant=variant, attempts=len(runs), completed=len(done),
                 outcomes={o: sum(r["outcome"] == o for r in runs)
                           for o in dict.fromkeys(r["outcome"] for r in runs)},
                 median_completion_seconds=median(m["completion_seconds"] for m in done),
@@ -138,26 +165,29 @@ def summarize(rows, policies):
                 median_wire_received_bytes=median(m["wire_received_bytes"] for m in done),
                 median_wasted_payload_bytes=median(m["wasted_payload_bytes"] for m in done),
                 median_connections=median(m["connections"] for m in done),
+                median_cpu_seconds=median(m.get("cpu_seconds") for m in done),
+                cpu_seconds=[round(m["cpu_seconds"], 2) for m in done if m.get("cpu_seconds") is not None],
+                transport_totals=transport_totals(done),
                 peer_failure_phases_total=phases))
     return summary
 
 
-def paired_ratios(rows, baseline, policies):
-    """Per round and torrent, completion time of each policy divided by baseline."""
+def paired_ratios(rows, baseline, variants, key="completion_seconds"):
+    """Per round and torrent, each variant's `key` divided by the baseline's."""
     ratios = {}
-    for policy in policies:
-        if policy == baseline:
+    for variant in variants:
+        if variant == baseline:
             continue
         values = []
         for r in rows:
-            if r["policy"] != policy or not r["complete"]:
+            if r.get("variant", r["policy"]) != variant or not r["complete"]:
                 continue
-            base = [b for b in rows if b["policy"] == baseline and b["complete"]
+            base = [b for b in rows if b.get("variant", b["policy"]) == baseline and b["complete"]
                     and b["round"] == r["round"] and b["torrent"] == r["torrent"]]
-            if base:
-                values.append(r["metrics"]["completion_seconds"] / base[0]["metrics"]["completion_seconds"])
-        ratios[policy] = dict(pairs=len(values), median_ratio=median(values),
-                              ratios=[round(v, 3) for v in values])
+            if base and r["metrics"].get(key) is not None and base[0]["metrics"].get(key):
+                values.append(r["metrics"][key] / base[0]["metrics"][key])
+        ratios[variant] = dict(pairs=len(values), median_ratio=median(values),
+                               ratios=[round(v, 3) for v in values])
     return ratios
 
 
@@ -177,6 +207,8 @@ def main(argv=None):
     parser.add_argument("--torrent", action="append", required=True,
                         help=".torrent path or quoted magnet (repeatable)")
     parser.add_argument("--policies", default="flownet")
+    parser.add_argument("--native-modes", default="",
+                        help="comma-separated CBTORRENT_NATIVE modes (off,auto,require) to pair")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--deadline", type=float, default=1800.0,
                         help="wall-clock seconds before a trial is killed")
@@ -190,6 +222,10 @@ def main(argv=None):
     unknown = set(policies) - set(POLICIES)
     if unknown or not policies:
         parser.error(f"unknown policies: {sorted(unknown)}")
+    modes = tuple(m.strip() for m in args.native_modes.split(",") if m.strip()) or (None,)
+    if any(m is not None and m not in NATIVE_MODES for m in modes) or len(set(modes)) != len(modes):
+        parser.error(f"--native-modes must be distinct values from {NATIVE_MODES}")
+    variants = [variant_name(p, m) for p in policies for m in modes]
     if args.rounds < 1 or args.deadline <= 0:
         parser.error("--rounds and --deadline must be positive")
     if args.report.exists():
@@ -198,25 +234,27 @@ def main(argv=None):
 
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     rows = []
-    trials = plan(args.torrent, policies, args.rounds, args.seed)
+    trials = plan(args.torrent, policies, args.rounds, args.seed, modes)
     for index, trial in enumerate(trials, 1):
         row = run_trial(trial, args.deadline, extra)
         rows.append(row)
         seconds = (row["metrics"] or {}).get("completion_seconds")
         print(f"[{index}/{len(trials)}] round {trial['round'] + 1} {Path(str(trial['torrent'])).name} "
-              f"{trial['policy']}: {row['outcome']}"
+              f"{trial['variant']}: {row['outcome']}"
               + (f" {seconds:.1f}s" if seconds else f" ({row['wall_seconds']:.0f}s)"), flush=True)
 
     report = dict(
-        schema_version=1, suite="live-swarm", started_utc=started,
+        schema_version=2, suite="live-swarm", started_utc=started,
         finished_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         code_commit=git_commit(), python=platform.python_version(),
-        platform=platform.platform(), policies=list(policies), rounds=args.rounds,
+        platform=platform.platform(), policies=list(policies),
+        native_modes=[m for m in modes if m is not None], variants=variants, rounds=args.rounds,
         deadline_seconds=args.deadline, seed=args.seed, extra_args=extra, note=args.note,
         caveat=("Public swarms at one time from one network. Swarm state changes between "
                 "trials; interleaving reduces but does not remove that drift. Small samples."),
-        summary=summarize(rows, policies),
-        paired_vs_baseline=paired_ratios(rows, policies[0], policies),
+        summary=summarize(rows, variants),
+        paired_vs_baseline=paired_ratios(rows, variants[0], variants),
+        paired_cpu_vs_baseline=paired_ratios(rows, variants[0], variants, key="cpu_seconds"),
         trials=rows)
     args.report.parent.mkdir(parents=True, exist_ok=True)
     with args.report.open("x", encoding="utf-8") as stream:

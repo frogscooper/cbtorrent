@@ -502,6 +502,42 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
                 seed.terminate()
             await asyncio.wait_for(seed.communicate(), 5)
 
+    async def test_transport_stats_account_wire_bytes_per_transport(self):
+        src, payload, torrent = self._make_torrent("transport.bin", size=8 * 32768)
+        source = FileSource(torrent, src)
+        cases = (
+            ("tcp", dict(), dict()),
+            ("tcp+mse", dict(encryption="require"), dict(encryption="require")),
+            ("utp", dict(enable_utp=True, enable_tcp=False), dict(transport="utp")),
+        )
+        try:
+            for name, server_kwargs, download_kwargs in cases:
+                with self.subTest(transport=name):
+                    server = SeedServer(torrent, source, **server_kwargs)
+                    port = await server.start("127.0.0.1", 0)
+                    try:
+                        out = self.root / f"transport-{name}.bin"
+                        report = await download(torrent, [("127.0.0.1", port)], out, use_trackers=False,
+                                                use_dht=False, use_pex=False, **download_kwargs)
+                    finally:
+                        await server.close()
+                    self.assertTrue(report["complete"])
+                    self.assertEqual(out.read_bytes(), payload)
+                    stats = report["transport_stats"]
+                    self.assertEqual(set(stats), {name})
+                    self.assertGreaterEqual(stats[name]["connections"], 1)
+                    received = stats[name]["wire_received_bytes"]
+                    sent = stats[name]["wire_sent_bytes"]
+                    if name == "tcp+mse":  # MSE handshake bytes are counted only in the totals
+                        self.assertLess(received, report["wire_received_bytes"])
+                        self.assertGreater(received, len(payload))
+                    else:
+                        self.assertEqual(received, report["wire_received_bytes"])
+                        self.assertEqual(sent, report["wire_sent_bytes"])
+                    self.assertIsInstance(report["native_core"], bool)
+        finally:
+            source.close()
+
     async def test_reqq_bitmask_and_zero_duplicate_subpiece_stealing(self):
         from cbtorrent.extensions import DEFAULT_REQQ, handshake as ext_handshake, negotiate_handshake
         from cbtorrent.wire import _BIT_REVERSE, iter_mask_indices
