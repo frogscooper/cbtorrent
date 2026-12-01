@@ -20,6 +20,15 @@ from .portmap import PortMapper
 from .tracker import announce
 
 
+def piece_length_arg(value):
+    if value == "auto":
+        return value
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("piece length must be a byte count or 'auto'") from None
+
+
 def endpoint(value):
     try:
         host, port = value.rsplit(":", 1)
@@ -178,7 +187,9 @@ def build_parser():
     make.add_argument("--tracker", action="append", default=[])
     make.add_argument("--node", type=endpoint, action="append", default=[],
                       help="include a DHT bootstrap HOST:PORT in the torrent (repeatable)")
-    make.add_argument("--piece-length", type=int, default=256 * 1024)
+    make.add_argument("--piece-length", type=piece_length_arg, default=256 * 1024,
+                      help="bytes per piece, or 'auto' (power of two >= 256 KiB, <= ~2000 pieces); "
+                           "default 262144")
     info = commands.add_parser("inspect", help="show torrent metadata")
     info.add_argument("torrent", type=Path)
     check = commands.add_parser(
