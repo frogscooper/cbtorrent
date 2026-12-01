@@ -17,7 +17,7 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   0.77–1.33 s native (1.01–1.72 s Python). Peak RSS is about 100 MiB
   (`benchmarks/create-throughput-20261201.json`, 5 trials, 0 failures).
   `create --piece-length auto` picks a power of two of at least 256 KiB with at
-  most ~2000 pieces; the default stays 256 KiB (#PR).
+  most ~2000 pieces; the default stays 256 KiB (#37).
 
 - Optional Zig data plane (`native/src/`, `build.zig`, `cbtorrent/native.py`):
   native TCP framing, request table, block assembly, CANCEL handling, uploads

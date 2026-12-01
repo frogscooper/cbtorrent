@@ -764,7 +764,7 @@ then `NativeMseTests` in `tests/test_native.py`.
 Restore and rebuild.
 
 
-## [#PR — Faster torrent creation](https://github.com/frogscooper/cbtorrent/pull/PR)
+## [#37 — Faster torrent creation](https://github.com/frogscooper/cbtorrent/pull/37)
 
 **What changed:** `python -m cbtorrent create` now hashes pieces on up to 8
 threads, so it runs about 3–5x faster. The resulting `.torrent` bytes are the
