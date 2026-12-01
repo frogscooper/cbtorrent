@@ -20,6 +20,12 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 - Native MSE/PE RC4 cipher (`native/src/rc4.zig`): encrypted loopback downloads
   went from 6 to 179 MiB/s (`benchmarks/native-rc4-throughput-20261130.json`);
   `run_native_throughput.py` gains `--encryption require` (#29).
+- Native framing for MSE/PE connections: after the handshake on a native TCP
+  connection the Zig core decrypts received bytes and encrypts queued bytes in
+  place, so encrypted peers use the native framing/assembly pipeline (ABI 4).
+  128 MiB encrypted loopback: 186 MiB/s at 0.87 s CPU vs 179 MiB/s at 0.89 s
+  before (`benchmarks/native-mse-framing-20261201.json`; 3 trials, within noise).
+  MSE over uTP keeps the Python wrappers.
 - Desktop window icon and README mark from the packaged catboy `cb` logo
   (`cbtorrent/assets`) (#27).
 - BEP 10 `reqq` queue-depth negotiation (advertising `reqq=250`, parsing and

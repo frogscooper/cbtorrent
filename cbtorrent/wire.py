@@ -1,6 +1,7 @@
 """BEP 3/6 TCP messages with bounded zero-copy framing and byte accounting.
 
-Plain TCP connections use the Zig data plane (native.py) when it is built:
+TCP connections (plaintext, or MSE/PE with the RC4 state handed to the core
+after the handshake) use the Zig data plane (native.py) when it is built:
 sockets, framing, the request table, and block assembly run natively while
 this module keeps every scheduling decision and policy callback.
 """

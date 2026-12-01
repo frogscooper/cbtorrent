@@ -27,7 +27,7 @@ import sys
 import threading
 from pathlib import Path
 
-ABI_VERSION = 3
+ABI_VERSION = 4
 BLOCK = 16 * 1024
 READ_LOW_WATER = 1024 * 1024
 WRITE_HIGH_WATER = 256 * 1024
@@ -90,6 +90,8 @@ _SIGNATURES = {
     "cb_conn_frame_len": (_i64, [_vp]),
     "cb_conn_rptr": (_vp, [_vp]),
     "cb_conn_consume": (None, [_vp, _u64]),
+    "cb_conn_set_ciphers": (_i64, [_vp, _vp, _vp]),
+    "cb_conn_unread": (_i32, [_vp, _vp, _sz]),
     "cb_conn_write": (_i64, [_vp, _vp, _sz]),
     "cb_conn_flush": (_i64, [_vp]),
     "cb_conn_queued": (_u64, [_vp]),
@@ -583,6 +585,27 @@ class NativeConnection:
 
     def at_eof(self) -> bool:
         return self._eof and not self.buffered
+
+    def unread(self, data) -> None:
+        """Put plaintext bytes back in front of the unread buffer (MSE read-ahead)."""
+        if not data:
+            return
+        arg, _keep = _address(data)
+        if lib.cb_conn_unread(self._h, arg, len(data)) < 0:
+            raise MemoryError("cannot grow native receive buffer")
+
+    def set_ciphers(self, rx: "NativeRC4 | None", tx: "NativeRC4 | None") -> None:
+        """Encrypt/decrypt in the core from here on (MSE/PE RC4).
+
+        The states are copied at their current stream position, so the
+        caller's objects must not be used for this stream afterwards. Bytes
+        still buffered are decrypted now; bytes already queued are not
+        re-encrypted.
+        """
+        rc = lib.cb_conn_set_ciphers(self._h, rx._h if rx is not None else None,
+                                     tx._h if tx is not None else None)
+        if rc < 0:
+            raise error_for(rc)
 
     # -- StreamWriter subset ------------------------------------------------
 

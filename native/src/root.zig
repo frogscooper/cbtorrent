@@ -11,7 +11,7 @@ const Conn = conn.Conn;
 const PieceState = conn.PieceState;
 const Event = conn.Event;
 
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 export fn cb_abi_version() u32 {
     return ABI_VERSION;
@@ -135,6 +135,17 @@ export fn cb_conn_rptr(c: *Conn) [*]u8 {
 
 export fn cb_conn_consume(c: *Conn, n: u64) void {
     c.consume(@intCast(n));
+}
+
+/// Copy MSE/PE RC4 states into the connection (null = leave unset).
+/// 0, or -EALREADY when a direction already has a cipher.
+export fn cb_conn_set_ciphers(c: *Conn, rx: ?*const rc4.Rc4, tx: ?*const rc4.Rc4) i64 {
+    return c.setCiphers(rx, tx);
+}
+
+/// Prepend plaintext in front of the unread receive buffer. 0 or -ENOMEM.
+export fn cb_conn_unread(c: *Conn, data: [*]const u8, len: usize) i32 {
+    return if (c.unread(data[0..len])) 0 else -@as(i32, @intFromEnum(std.posix.E.NOMEM));
 }
 
 export fn cb_conn_write(c: *Conn, data: [*]const u8, len: usize) i64 {

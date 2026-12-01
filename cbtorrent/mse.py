@@ -174,6 +174,32 @@ class _EncryptedStreamWriter:
         return self._writer.get_extra_info(name, default)
 
 
+def _native_stream(reader, writer) -> bool:
+    """True when the stream is one native connection the core can cipher in place."""
+    return native.active() and isinstance(reader, native.NativeConnection) and writer is reader
+
+
+def _native_finish(conn, dec, enc, plain_prefix: bytes, cipher_tail: bytes) -> bool:
+    """Hand the post-handshake stream to the native core.
+
+    `plain_prefix` is already-decrypted data, `cipher_tail` the ciphertext the
+    handshake read ahead after it; the bytes still buffered in the core follow
+    both. With RC4 (dec/enc set) the tail is decrypted here, advancing `dec`,
+    the cipher states are copied into the connection (which decrypts what it
+    has buffered), and the plaintext read-ahead is put back in front.
+    Returns False when the ciphers are not native (pure-Python fallback).
+    """
+    if dec is None:
+        conn.unread(plain_prefix + cipher_tail)
+        return True
+    if not (isinstance(dec, native.NativeRC4) and isinstance(enc, native.NativeRC4)):
+        return False
+    plain = plain_prefix + dec.crypt(cipher_tail)
+    conn.set_ciphers(dec, enc)
+    conn.unread(plain)
+    return True
+
+
 def _dh_keypair() -> tuple[int, bytes]:
     priv = int.from_bytes(os.urandom(20), "big") | (1 << 159)
     pub = pow(DH_G, priv, DH_P).to_bytes(DH_KEY_LEN, "big")
@@ -298,6 +324,9 @@ async def handshake_initiator(
             dec.crypt(raw_pad_d)
 
         leftover = bytes(buf)
+        if _native_stream(reader, writer) and _native_finish(
+                reader, dec if crypto_select == CRYPTO_RC4 else None, enc, b"", leftover):
+            return reader, writer, crypto_select, sent, recv
         if crypto_select == CRYPTO_RC4:
             return (
                 _BufferedStreamReader(reader, cipher=dec, prefix=leftover),
@@ -407,11 +436,16 @@ async def handshake_responder(
 
         leftover = bytes(buf)
         if crypto_select == CRYPTO_RC4:
+            if _native_stream(reader, writer) and _native_finish(reader, dec, enc, ia_plain, leftover):
+                return reader, writer, crypto_select, sent, recv
             # ia_plain is already decrypted! Prepend plaintext IA before RC4-decrypted stream.
             wrapped_reader = _SplitStreamReader(ia_plain, _BufferedStreamReader(reader, cipher=dec, prefix=leftover))
             return wrapped_reader, _EncryptedStreamWriter(writer, enc), crypto_select, sent, recv
 
         combined = ia_plain + leftover
+        if _native_stream(reader, writer):
+            reader.unread(combined)
+            return reader, writer, crypto_select, sent, recv
         if combined:
             return (_BufferedStreamReader(reader, cipher=None, prefix=combined), writer,
                     crypto_select, sent, recv)
@@ -484,6 +518,9 @@ async def accept_stream(
     if head == PROTOCOL_PREFIX:
         if encryption == "require":
             raise MseError("plaintext BitTorrent handshake rejected by require encryption policy")
+        if _native_stream(reader, writer):
+            reader.unread(head)
+            return reader, writer, False, 0, 0
         return _BufferedStreamReader(reader, cipher=None, prefix=head), writer, False, 0, 0
     allowed = CRYPTO_RC4 if encryption == "require" else (CRYPTO_PLAINTEXT | CRYPTO_RC4)
     r, w, sel, sent, recv = await handshake_responder(
