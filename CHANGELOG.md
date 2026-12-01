@@ -8,6 +8,15 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 
 ### Added
 
+- Optional Zig data plane (`native/src/`, `build.zig`, `cbtorrent/native.py`):
+  native TCP framing, request table, block assembly, CANCEL handling, uploads
+  from disk, SHA-NI SHA-1, GIL-free verify-and-write, and multi-threaded resume
+  rehash. Scheduling and the FlowNet policy stay in Python and unchanged; the pure-Python
+  path remains (`CBTORRENT_NATIVE=off|auto|require`). Unthrottled loopback:
+  +21–36% throughput with 64–256 KiB pieces and ~6x faster resume rehash
+  (`benchmarks/run_native_throughput.py`, `benchmarks/native-throughput-20261130.json`).
+  Benchmark reports add `native_core`; `code_sha256` also covers `native.py`
+  and `storage.py`.
 - Desktop window icon and README mark from the packaged catboy `cb` logo
   (`cbtorrent/assets`) (#27).
 - BEP 10 `reqq` queue-depth negotiation (advertising `reqq=250`, parsing and
@@ -114,6 +123,13 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   v1 framing, LEDBAT delay congestion control, SACK + fast/RTO retransmission,
   `--transport tcp|auto|utp`), integrated into both `download()` and
   `SeedServer` so encryption and uTP can be used independently or stacked.
+
+### Fixed
+
+- A piece whose last owner was abandoned after another peer stole most of its
+  blocks was discarded and could restart indefinitely. Partial buffers are now
+  parked and resumed (as mixed-source/`raced`) by the next claim.
+- Seed servers check queued-request duplicates and cancels in O(1).
 
 ## 0.3.1
 

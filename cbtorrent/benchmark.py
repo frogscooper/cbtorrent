@@ -7,6 +7,7 @@ import statistics
 import tempfile
 from pathlib import Path
 
+from . import native
 from .client import DownloadError, download
 from .metainfo import create
 from .policy import FlowNetPolicy
@@ -165,7 +166,7 @@ async def run_benchmark(*, trials=3, size=1024 * 1024, seed=2026, progress=None,
     rows = []
     code_hash = hashlib.sha256()
     for name in ("policy.py", "neural.py", "client.py", "wire.py", "benchmark.py", "seeder.py",
-                 "pex.py", "extensions.py", "metrics.py"):
+                 "pex.py", "extensions.py", "metrics.py", "native.py", "storage.py"):
         code_hash.update(Path(__file__).with_name(name).read_bytes())
     with tempfile.TemporaryDirectory(prefix="cbtorrent-benchmark-") as directory:
         root = Path(directory)
@@ -234,6 +235,7 @@ async def run_benchmark(*, trials=3, size=1024 * 1024, seed=2026, progress=None,
         schema_version=4, suite=suite, seed=seed, trials=trials, size_bytes=size,
         code_sha256=code_hash.hexdigest(), policies=list(policies),
         python=platform.python_version(), platform=platform.platform(),
+        native_core=dict(active=native.active(), sha1_accelerated=native.status()["sha1_accelerated"]),
         concurrency=(next(iter(scenarios.values()))["concurrency"]
                      if len({c["concurrency"] for c in scenarios.values()}) == 1 else None),
         pipeline=8, scenarios=scenarios,

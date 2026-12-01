@@ -18,4 +18,6 @@ cbtorrent = "cbtorrent.__main__:main"
 include = ["cbtorrent*"]
 
 [tool.setuptools.package-data]
-cbtorrent = ["assets/*"]
+# _native/ holds libcbcore when built with `python -m cbtorrent.native build`;
+# without it the package runs the pure-Python data plane.
+cbtorrent = ["assets/*", "_native/*.so", "_native/*.dylib"]

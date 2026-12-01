@@ -12,3 +12,8 @@ benchmarks/*-tests.log
 
 # Benchmark scratch output (test and benchmark logs); commit JSON evidence deliberately
 benchmarks/*.log
+
+# Zig native core build output (build with `python -m cbtorrent.native build`)
+zig-out/
+.zig-cache/
+cbtorrent/_native/

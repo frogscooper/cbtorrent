@@ -8,6 +8,7 @@ from collections import deque
 from hashlib import sha1
 from pathlib import Path
 
+from . import native
 from .diagnostics import describe_error
 from .metrics import Metrics
 from .mse import accept_stream
@@ -24,6 +25,7 @@ class FileSource:
         self.stream = None
         self.ends = tuple(f.offset + f.length for f in torrent.files)
         self.verified = set()
+        self.native_store = None
         try:
             if torrent.multi_file:
                 reject_symlinks(self.path)
@@ -37,6 +39,9 @@ class FileSource:
                 self.stream = self.path.open("rb")
                 if os.fstat(self.stream.fileno()).st_size != torrent.length:
                     raise ValueError("seed file size does not match torrent")
+            if native.active():
+                self._verify_native()
+                return
             for index, expected in enumerate(torrent.hashes):
                 data = self._read_at(index * torrent.piece_length, torrent.piece_size(index))
                 if sha1(data).digest() != expected:
@@ -46,11 +51,38 @@ class FileSource:
             self.close()
             raise
 
+    def _verify_native(self):
+        """Hash every piece on several threads; reads use the same checked opens."""
+        torrent = self.torrent
+        if torrent.multi_file:
+            root = Path(os.path.abspath(self.path))
+            rels = ["/".join(f.path) for f in torrent.files]
+            lengths = [f.length for f in torrent.files]
+        else:
+            # A single-file seed may be reached through a link, as with open().
+            resolved = self.path.resolve()
+            root, rels, lengths = resolved.parent, [resolved.name], [torrent.length]
+        store = native.NativeStore(root, rels, lengths, torrent.piece_length, torrent.hashes,
+                                   writable=False, check_size=True)
+        self.native_store = store
+        try:
+            verified, bad = store.rehash(stop_on_mismatch=True)
+        except OSError as error:
+            raise ValueError(f"seed file failed hash check: {error}") from error
+        if bad is not None:
+            raise ValueError(f"seed file failed hash check at piece {bad}")
+        self.verified.update(verified)
+
     def read(self, index, offset, length):
         if index not in self.verified or offset < 0 or not 0 < length <= BLOCK_SIZE:
             raise ValueError("invalid or unavailable seed block")
         if offset + length > self.torrent.piece_size(index):
             raise ValueError("seed request crosses piece boundary")
+        if self.native_store is not None:
+            try:
+                return self.native_store.read(index * self.torrent.piece_length + offset, length)
+            except OSError as error:
+                raise OSError("seed file changed during transfer") from error
         data = self._read_at(index * self.torrent.piece_length + offset, length)
         if len(data) != length:
             raise OSError("seed file changed during transfer")
@@ -83,6 +115,9 @@ class FileSource:
     def close(self):
         if self.stream is not None:
             self.stream.close()
+        store, self.native_store = self.native_store, None
+        if store is not None:
+            store.close()
 
 
 class SeedServer:
@@ -118,7 +153,10 @@ class SeedServer:
     async def start(self, host="127.0.0.1", port=0):
         actual_port = port
         if self.enable_tcp:
-            self.server = await asyncio.start_server(self._accept, host, port)
+            if native.active():
+                self.server = await native.start_server(self._accept, host, port)
+            else:
+                self.server = await asyncio.start_server(self._accept, host, port)
             actual_port = self.server.sockets[0].getsockname()[1]
         if self.enable_utp:
             self.utp = UtpEndpoint(on_accept=self._accept, max_connections=self.max_clients)
@@ -142,6 +180,7 @@ class SeedServer:
     async def _serve(self, reader, writer):
         peer = None
         queue = deque()
+        queued = set()  # membership for `queue`: O(1) duplicate and cancel checks
         wake = asyncio.Event()
         interested = False
         uploader = None
@@ -195,10 +234,9 @@ class SeedServer:
                         # A cancel or not-interested can remove the queued request while asleep.
                         if not interested or not queue or queue[0] != request:
                             continue
-                        queue.popleft()
-                        data = self.source.read(index, offset, length)
-                        await peer.send(message(7, struct.pack("!II", index, offset) + data))
-                        self.metrics.uploaded_bytes += len(data)
+                        queued.discard(queue.popleft())
+                        self.metrics.uploaded_bytes += await peer.send_block(
+                            self.source, index, offset, length)
                     wake.clear()
 
             async def receive():
@@ -214,6 +252,7 @@ class SeedServer:
                             for req in tuple(queue):
                                 await peer.send(message(16, struct.pack("!III", *req)))
                         queue.clear()
+                        queued.clear()
                         arrived.clear()
                     elif kind in (6, 8):
                         if len(payload) != 12:
@@ -224,18 +263,17 @@ class SeedServer:
                             raise ValueError("invalid block request bounds")
                         if kind == 8:
                             arrived.pop(request, None)
-                            try:
+                            if request in queued:
                                 queue.remove(request)
-                            except ValueError:
-                                pass
-                            else:
+                                queued.discard(request)
                                 if peer.fast_ext:
                                     await peer.send(message(16, payload))
                         elif interested and index in self.source.verified:
                             if len(queue) >= 256:
                                 raise ValueError("peer exceeded request queue limit")
-                            if request not in queue:
+                            if request not in queued:
                                 queue.append(request)
+                                queued.add(request)
                                 if self.delay:
                                     arrived[request] = asyncio.get_running_loop().time()
                                 wake.set()
