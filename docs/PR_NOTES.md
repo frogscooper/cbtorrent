@@ -720,7 +720,7 @@ kernel grows the window as needed.
 **Try yourself:** Run `ss -tmi` during a download and watch `rcv_space` grow.
 Then set `SO_RCVBUF` again and compare.
 
-## Traffic per transport (PR number pending)
+## [#32 — Traffic per transport](https://github.com/frogscooper/cbtorrent/pull/32)
 
 **What changed:** Download reports now say how many connections, and how many
 bytes, went over plain TCP, encrypted TCP, uTP, and encrypted uTP.
