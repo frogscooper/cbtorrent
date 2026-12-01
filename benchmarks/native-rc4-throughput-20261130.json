@@ -1,0 +1,142 @@
+{
+  "schema_version": 2,
+  "size_mib": 128,
+  "trials": 3,
+  "seed": 2026,
+  "encryption": "require",
+  "python": "3.14.8",
+  "platform": "Linux-7.2.15-4-omarchy-x86_64-with-glibc2.44",
+  "cpu_count": 16,
+  "note": "Unthrottled loopback, 4 seeders in one separate process (native), downloader in a fresh process per trial with concurrency=4. Measures per-byte/per-block overhead, not swarm speed. cpu_seconds is the downloader process only; rehash is a resume of the finished file.",
+  "summary": [
+    {
+      "piece_kib": 256,
+      "mode": "python",
+      "successes": 3,
+      "trials": 3,
+      "median_wall_seconds": 20.611499097998603,
+      "min_wall_seconds": 20.58685823601263,
+      "max_wall_seconds": 22.34121658600634,
+      "median_mib_per_second": 6.210125687191231,
+      "median_cpu_seconds": 20.660365519,
+      "median_rehash_seconds": 0.08148311400145758,
+      "protocol_overhead_bytes": [
+        252844,
+        252867,
+        252970
+      ],
+      "wasted_payload_bytes": [
+        0
+      ],
+      "all_bytes_match": true
+    },
+    {
+      "piece_kib": 256,
+      "mode": "native",
+      "successes": 3,
+      "trials": 3,
+      "median_wall_seconds": 0.8705132840113947,
+      "min_wall_seconds": 0.749472176990821,
+      "max_wall_seconds": 0.9009711669932585,
+      "median_mib_per_second": 147.03968606908074,
+      "median_cpu_seconds": 1.064749518,
+      "median_rehash_seconds": 0.013338115997612476,
+      "protocol_overhead_bytes": [
+        252907,
+        252930,
+        252931
+      ],
+      "wasted_payload_bytes": [
+        0
+      ],
+      "all_bytes_match": true
+    }
+  ],
+  "failures": [],
+  "runs": [
+    {
+      "piece_kib": 256,
+      "trial": 0,
+      "mode": "python",
+      "native": false,
+      "complete": true,
+      "wall_seconds": 22.34121658600634,
+      "cpu_seconds": 22.389808921,
+      "rehash_seconds": 0.08357378099753987,
+      "rehash_verified": 512,
+      "protocol_overhead_bytes": 252844,
+      "wasted_payload_bytes": 0,
+      "bytes_match": true
+    },
+    {
+      "piece_kib": 256,
+      "trial": 0,
+      "mode": "native",
+      "native": true,
+      "complete": true,
+      "wall_seconds": 0.9009711669932585,
+      "cpu_seconds": 1.0887278200000001,
+      "rehash_seconds": 0.013338115997612476,
+      "rehash_verified": 512,
+      "protocol_overhead_bytes": 252907,
+      "wasted_payload_bytes": 0,
+      "bytes_match": true
+    },
+    {
+      "piece_kib": 256,
+      "trial": 1,
+      "mode": "native",
+      "native": true,
+      "complete": true,
+      "wall_seconds": 0.8705132840113947,
+      "cpu_seconds": 1.064749518,
+      "rehash_seconds": 0.013426485995296389,
+      "rehash_verified": 512,
+      "protocol_overhead_bytes": 252930,
+      "wasted_payload_bytes": 0,
+      "bytes_match": true
+    },
+    {
+      "piece_kib": 256,
+      "trial": 1,
+      "mode": "python",
+      "native": false,
+      "complete": true,
+      "wall_seconds": 20.611499097998603,
+      "cpu_seconds": 20.660365519,
+      "rehash_seconds": 0.08148311400145758,
+      "rehash_verified": 512,
+      "protocol_overhead_bytes": 252970,
+      "wasted_payload_bytes": 0,
+      "bytes_match": true
+    },
+    {
+      "piece_kib": 256,
+      "trial": 2,
+      "mode": "python",
+      "native": false,
+      "complete": true,
+      "wall_seconds": 20.58685823601263,
+      "cpu_seconds": 20.638488706,
+      "rehash_seconds": 0.07993511100357864,
+      "rehash_verified": 512,
+      "protocol_overhead_bytes": 252867,
+      "wasted_payload_bytes": 0,
+      "bytes_match": true
+    },
+    {
+      "piece_kib": 256,
+      "trial": 2,
+      "mode": "native",
+      "native": true,
+      "complete": true,
+      "wall_seconds": 0.749472176990821,
+      "cpu_seconds": 0.918241377,
+      "rehash_seconds": 0.012886491997051053,
+      "rehash_verified": 512,
+      "protocol_overhead_bytes": 252931,
+      "wasted_payload_bytes": 0,
+      "bytes_match": true
+    }
+  ]
+}

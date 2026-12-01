@@ -63,15 +63,18 @@ the same calls with the same arguments, including the per-block in-flight count.
 
 | Native (Zig) | Python |
 | --- | --- |
-| Non-blocking TCP reads and writes, BEP 3 framing, bounded buffers and back-pressure | Handshakes, extension/PEX/control messages, MSE/PE, uTP |
+| Non-blocking TCP reads and writes, BEP 3 framing, bounded buffers and back-pressure | Handshakes, extension/PEX/control messages, MSE/PE handshake, uTP |
 | Outstanding-request table, REQUEST batching, PIECE validation and assembly, CANCELs | Which pieces to claim, when to stop, abandon, or race (client.py + policy) |
 | SHA-1 (SHA-NI when the CPU has it), verify-and-write, multi-threaded resume rehash | Creating, checking, and publishing files; the verified set |
 | Upload blocks read from disk straight into the socket buffer | Choking, request queues, rate limits |
+| MSE/PE RC4 stream cipher | DH key exchange, padding limits, handshake deadlines |
 
 Without the library, or with `CBTORRENT_NATIVE=off`, the pure-Python path runs as
 before. `CBTORRENT_NATIVE=require` fails at import if the library is missing or
 stale (it checks an ABI version); `CBTORRENT_NATIVE_LIB` points at a specific
-build. MSE-encrypted and uTP connections always use the Python transport.
+build. MSE-encrypted and uTP connections use the Python transport and framing;
+encrypted connections still get the native RC4 cipher, tested byte for byte
+against the pure-Python cipher and the RFC 6229 vectors.
 
 Safety rules match the Python path: nothing is written before its SHA-1 matches;
 files below the storage root are opened component by component with `O_NOFOLLOW`
@@ -89,7 +92,16 @@ Measured with `benchmarks/run_native_throughput.py` (unthrottled loopback, 512 M
 | 256 KiB | 177 | 241 | 3.54 → 2.74 | 0.31 → 0.05 |
 | 1 MiB | 228 | 251 | 2.84 → 2.59 | 0.32 → 0.06 |
 
-Protocol overhead and wasted bytes were identical in both modes. The rate-limited
+Protocol overhead and wasted bytes were identical in both modes.
+
+With MSE/PE required on every connection (`--encryption require`, 128 MiB, 256 KiB
+pieces, 3 trials per mode, 0 failures,
+[report](benchmarks/native-rc4-throughput-20261130.json)), the pure-Python RC4
+limited the downloader to 6 MiB/s at 20.7 s CPU; the native cipher reached
+147 MiB/s at 1.1 s CPU. Overhead differs by about 100 bytes between runs in both
+modes because MSE handshakes add random-length padding.
+
+The rate-limited
 `benchmark` suite shows no difference in completion time, CPU, or bytes
 ([native](benchmarks/native-core-baseline-20261130.json),
 [python](benchmarks/python-core-baseline-20261130.json)): those scenarios are bound
