@@ -347,7 +347,12 @@ per worker (up to the 10 s peer timeout). Where bad peers fail fast, both
 versions are within about 10 ms. Metadata bytes received (median): 66,547 versus
 149,514 with 3 seeds (the old code fetched the whole dictionary from every
 worker in parallel), and under 0.5% more in the mixed case (99,863 → 100,299;
-more peers handshaken, no duplicate blocks). These
+more peers handshaken, no duplicate blocks). A rerun on the committed code,
+`benchmarks/magnet-startup-20261201-confirm.json` (seed 20261202, "before"
+`improvements` at 47d51e2, "after" 318e8f2; 5 trials each, 80 runs, 0 failures),
+reproduces this: first verified piece 10.057 → 0.057 s (unresponsive), 3.081 →
+0.150 s (slow), 10.061 → 0.152 s (stalled), 3.059 → 0.160 s (mixed), 0.089 →
+0.055 s (3 seeds), and within 2 ms in the other three scenarios. These
 are accelerated loopback fixtures, not evidence about public swarms.
 
 ### Multi-file directories

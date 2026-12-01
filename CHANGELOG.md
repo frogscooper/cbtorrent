@@ -174,7 +174,9 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   behind slow ones, 3.07 → 0.18 s in a mixed swarm; no-change scenarios within
   ±10 ms. Metadata reports add `metadata_peers_dialed`, `metadata_peers_ready`,
   `metadata_contributors`, `metadata_duplicate_blocks`, `metadata_rejects`,
-  `metadata_hash_failures`, `metadata_banned` (#PR).
+  `metadata_hash_failures`, `metadata_banned`. A confirmation rerun on the
+  committed code (`benchmarks/magnet-startup-20261201-confirm.json`, 5 trials,
+  0 failures) reproduces the gains; its "after" medians are within 20 ms of these (#PR).
 - Download reports add `transport_stats` (outbound connections and wire bytes per
   `tcp`, `tcp+mse`, `utp`, `utp+mse`) and `native_core`; `benchmarks/run_live.py`
   adds `--native-modes` to pair `CBTORRENT_NATIVE` modes, with median CPU,
