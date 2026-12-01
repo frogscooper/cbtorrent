@@ -8,6 +8,7 @@ from .benchmark import run_benchmark
 from .client import DownloadError, download, loopback_host
 from .dht import DhtDiscovery
 from .dht_cache import DhtCache, default_dht_cache_path
+from .lsd import LsdDiscovery
 from .diagnostics import describe_error, install_reset_filter
 from .metainfo import Torrent, create
 from .magnet import Magnet, load_source, download_magnet
@@ -40,7 +41,7 @@ async def seed_file(args):
     started = set()
     next_updates = {}
     port = 0
-    discovery = mapper = None
+    discovery = mapper = lsd = None
 
     async def update(url, event):
         try:
@@ -70,6 +71,10 @@ async def seed_file(args):
                                      bootstrap=args.dht_bootstrap, bind_host=args.listen_host,
                                      cache=dht_cache)
             discovery.start()
+        if not args.no_lsd and not torrent.private:
+            interface = None if args.listen_host in ("", "0.0.0.0", "::") or ":" in args.listen_host else args.listen_host
+            lsd = LsdDiscovery(torrent, port, metrics, interface=interface)
+            lsd.start()
         print(f"Seeding {torrent.name} on {args.listen_host}:{port}", flush=True)
         urls = torrent.trackers[:8] if not args.no_trackers else ()
         await asyncio.gather(*(update(url, "started") for url in urls))
@@ -81,6 +86,8 @@ async def seed_file(args):
     finally:
         if discovery is not None:
             await discovery.close()
+        if lsd is not None:
+            await lsd.close()
         await server.close()
         if mapper is not None:
             await mapper.close()
@@ -204,6 +211,8 @@ def build_parser():
         command.add_argument("--no-dht-cache", action="store_true", help="do not read or save persistent DHT routing contacts")
         command.add_argument("--dht-bootstrap", type=endpoint, action="append", default=None,
                              help="DHT bootstrap HOST:PORT (repeatable; replaces built-in bootstrap nodes)")
+        command.add_argument("--no-lsd", action="store_true",
+                             help="disable BEP 14 Local Service Discovery (LAN multicast; never used for private torrents)")
     return parser
 
 
@@ -230,7 +239,7 @@ def main(argv=None):
                 args.torrent, args.output, peers=args.peer, resume=args.resume,
                 use_trackers=not args.no_trackers, listen_host=args.listen_host,
                 use_dht=not args.no_dht, dht_bootstrap=args.dht_bootstrap,
-                listen_port=args.port, timeout=args.timeout,
+                use_lsd=not args.no_lsd, listen_port=args.port, timeout=args.timeout,
                 piece_timeout=args.piece_timeout, pipeline=args.pipeline,
                 concurrency=args.concurrency, max_connections=args.max_connections,
                 policy_name=args.policy, metadata_timeout=args.metadata_timeout,
@@ -258,7 +267,7 @@ def main(argv=None):
                 peer_retries=args.peer_retries, retry_delay=args.retry_delay,
                 endgame=not args.no_endgame, endgame_delay=args.endgame_delay,
                 endgame_budget=args.endgame_budget,
-                use_pex=not args.no_pex, port_mapping=not args.no_port_mapping,
+                use_pex=not args.no_pex, use_lsd=not args.no_lsd, port_mapping=not args.no_port_mapping,
                 use_webseeds=not args.no_webseeds,
                 encryption=args.encryption, transport=args.transport,
                 listen_host=args.listen_host, listen_port=args.port,

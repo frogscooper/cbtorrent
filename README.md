@@ -440,6 +440,36 @@ They are subsets of `wire_*` and existing protocol overhead; do not add them aga
 when calculating total traffic. Policy benchmarks disable PEX and DHT. Their code
 fingerprint now also covers PEX, extension negotiation, and metric definitions.
 
+### Local Service Discovery
+
+BEP 14 LSD finds peers on the same LAN without a tracker or DHT. Each public
+download announces `BT-SEARCH * HTTP/1.1` with `Host`, `Port` (our local listen
+port, never a router-mapped one), one `Infohash`, and a random `cookie` to the
+multicast group `239.192.152.143:6771` (IPv4, TTL 1) and best effort to
+`[ff15::efc0:988f]:6771` (IPv6, hop limit 1). It announces at start and then every
+5 minutes, never more than once per minute. A matching announce from another host
+adds the candidate (datagram source IP, announced `Port`) with source `lsd` to the
+same bounded candidate list, retry limits, and piece hash checks as other sources.
+
+The CLI `download`, `seed`, and `gui` enable LSD for public torrents (`--no-lsd`
+disables it); the Python `download()` API defaults to `use_lsd=False`. Private
+torrents never send or accept LSD. When the listen host is a specific IPv4 address
+the group is joined on that interface; otherwise the OS default.
+
+Announces are untrusted: datagrams over 1400 bytes, more than 16 header lines,
+lines over 200 bytes, missing or duplicate `Host`/`Port`, non-hex or more than 8
+info hashes, or any body are rejected. Our own cookie and foreign info hashes are
+ignored. Each source IP may be admitted at most 4 times per minute (256 tracked
+sources); at most 200 distinct LSD peers per session. Link-local IPv6 sources are
+skipped because they carry no usable scope. If only LSD can find peers, the
+download waits up to 3 s for an announce before reporting that no peers remain.
+
+Reports add `lsd_announces`, `lsd_sent_bytes`, `lsd_received_bytes` (all
+datagrams read from the group socket, including rejected ones), `lsd_rejected`
+(malformed, unroutable, or rate-limited announces), `lsd_failures` (IPv4 group
+setup failures), `lsd_peers` (newly admitted candidates), and an `lsd_errors`
+list. LSD bytes are UDP and are not part of `wire_*` or `protocol_overhead_bytes`.
+
 ### Port mapping
 
 Peers behind a home router can only connect to us if the router forwards our
@@ -690,8 +720,10 @@ outside cbtorrent's transfer counters. Remote API byte statistics can lag comple
 ## Live swarm comparison
 
 `benchmarks/run_live.py` compares policies on real public swarms. It is a manual
-experiment, not a CI test, and it uses trackers, DHT, PEX, and real peers. Only
-use torrents you are allowed to download and share.
+experiment, not a CI test, and it uses trackers, DHT, PEX, LSD, and real peers. Only
+use torrents you are allowed to download and share. Runs since LSD was added also
+announce on the local LAN; LAN peers holding the same torrent can shorten
+completion, so compare older reports with care or append `-- --no-lsd`.
 
 ```bash
 python benchmarks/run_live.py --torrent debian.torrent --torrent arch.torrent \
@@ -744,6 +776,7 @@ and MSE carried at most 1.3% of bytes in any download.
 - HTTP(S) and IPv4 UDP trackers; explicit IPv4/IPv6 peers
 - Bounded IPv4 DHT discovery, announcements, KRPC query responses, and persistent routing-table cache
 - Bounded IPv4/IPv6 peer exchange for verified public torrents
+- Bounded BEP 14 Local Service Discovery (LAN multicast; `--no-lsd` to disable)
 - Bounded pure-stdlib BEP 19 HTTP(S) WebSeeds (`url-list` range seeding with SSRF guard and SHA-1 verification; `--no-webseeds` to disable)
 - V1 magnets, BEP 10 extension negotiation, and hash-verified BEP 9 metadata exchange
 - JSON metrics and per-peer observations
