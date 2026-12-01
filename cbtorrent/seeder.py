@@ -123,7 +123,7 @@ class FileSource:
 class SeedServer:
     def __init__(self, torrent, source, *, metrics=None, peer_id=None, max_clients=32,
                  timeout=30.0, rate=0, latency=0.0, pex_factory=None, delay=0.0,
-                 encryption="off", enable_utp=False, enable_tcp=True):
+                 encryption="off", enable_utp=False, enable_tcp=True, ipv6=True):
         """rate and latency serialize each block (a slow peer). delay is a pipelined
         network delay standing in for round-trip time: a reply is sent no earlier
         than delay after its request arrived, while rate still limits the link."""
@@ -143,25 +143,41 @@ class SeedServer:
         self.encryption = encryption
         self.enable_utp = enable_utp
         self.enable_tcp = enable_tcp
+        self.ipv6 = ipv6
         self.pex_factory = pex_factory if not torrent.private else None
         self.server = None
+        self.server6 = None  # the IPv6 half of a wildcard (dual-stack) listener
         self.utp = None
         self.tasks = set()
         self.peers = set()
         self.errors = []
 
+    async def _listen(self, host, port):
+        if native.active():
+            return await native.start_server(self._accept, host, port)
+        return await asyncio.start_server(self._accept, host, port)
+
     async def start(self, host="127.0.0.1", port=0):
+        """Listen on host:port. A wildcard host ("0.0.0.0", "::" or "") listens
+        on IPv4 and, when the host has IPv6, on IPv6 at the same port."""
+        wildcard = host in ("", "0.0.0.0", "::")
+        if wildcard and not self.ipv6:
+            host = "0.0.0.0"
         actual_port = port
         if self.enable_tcp:
-            if native.active():
-                self.server = await native.start_server(self._accept, host, port)
-            else:
-                self.server = await asyncio.start_server(self._accept, host, port)
+            self.server = await self._listen("0.0.0.0" if wildcard else host, port)
             actual_port = self.server.sockets[0].getsockname()[1]
+            if wildcard and self.ipv6:
+                try:
+                    self.server6 = await self._listen("::", actual_port)
+                except OSError:
+                    self.server6 = None  # no IPv6 here, or the port is taken on IPv6
         if self.enable_utp:
             self.utp = UtpEndpoint(on_accept=self._accept, max_connections=self.max_clients)
             try:
-                utp_port = await self.utp.start(host, actual_port if self.enable_tcp else port)
+                # uTP is IPv4-only for now.
+                utp_port = await self.utp.start("0.0.0.0" if wildcard else host,
+                                                actual_port if self.enable_tcp else port)
             except BaseException:
                 await self.close()
                 raise
@@ -312,10 +328,12 @@ class SeedServer:
         return results
 
     async def close(self):
-        if self.server is not None:
-            self.server.close()
-            await self.server.wait_closed()
-            self.server = None
+        for name in ("server", "server6"):
+            server = getattr(self, name)
+            if server is not None:
+                server.close()
+                await server.wait_closed()
+                setattr(self, name, None)
         if self.utp is not None:
             await self.utp.close()
             self.utp = None

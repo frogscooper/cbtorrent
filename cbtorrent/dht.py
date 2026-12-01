@@ -1,8 +1,12 @@
-"""Bounded, session-scoped IPv4 BEP 5 discovery and announcement.
+"""Bounded, session-scoped BEP 5 discovery and announcement, IPv4 and IPv6.
 
 Compact contact helpers build on the earlier pair/dht-bep5 prototype. Only
 matched replies enter the routing table; referrals stay in a lookup shortlist.
 No public network is used unless a caller explicitly starts discovery.
+
+IPv6 follows BEP 32: a separate node, socket, and routing table per address
+family. An IPv6 node exchanges 38-byte `nodes6` contacts and 18-byte peer
+values; the two DHTs never mix contacts.
 """
 import asyncio
 import hmac
@@ -43,12 +47,33 @@ def identity(value):
     return value
 
 
-def endpoint(host, port):
-    address = ipaddress.IPv4Address(host)
-    if (address.is_unspecified or address.is_multicast or int(address) == 0xffffffff
-            or type(port) is not int or not 1 <= port <= 65535):
-        raise ValueError("invalid IPv4 DHT endpoint")
+def endpoint(host, port, family=4):
+    """Validate a DHT contact address of one family; return (host, port)."""
+    if family == 4:
+        address = ipaddress.IPv4Address(host)
+        if (address.is_unspecified or address.is_multicast or int(address) == 0xffffffff
+                or type(port) is not int or not 1 <= port <= 65535):
+            raise ValueError("invalid IPv4 DHT endpoint")
+        return str(address), port
+    if family != 6:
+        raise ValueError("DHT address family must be 4 or 6")
+    if not isinstance(host, str) or "%" in host:
+        raise ValueError("invalid IPv6 DHT endpoint")  # scoped (link-local) addresses
+    address = ipaddress.IPv6Address(host)
+    if (address.is_unspecified or address.is_multicast or address.ipv4_mapped is not None
+            or address.is_link_local or type(port) is not int or not 1 <= port <= 65535):
+        raise ValueError("invalid IPv6 DHT endpoint")
     return str(address), port
+
+
+def endpoint_family(host):
+    """4 or 6 for an IP literal; ValueError otherwise."""
+    return ipaddress.ip_address(host).version
+
+
+def format_endpoint(address):
+    host, port = address
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
 def xor_distance(a, b):
@@ -60,23 +85,30 @@ def shared_prefix_bits(a, b):
 
 
 def compact_peer(address):
-    host, port = endpoint(*address)
-    return socket.inet_aton(host) + port.to_bytes(2, "big")
+    """6-byte (IPv4) or 18-byte (IPv6) compact peer."""
+    host, port = address
+    family = endpoint_family(host)
+    host, port = endpoint(host, port, family)
+    return ipaddress.ip_address(host).packed + port.to_bytes(2, "big")
 
 
 def parse_peer(raw):
-    if not isinstance(raw, bytes) or len(raw) != 6:
-        raise ValueError("invalid compact IPv4 peer")
-    return endpoint(socket.inet_ntoa(raw[:4]), int.from_bytes(raw[4:], "big"))
+    """Decode a 6-byte IPv4 or 18-byte IPv6 compact peer."""
+    if not isinstance(raw, bytes) or len(raw) not in (6, 18):
+        raise ValueError("invalid compact peer")
+    host = str(ipaddress.ip_address(raw[:-2]))
+    return endpoint(host, int.from_bytes(raw[-2:], "big"), 4 if len(raw) == 6 else 6)
 
 
-def compact_nodes(raw):
-    if not isinstance(raw, bytes) or len(raw) % 26 or len(raw) > MAX_PACKET:
+def compact_nodes(raw, family=4):
+    """Decode `nodes` (26-byte entries) or, with family=6, `nodes6` (38-byte)."""
+    width = 26 if family == 4 else 38
+    if not isinstance(raw, bytes) or len(raw) % width or len(raw) > MAX_PACKET:
         raise ValueError("invalid compact node list")
     nodes = []
-    for offset in range(0, len(raw), 26):
+    for offset in range(0, len(raw), width):
         try:
-            host, port = parse_peer(raw[offset + 20:offset + 26])
+            host, port = parse_peer(raw[offset + 20:offset + width])
             nodes.append((raw[offset:offset + 20], host, port))
         except ValueError:
             continue
@@ -96,9 +128,10 @@ class RoutingTable:
     Admit confirmed responses, retain good contacts, expire stale contacts.
     At most 32 buckets / 256 contacts; there is no unbounded replacement cache.
     """
-    def __init__(self, node_id, clock=monotonic):
+    def __init__(self, node_id, clock=monotonic, family=4):
         self.node_id = identity(node_id)
         self.clock = clock
+        self.family = family
         self.buckets = [(0, 1 << 160, {})]
 
     def closest(self, target, limit=K):
@@ -114,7 +147,7 @@ class RoutingTable:
 
     def add(self, node_id, address):
         identity(node_id)
-        address = endpoint(*address)
+        address = endpoint(*address, self.family)
         if node_id == self.node_id:
             return
         self.closest(self.node_id)  # expire stale entries before considering splits
@@ -158,8 +191,14 @@ class _Protocol(asyncio.DatagramProtocol):
 
 class DhtNode:
     def __init__(self, *, node_id=None, bootstrap=DEFAULT_BOOTSTRAP,
-                 bind_host="0.0.0.0", bind_port=0, query_timeout=2.0,
-                 max_inflight=8, metrics=None, clock=monotonic):
+                 bind_host=None, bind_port=0, query_timeout=2.0,
+                 max_inflight=8, metrics=None, clock=monotonic, family=4):
+        if family not in (4, 6):
+            raise ValueError("DHT address family must be 4 or 6")
+        self.family = family
+        self.nodes_key = b"nodes" if family == 4 else b"nodes6"
+        if bind_host is None:
+            bind_host = "0.0.0.0" if family == 4 else "::"
         self.node_id = identity(os.urandom(20) if node_id is None else node_id)
         if not math.isfinite(query_timeout) or query_timeout <= 0:
             raise ValueError("DHT query timeout must be positive and finite")
@@ -176,7 +215,7 @@ class DhtNode:
         self.bind_host, self.bind_port = bind_host, bind_port
         self.query_timeout, self.clock = query_timeout, clock
         self.metrics = metrics if metrics is not None else Metrics()
-        self.table = RoutingTable(self.node_id, clock)
+        self.table = RoutingTable(self.node_id, clock, family)
         self._slots = asyncio.Semaphore(max_inflight)
         self._lookup_lock = asyncio.Lock()
         self._pending = {}
@@ -206,10 +245,24 @@ class DhtNode:
         if self._closed:
             raise OSError("DHT node is closed")
         if self._transport is None:
+            loop = asyncio.get_running_loop()
             async with asyncio.timeout(BIND_TIMEOUT):
-                self._transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
-                    lambda: _Protocol(self), local_addr=(self.bind_host, self.bind_port),
-                    family=socket.AF_INET)
+                if self.family == 4:
+                    self._transport, _ = await loop.create_datagram_endpoint(
+                        lambda: _Protocol(self), local_addr=(self.bind_host, self.bind_port),
+                        family=socket.AF_INET)
+                else:
+                    # IPv6-only, so IPv4-mapped traffic never reaches the IPv6 DHT.
+                    sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+                    try:
+                        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                        sock.bind((self.bind_host, self.bind_port))
+                        sock.setblocking(False)
+                        self._transport, _ = await loop.create_datagram_endpoint(
+                            lambda: _Protocol(self), sock=sock)
+                    except BaseException:
+                        sock.close()
+                        raise
         return self.port
 
     async def close(self):
@@ -231,7 +284,7 @@ class DhtNode:
         self.metrics.dht_sent_bytes += len(packet)
 
     async def query(self, address, method, args):
-        address = endpoint(*address)  # resolve names separately, before matching replies
+        address = endpoint(*address, self.family)  # resolve names separately, before matching replies
         try:
             async with asyncio.timeout(self.query_timeout):
                 async with self._slots:
@@ -256,12 +309,12 @@ class DhtNode:
             if not self._closed:
                 reason = (f"no reply within {self.query_timeout:g}s" if isinstance(error, TimeoutError)
                           else describe_error(error))
-                self.note(f"{method.decode('ascii', 'replace')} {address[0]}:{address[1]}: {reason}",
+                self.note(f"{method.decode('ascii', 'replace')} {format_endpoint(address)}: {reason}",
                           query=True)
             raise
 
     def _token(self, host, info_hash, epoch):
-        return hmac.digest(self._secret, socket.inet_aton(host) + info_hash
+        return hmac.digest(self._secret, ipaddress.ip_address(host).packed + info_hash
                            + str(epoch).encode("ascii"), "sha256")[:16]
 
     def _prune_peers(self):
@@ -292,7 +345,7 @@ class DhtNode:
             implied = args.get(b"implied_port", 0)
             if type(implied) is not int:
                 raise ValueError("invalid implied_port")
-            peer = endpoint(address[0], address[1] if implied else args.get(b"port"))
+            peer = endpoint(address[0], address[1] if implied else args.get(b"port"), self.family)
             if target not in self._peers and len(self._peers) >= MAX_HASHES:
                 raise ValueError("peer store full")
             peers = self._peers.setdefault(target, {})
@@ -305,8 +358,10 @@ class DhtNode:
             if self._peers.get(target):
                 result[b"values"] = [compact_peer(p) for p in self._peers[target]]
                 return result
-        result[b"nodes"] = b"".join(c.node_id + compact_peer(c.address)
-                                    for c in self.table.closest(target))
+        # BEP 32: reply with contacts of this node's own family. A `want` for the
+        # other family cannot be served from this table and is ignored.
+        result[self.nodes_key] = b"".join(c.node_id + compact_peer(c.address)
+                                          for c in self.table.closest(target))
         return result
 
     def receive(self, data, address):
@@ -316,7 +371,7 @@ class DhtNode:
         if len(data) > MAX_DATAGRAM:
             return
         try:
-            address = endpoint(*address)
+            address = endpoint(*address[:2], self.family)
             # Some deployed clients emit unsorted keys; KRPC replies are never hashed.
             msg = decode(data, max_size=MAX_DATAGRAM, sorted_keys=False)
             if not isinstance(msg, dict):
@@ -362,13 +417,20 @@ class DhtNode:
             try:
                 async with asyncio.timeout(self.query_timeout):
                     infos = await asyncio.get_running_loop().getaddrinfo(
-                        host, port, family=socket.AF_INET, type=socket.SOCK_DGRAM)
-                return [endpoint(*info[4][:2]) for info in infos[:4]]
+                        host, port, family=socket.AF_INET if self.family == 4 else socket.AF_INET6,
+                        type=socket.SOCK_DGRAM)
+                addresses = []
+                for info in infos[:4]:
+                    try:
+                        addresses.append(endpoint(*info[4][:2], self.family))
+                    except ValueError:
+                        continue
+                return addresses
             except (OSError, ValueError, TimeoutError) as error:
                 self.metrics.dht_failures += 1
                 reason = (f"DNS timed out after {self.query_timeout:g}s"
                           if isinstance(error, TimeoutError) else describe_error(error))
-                self.note(f"bootstrap {host}:{port}: {reason}")
+                self.note(f"bootstrap {format_endpoint((host, port))}: {reason}")
                 return []
         # One slow resolver must not delay the others; keep the configured order.
         results = await asyncio.gather(*(resolve(host, port) for host, port in self.bootstrap_hosts))
@@ -435,13 +497,13 @@ class DhtNode:
                     self.metrics.dht_peers += len(new)
                     if on_peers is not None:
                         on_peers(tuple(new))
-                referrals = compact_nodes(result.get(b"nodes", b""))
+                referrals = compact_nodes(result.get(self.nodes_key, b""), self.family)
                 if address in seeds and len({(h, p) for _, h, p in referrals}) < K // 2:
                     # Routers sometimes answer with one address under many IDs.
                     # BEP 5's bootstrap query for our own ID gives other contacts.
                     try:
                         reply = await self.query(address, b"find_node", {b"target": self.node_id})
-                        referrals += compact_nodes(reply.get(b"nodes", b""))
+                        referrals += compact_nodes(reply.get(self.nodes_key, b""), self.family)
                     except (OSError, ValueError, TimeoutError):
                         pass  # keep the get_peers referrals we already have
                 for node_id, host, node_port in referrals:
@@ -522,69 +584,130 @@ class DhtNode:
         return tuple(peers)
 
 
+def dht_families(bind_host):
+    """Address families to run for a listen host: both for a wildcard."""
+    if bind_host in (None, "", "0.0.0.0", "::"):
+        return (4, 6)
+    try:
+        return (endpoint_family(bind_host),)
+    except ValueError:
+        return (4,)  # a host name binds through IPv4 as before
+
+
 class DhtDiscovery:
-    """Own the node, periodic refresh, first-lookup signal, optional node cache, and cleanup."""
+    """Own one node per address family (BEP 5 and BEP 32), periodic refresh,
+    first-lookup signal, optional node cache, and cleanup.
+
+    A wildcard bind host runs an IPv4 and an IPv6 node side by side; each has
+    its own socket, routing table, and lookup loop. A family that cannot start
+    (no IPv6 on the host, say) records a setup error and the other continues.
+    `first_done` fires once every family's first lookup has finished.
+    """
+    CACHE_SHARE = {4: 96, 6: 32}
+
     def __init__(self, torrent, port, metrics, *, bootstrap=None, timeout=15.0,
-                 on_peers=None, bind_host="0.0.0.0", cache=None):
-        self.node = DhtNode(bootstrap=(torrent.nodes or DEFAULT_BOOTSTRAP) if bootstrap is None else bootstrap,
-                            bind_host=bind_host, query_timeout=min(2.0, timeout), metrics=metrics)
+                 on_peers=None, bind_host="0.0.0.0", cache=None, families=None):
+        families = tuple(families) if families is not None else dht_families(bind_host)
+        bootstrap = (torrent.nodes or DEFAULT_BOOTSTRAP) if bootstrap is None else bootstrap
+        self.nodes = {}
+        for family in families:
+            host = bind_host if bind_host not in (None, "", "0.0.0.0", "::") else None
+            self.nodes[family] = DhtNode(bootstrap=bootstrap, bind_host=host, family=family,
+                                         query_timeout=min(2.0, timeout), metrics=metrics)
+        if not self.nodes:
+            raise ValueError("DHT needs at least one address family")
         self.torrent, self.port, self.timeout = torrent, port, timeout
+        # A NAT port mapping updates `port` to the IPv4 external port; IPv6
+        # has no NAT, so the IPv6 DHT keeps announcing the local listen port.
+        self.port6 = port
         self.on_peers = on_peers
         self.cache = cache
         self.first_done = asyncio.Event()
         self.changed = asyncio.Event()
         self.setup_errors = []
+        self.tasks = []
+        self._first = {}
         self.task = None
 
     @property
+    def node(self):
+        """The IPv4 node when present (the pre-BEP 32 single-node API)."""
+        return self.nodes.get(4) or next(iter(self.nodes.values()))
+
+    @property
     def errors(self):
-        """Setup failures first, then the node's bounded query/lookup sample."""
-        return (self.setup_errors + self.node.errors)[:MAX_ERRORS]
+        """Setup failures first, then each node's bounded query/lookup sample."""
+        errors = list(self.setup_errors)
+        for family, node in self.nodes.items():
+            prefix = "" if family == 4 else "ipv6 "
+            errors.extend(prefix + text for text in node.errors)
+        return errors[:MAX_ERRORS]
 
     def start(self):
-        self.task = asyncio.create_task(self._run())
+        self.tasks = []
+        for family in self.nodes:
+            self._first[family] = asyncio.Event()
+            self.tasks.append(asyncio.create_task(self._run(family)))
+        self.task = asyncio.create_task(self._watch_first())
 
-    async def _run(self):
+    async def _watch_first(self):
+        await asyncio.gather(*(event.wait() for event in self._first.values()))
+        self.first_done.set()
+        self.changed.set()
+
+    def _cache_contacts(self):
+        contacts = []
+        for family, node in self.nodes.items():
+            contacts.extend(node.table.closest(node.node_id, self.CACHE_SHARE[family]))
+        return contacts
+
+    async def _run(self, family):
+        node = self.nodes[family]
+
         def found(peers):
             if self.on_peers is not None:
                 self.on_peers(peers)
             self.changed.set()
         try:
-            await self.node.start()
+            await node.start()
             if self.cache is not None and not self.torrent.private:
                 for node_id, address in await self.cache.load_async():
                     try:
-                        self.node.table.add(node_id, address)
+                        node.table.add(node_id, address)
                     except ValueError:
-                        continue
+                        continue  # the other family's contact
             while True:
-                peers = await self.node.discover(self.torrent.info_hash, port=self.port,
-                                                 timeout=self.timeout, on_peers=found)
-                self.first_done.set()
+                peers = await node.discover(self.torrent.info_hash,
+                                            port=self.port if family == 4 else self.port6,
+                                            timeout=self.timeout, on_peers=found)
+                self._first[family].set()
                 self.changed.set()
                 if self.cache is not None and not self.torrent.private:
-                    contacts = self.node.table.closest(self.node.node_id, 128)
+                    contacts = self._cache_contacts()
                     if contacts:
                         await self.cache.save_async(contacts)
                 # An empty lookup is retried sooner; the table now holds nodes
                 # that replied, so the next lookup starts closer to the hash.
                 await asyncio.sleep(REFRESH_SECONDS if peers else RETRY_SECONDS)
         except (OSError, ValueError) as error:
-            self.node.metrics.dht_failures += 1
+            node.metrics.dht_failures += 1
             if len(self.setup_errors) < MAX_ERRORS:
-                self.setup_errors.append(f"setup: {describe_error(error)}")
+                label = "setup" if family == 4 else "ipv6 setup"
+                self.setup_errors.append(f"{label}: {describe_error(error)}")
         finally:
-            self.first_done.set()
+            self._first[family].set()
             self.changed.set()
-            await self.node.close()
+            await node.close()
 
     async def close(self):
-        if self.task is not None:
-            self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
+        tasks = [t for t in (*self.tasks, self.task) if t is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self.first_done.set()
         if self.cache is not None:
             if not self.torrent.private:
-                contacts = self.node.table.closest(self.node.node_id, 128)
+                contacts = self._cache_contacts()
                 if contacts:
                     try:
                         await self.cache.save_async(contacts)
