@@ -32,6 +32,14 @@ const File = struct {
     dirty: bool = false,
 };
 
+/// Uploads read verified pieces through a few cached windows of this size
+/// (clipped to the piece), so a peer fetching a piece block by block costs one
+/// disk read per window instead of one per 16 KiB block.
+pub const SERVE_WINDOW: usize = 256 * 1024;
+pub const SERVE_SLOTS = 8;
+
+const CacheSlot = struct { start: u64 = 0, len: usize = 0, stamp: u64 = 0 };
+
 pub const Store = struct {
     root_fd: posix.fd_t,
     writable: bool,
@@ -50,6 +58,11 @@ pub const Store = struct {
     /// whole operation runs under the mutex; otherwise only lookup does.
     locked_io: bool,
     closed: bool = false,
+    /// readVerified cache (SERVE_SLOTS windows, allocated on first use).
+    cache_buf: []u8 = &.{},
+    cache_slots: [SERVE_SLOTS]CacheSlot = @splat(.{}),
+    cache_clock: u64 = 0,
+    cache_mutex: std.Thread.Mutex = .{},
 
     pub fn pieceSpan(self: *const Store, index: u32) ?struct { start: u64, size: u64 } {
         if (index >= self.npieces) return null;
@@ -199,6 +212,47 @@ pub const Store = struct {
         return if (pos == buf.len) 0 else E_BOUNDS;
     }
 
+    /// Read `dst` from piece `index` at `offset` through the window cache.
+    ///
+    /// Only for pieces the caller knows are verified: their bytes never
+    /// change afterwards, so a cached window cannot go stale. A window never
+    /// spans two pieces, so no bytes of an unverified piece are cached.
+    /// Reads that cross a window edge, or a failed allocation, go to io().
+    pub fn readVerified(self: *Store, index: u32, offset: u32, dst: []u8) i32 {
+        const span = self.pieceSpan(index) orelse return E_BOUNDS;
+        if (@as(u64, offset) + dst.len > span.size) return E_BOUNDS;
+        const win_off = (@as(u64, offset) / SERVE_WINDOW) * SERVE_WINDOW;
+        const win_len: usize = @intCast(@min(SERVE_WINDOW, span.size - win_off));
+        const rel: usize = @intCast(offset - win_off);
+        if (rel + dst.len > win_len) return self.io(span.start + offset, dst, false);
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
+        if (self.closed) return E_CLOSED;
+        if (self.cache_buf.len == 0) {
+            self.cache_buf = alloc.alloc(u8, SERVE_SLOTS * SERVE_WINDOW) catch
+                return self.io(span.start + offset, dst, false);
+        }
+        const win_start = span.start + win_off;
+        self.cache_clock += 1;
+        var victim: usize = 0;
+        for (&self.cache_slots, 0..) |*slot, i| {
+            if (slot.len == win_len and slot.start == win_start) {
+                slot.stamp = self.cache_clock;
+                @memcpy(dst, self.cache_buf[i * SERVE_WINDOW + rel ..][0..dst.len]);
+                return 0;
+            }
+            if (slot.stamp < self.cache_slots[victim].stamp) victim = i;
+        }
+        const slot = &self.cache_slots[victim];
+        slot.len = 0;
+        const window = self.cache_buf[victim * SERVE_WINDOW ..][0..win_len];
+        const rc = self.io(win_start, window, false);
+        if (rc != 0) return rc;
+        slot.* = .{ .start = win_start, .len = win_len, .stamp = self.cache_clock };
+        @memcpy(dst, window[rel..][0..dst.len]);
+        return 0;
+    }
+
     pub fn verify(self: *const Store, index: u32, data: []const u8) bool {
         const span = self.pieceSpan(index) orelse return false;
         if (data.len != span.size) return false;
@@ -243,6 +297,7 @@ pub const Store = struct {
         alloc.free(self.files);
         alloc.free(self.ends);
         alloc.free(self.hashes);
+        if (self.cache_buf.len > 0) alloc.free(self.cache_buf);
         alloc.destroy(self);
     }
 };
