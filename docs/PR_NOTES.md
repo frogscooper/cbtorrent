@@ -701,7 +701,7 @@ garbage. Tests compare it with the Python cipher and with RFC 6229 vectors.
 **Try yourself:** In `rc4.zig`, change `s[(si + sj) & 0xff]` to `s[si]`, rebuild,
 and run that test. Then undo the change and rebuild.
 
-## Python TCP receive buffers (PR number pending)
+## [#31 — Python TCP receive buffers](https://github.com/frogscooper/cbtorrent/pull/31)
 
 **What changed:** When the native core is off, and for encrypted connections,
 peers use the Python transport `_FastTcpProtocol` in `cbtorrent/wire.py`. It no

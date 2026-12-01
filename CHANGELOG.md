@@ -134,7 +134,7 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   receive-window auto-tuning, and pauses reading at 4 MiB of unparsed data
   (was 1 MiB), resuming at 1 MiB (was 256 KiB). Worst-case buffering at the
   64-connection default rises from 64 MiB to 256 MiB. Not yet measured on
-  high-latency links.
+  high-latency links (#31).
 
 ### Fixed
 
