@@ -129,6 +129,12 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 
 ### Changed
 
+- Download reports add `transport_stats` (outbound connections and wire bytes per
+  `tcp`, `tcp+mse`, `utp`, `utp+mse`) and `native_core`; `benchmarks/run_live.py`
+  adds `--native-modes` to pair `CBTORRENT_NATIVE` modes, with median CPU,
+  transport totals, and `paired_cpu_vs_baseline`. First live result: native and
+  pure Python indistinguishable on public swarms; no uTP traffic
+  (`benchmarks/live-native-vs-python-20261130.json`).
 - Python TCP transport (`_FastTcpProtocol`, used when the native core is off and
   for MSE-encrypted connections) no longer sets `SO_RCVBUF`, so Linux keeps
   receive-window auto-tuning, and pauses reading at 4 MiB of unparsed data
