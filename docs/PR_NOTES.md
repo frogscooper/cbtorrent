@@ -741,7 +741,7 @@ That is why porting uTP is on hold.
 **Try yourself:** Download with `--transport utp` and check that only `utp`
 appears in `transport_stats`.
 
-## #NN — Native framing for encrypted connections
+## [#33 — Native framing for encrypted connections](https://github.com/frogscooper/cbtorrent/pull/33)
 
 **What changed:** Encrypted (MSE/PE) TCP connections now use the same Zig
 pipeline as plaintext ones, instead of Python wrapper objects around the socket.
