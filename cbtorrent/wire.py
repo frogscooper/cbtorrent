@@ -17,8 +17,8 @@ from .extensions import MAX_EXTENDED, RESERVED, MetadataServer, handshake as ext
 PROTOCOL = b"\x13BitTorrent protocol"
 BLOCK_SIZE = 16 * 1024
 MAX_FAST_PIECES = 64  # Bounded BEP 6 allowed-fast / suggest sets per peer.
-_TCP_HIGH_WATER = 1024 * 1024
-_TCP_LOW_WATER = 256 * 1024
+_TCP_HIGH_WATER = 4 * 1024 * 1024
+_TCP_LOW_WATER = 1024 * 1024
 _UNPACK_U32 = struct.Struct("!I").unpack_from
 _UNPACK_PIECE_HDR = struct.Struct("!II").unpack_from
 _PACK_REQ_FRAME = struct.Struct("!IBIII").pack
@@ -66,8 +66,10 @@ class _FastTcpProtocol(asyncio.Protocol):
         sock = transport.get_extra_info("socket")
         if sock is not None:
             try:
+                # Keep TCP_NODELAY for instant REQUEST transmission, but do NOT set
+                # SO_RCVBUF: on Linux, setting SO_RCVBUF disables kernel TCP receive
+                # window auto-tuning (tcp_moderate_rcvbuf) and throttles high-RTT peers.
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
             except OSError:
                 pass
 

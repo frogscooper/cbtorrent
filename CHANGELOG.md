@@ -127,6 +127,15 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   `--transport tcp|auto|utp`), integrated into both `download()` and
   `SeedServer` so encryption and uTP can be used independently or stacked.
 
+### Changed
+
+- Python TCP transport (`_FastTcpProtocol`, used when the native core is off and
+  for MSE-encrypted connections) no longer sets `SO_RCVBUF`, so Linux keeps
+  receive-window auto-tuning, and pauses reading at 4 MiB of unparsed data
+  (was 1 MiB), resuming at 1 MiB (was 256 KiB). Worst-case buffering at the
+  64-connection default rises from 64 MiB to 256 MiB. Not yet measured on
+  high-latency links.
+
 ### Fixed
 
 - A piece whose last owner was abandoned after another peer stole most of its
