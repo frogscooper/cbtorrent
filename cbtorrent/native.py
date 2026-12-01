@@ -24,6 +24,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 ABI_VERSION = 3
@@ -241,6 +242,10 @@ def sha1(data) -> bytes:
 
 # --------------------------------------------------------------------- rc4
 
+_RC4_SCRATCH_MAX = 4 * 1024 * 1024
+_rc4_local = threading.local()  # the native call releases the GIL: one scratch per thread
+
+
 class NativeRC4:
     """RC4 keystream state in Zig; same API and bytes as mse.RC4."""
     __slots__ = ("_h",)
@@ -258,9 +263,17 @@ class NativeRC4:
         if not n:
             return b""
         arg, _keep = _address(data)
-        out = _c.create_string_buffer(n)
-        lib.cb_rc4_crypt(self._h, arg, out, n)
-        return out.raw
+        if n > _RC4_SCRATCH_MAX:
+            out = _c.create_string_buffer(n)
+            lib.cb_rc4_crypt(self._h, arg, out, n)
+            return out.raw
+        # Encrypt into a reused per-thread buffer, then make one copy out:
+        # no zero-fill of a fresh buffer and no second copy through `.raw`.
+        scratch = getattr(_rc4_local, "buf", None)
+        if scratch is None or len(scratch) < n:
+            scratch = _rc4_local.buf = _c.create_string_buffer(max(n, 64 * 1024))
+        lib.cb_rc4_crypt(self._h, arg, scratch, n)
+        return _c.string_at(scratch, n)
 
     def clone(self) -> "NativeRC4":
         copy = object.__new__(NativeRC4)

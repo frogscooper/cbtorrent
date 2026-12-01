@@ -8,16 +8,17 @@ const std = @import("std");
 const alloc = std.heap.c_allocator;
 
 /// State words are u32 (as OpenSSL's RC4_INT on x86): byte-wide state
-/// stores stall the next load on the critical path and run ~2x slower.
+/// stores stall the next load on the critical path. Indices are kept as
+/// masked usize values (no 8-bit partial registers).
 pub const Rc4 = struct {
     s: [256]u32,
-    i: u32 = 0,
-    j: u32 = 0,
+    i: usize = 0,
+    j: usize = 0,
 
     pub fn init(key: []const u8) Rc4 {
         var self = Rc4{ .s = undefined };
         for (&self.s, 0..) |*b, n| b.* = @intCast(n);
-        var j: u32 = 0;
+        var j: usize = 0;
         for (0..256) |n| {
             j = (j + self.s[n] + key[n % key.len]) & 0xff;
             std.mem.swap(u32, &self.s[n], &self.s[j]);
@@ -25,20 +26,32 @@ pub const Rc4 = struct {
         return self;
     }
 
+    inline fn next(self: *Rc4, i: *usize, j: *usize) u64 {
+        const s = &self.s;
+        i.* = (i.* + 1) & 0xff;
+        const si = s[i.*];
+        j.* = (j.* + si) & 0xff;
+        const sj = s[j.*];
+        s[i.*] = sj;
+        s[j.*] = si;
+        return s[(si + sj) & 0xff] & 0xff;
+    }
+
     /// out[k] = in[k] ^ keystream; `in` and `out` may be the same buffer.
+    /// Eight keystream bytes are gathered into one word, so input and output
+    /// take one 8-byte load and store instead of eight byte-wide ones.
     pub fn crypt(self: *Rc4, in: []const u8, out: []u8) void {
+        std.debug.assert(out.len >= in.len);
         var i = self.i;
         var j = self.j;
-        const s = &self.s;
-        for (in, out[0..in.len]) |x, *y| {
-            i = (i + 1) & 0xff;
-            const si = s[i];
-            j = (j + si) & 0xff;
-            const sj = s[j];
-            s[i] = sj;
-            s[j] = si;
-            y.* = x ^ @as(u8, @truncate(s[(si + sj) & 0xff]));
+        var k: usize = 0;
+        while (k + 8 <= in.len) : (k += 8) {
+            var ks: u64 = 0;
+            inline for (0..8) |b| ks |= self.next(&i, &j) << (8 * b);
+            const w: u64 = @bitCast(in[k..][0..8].*);
+            out[k..][0..8].* = @bitCast(w ^ ks);
         }
+        while (k < in.len) : (k += 1) out[k] = in[k] ^ @as(u8, @truncate(self.next(&i, &j)));
         self.i = i;
         self.j = j;
     }
@@ -82,6 +95,28 @@ test "RFC 6229 vectors (40-bit key 0102030405)" {
     buf = @splat(0);
     r2.crypt(&buf, &buf);
     try std.testing.expectEqualSlices(u8, &.{ 0xd8, 0x72, 0x9d, 0xb4, 0x18, 0x82, 0x25, 0x9b, 0xee, 0x4f, 0x82, 0x53, 0x25, 0xf5, 0xa1, 0x30 }, &buf);
+}
+
+test "kernel matches a byte-at-a-time reference at every length" {
+    var data: [300]u8 = undefined;
+    for (&data, 0..) |*x, n| x.* = @truncate(n *% 31 +% 5);
+    for (0..data.len) |len| {
+        var fast = Rc4.init("reference key");
+        var ref = Rc4.init("reference key");
+        var got: [300]u8 = undefined;
+        fast.crypt(data[0..len], got[0..len]);
+        // Plain RC4 (RFC 6229 algorithm), one byte at a time.
+        var i: usize = 0;
+        var j: usize = 0;
+        for (data[0..len], 0..) |x, n| {
+            i = (i + 1) & 0xff;
+            j = (j + ref.s[i]) & 0xff;
+            std.mem.swap(u32, &ref.s[i], &ref.s[j]);
+            try std.testing.expectEqual(x ^ @as(u8, @truncate(ref.s[(ref.s[i] + ref.s[j]) & 0xff])), got[n]);
+        }
+        try std.testing.expectEqual(i, fast.i);
+        try std.testing.expectEqual(j, fast.j);
+    }
 }
 
 test "chunking and clone do not change the stream" {

@@ -97,8 +97,10 @@ Protocol overhead and wasted bytes were identical in both modes.
 With MSE/PE required on every connection (`--encryption require`, 128 MiB, 256 KiB
 pieces, 3 trials per mode, 0 failures,
 [report](benchmarks/native-rc4-throughput-20261130.json)), the pure-Python RC4
-limited the downloader to 6 MiB/s at 20.7 s CPU; the native cipher reached
-147 MiB/s at 1.1 s CPU. Overhead differs by about 100 bytes between runs in both
+limited the downloader to 6 MiB/s at 20.3 s CPU; the native cipher reached
+179 MiB/s at 0.9 s CPU. The cipher alone runs at about 720 MiB/s with 128 KiB
+chunks, slightly above OpenSSL 3.6's assembly RC4 on the same CPU (669 MiB/s):
+RC4 is one serial chain per stream, so this is close to the hardware limit. Overhead differs by about 100 bytes between runs in both
 modes because MSE handshakes add random-length padding.
 
 The rate-limited
