@@ -26,6 +26,15 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   128 MiB encrypted loopback: 186 MiB/s at 0.87 s CPU vs 179 MiB/s at 0.89 s
   before (`benchmarks/native-mse-framing-20261201.json`; 3 trials, within noise).
   MSE over uTP keeps the Python wrappers (#33).
+- IPv6 (dual-stack by default): BEP 32 IPv6 DHT node beside the IPv4 one,
+  tracker announces over both families with merged results (BEP 7; 18-byte UDP
+  peers over IPv6, BEP 15), and an upload listener on IPv4 and IPv6 at one port.
+  `--no-ipv6` / `ipv6=False` restores IPv4-only. Download reports add
+  `family_stats`; `run_live.py` gains `--arm NAME=ARGS` for paired argument sets
+  and redacts bare IPv6 addresses. The DHT cache stores IPv6 contacts. Live
+  Debian/Arch swarms, 4 rounds, 16/16 completed: IPv4-only/dual completion
+  ratio median 1.00 (0.79–1.34, 8 pairs); IPv6 carried 24% of received bytes
+  (`benchmarks/live-ipv6-vs-ipv4-20261201.json`; outbound peers only) (#34).
 - Desktop window icon and README mark from the packaged catboy `cb` logo
   (`cbtorrent/assets`) (#27).
 - BEP 10 `reqq` queue-depth negotiation (advertising `reqq=250`, parsing and

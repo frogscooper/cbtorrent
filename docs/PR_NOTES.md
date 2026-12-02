@@ -763,3 +763,25 @@ then `NativeMseTests` in `tests/test_native.py`.
 `python -m cbtorrent.native build`, then `python -m unittest tests.test_native`.
 Restore and rebuild.
 
+
+## [#34](https://github.com/frogscooper/cbtorrent/pull/34) — IPv6: dual-stack listener, BEP 32 DHT, and dual-family tracker announces
+
+**What changed:** cbtorrent now finds and serves peers over IPv6 too. With the
+default `--listen-host 0.0.0.0` it listens on both families at one port, runs an
+IPv6 DHT node beside the IPv4 one, and announces to each tracker over both.
+
+**How it works:** `DhtDiscovery` owns one `DhtNode` per family; each has its own
+socket and routing table, and the IPv6 one speaks `nodes6`. `tracker.announce`
+runs one announce per family (`_dual`) and merges the peers. `SeedServer.start`
+opens a second, IPv6-only listener. Peer connections need no change: the Zig data
+plane takes any socket.
+
+**Rule:** the two DHTs never share contacts, and a slow IPv6 path must never delay
+IPv4 results (a 2 s grace after the first answer). On two live swarms dual-stack was
+no faster (median ratio 1.00 over 8 pairs) though IPv6 carried 24% of bytes.
+
+**Read first:** `DhtDiscovery` in `cbtorrent/dht.py`, `_dual` in
+`cbtorrent/tracker.py`, then `tests/test_ipv6.py`.
+
+**Try yourself:** Run a download with `--report r.json` and compare
+`family_stats` with and without `--no-ipv6`.

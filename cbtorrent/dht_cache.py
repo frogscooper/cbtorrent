@@ -1,7 +1,7 @@
-"""Bounded persistent IPv4 DHT routing-table cache for warm startups.
+"""Bounded persistent DHT routing-table cache for warm startups.
 
-Stores only confirmed BEP 5 routing contacts (node_id, IPv4 host, port), never
-torrent info hashes or peer lists. Atomic replacement prevents partial reads;
+Stores only confirmed BEP 5/32 routing contacts (node_id, IPv4 or IPv6 host,
+port), never torrent info hashes or peer lists. Atomic replacement prevents partial reads;
 corrupt or unavailable cache files fall back cleanly to normal bootstrap DNS.
 """
 from concurrent.futures import ThreadPoolExecutor
@@ -13,7 +13,7 @@ from pathlib import Path
 import tempfile
 import time
 
-from .dht import endpoint, identity
+from .dht import endpoint, endpoint_family, identity
 
 MAX_CACHED_NODES = 128
 MAX_CACHE_BYTES = 32 * 1024
@@ -29,9 +29,9 @@ def _valid_contact(node_id_hex, host, port, *, allow_local=False):
         return None
     try:
         node_id = identity(bytes.fromhex(node_id_hex))
-        host, port = endpoint(host, port)
-        addr = ipaddress.IPv4Address(host)
-    except ValueError:
+        host, port = endpoint(host, port, endpoint_family(host))
+        addr = ipaddress.ip_address(host)
+    except (ValueError, TypeError):
         return None
     if not allow_local and not addr.is_global:
         return None
