@@ -568,9 +568,12 @@ async def resolve(magnet, peers=(), *, timeout=60.0, peer_timeout=10.0,
 
     async def ticker():
         while True:
+            # Not wait_for: on Python 3.11 it can swallow a cancel that lands as
+            # the event fires, and this loop would then never exit.
             try:
-                await asyncio.wait_for(assembler.wake.wait(), TICK_SECONDS)
-            except asyncio.TimeoutError:
+                async with asyncio.timeout(TICK_SECONDS):
+                    await assembler.wake.wait()
+            except TimeoutError:
                 pass
             assembler.wake.clear()
             assembler.expire(peer_timeout)
