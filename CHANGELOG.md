@@ -54,7 +54,7 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 - IPv6 (dual-stack by default): BEP 32 IPv6 DHT node beside the IPv4 one,
   tracker announces over both families with merged results (BEP 7; 18-byte UDP
   peers over IPv6, BEP 15), and an upload listener on IPv4 and IPv6 at one port.
-  `--no-ipv6` / `ipv6=False` restores IPv4-only. Download reports add
+  `--no-ipv6` / `ipv6=False` restores IPv4-only, including for LSD-discovered peers. Download reports add
   `family_stats`; `run_live.py` gains `--arm NAME=ARGS` for paired argument sets
   and redacts bare IPv6 addresses. The DHT cache stores IPv6 contacts. Live
   Debian/Arch swarms, 4 rounds, 16/16 completed: IPv4-only/dual completion

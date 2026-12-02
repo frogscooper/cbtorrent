@@ -985,7 +985,7 @@ dual-stack:
 IPv6 usually has no NAT, so peers can reach the listener without port mapping,
 but a host firewall still has to admit them. uTP, port mapping, and the magnet
 metadata stage's DHT remain IPv4-only. `--no-ipv6` (Python: `ipv6=False`) keeps
-everything on IPv4 and drops discovered IPv6 peers; explicit `--peer` entries are
+everything on IPv4 and drops discovered IPv6 peers (tracker, DHT, PEX and LSD); explicit `--peer` entries are
 kept. `family_stats` in download reports splits outbound connections and wire
 bytes by family (`ipv4`, `ipv6`, `name` for host names) and counts `candidates`,
 the known peer addresses per family. `run_live.py --arm dual= --arm ipv4=--no-ipv6`

@@ -8,8 +8,9 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from cbtorrent import native, tracker
+from cbtorrent import client, native, tracker
 from cbtorrent.bencode import decode, encode
 from cbtorrent.client import download
 from cbtorrent.dht import (DhtDiscovery, DhtNode, compact_nodes, compact_peer, dht_families,
@@ -117,6 +118,41 @@ class DualAnnounceTests(unittest.IsolatedAsyncioTestCase):
             raise OSError("v6 down" if family == socket.AF_INET6 else "v4 down")
         with self.assertRaisesRegex(OSError, "v4 down"):
             await tracker._dual(one)
+
+
+class NoIpv6FilterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_no_ipv6_drops_lsd_discovered_ipv6_peers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src.bin"
+            src.write_bytes(bytes(range(256)) * 512)
+            torrent = create(src, root / "src.torrent", piece_length=32768)
+            source = FileSource(torrent, src)
+            seeder = SeedServer(torrent, source, enable_utp=False)
+            port = await seeder.start("127.0.0.1", 0)
+            try:
+                class FakeLsd:
+                    def __init__(self, torrent, port, metrics, *, on_peers, **_):
+                        self.on_peers, self.errors = on_peers, []
+                        self.first_done = asyncio.Event()
+
+                    def start(self):
+                        self.on_peers([("2001:db8::5", 6881), ("127.0.0.1", port)])
+                        self.first_done.set()
+
+                    async def close(self):
+                        pass
+
+                with mock.patch.object(client, "LsdDiscovery", FakeLsd):
+                    report = await download(torrent, [], root / "out.bin", use_trackers=False,
+                                            use_dht=False, use_pex=False, use_lsd=True, ipv6=False,
+                                            timeout=5, piece_timeout=10, transport="tcp")
+            finally:
+                await seeder.close()
+                source.close()
+            self.assertTrue(report["complete"])
+            self.assertEqual(report["lsd_peers"], 1)  # the IPv6 announce was dropped
+            self.assertNotIn("ipv6", report["family_stats"])
 
 
 @unittest.skipUnless(IPV6, "no IPv6 loopback")
