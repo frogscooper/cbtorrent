@@ -832,6 +832,27 @@ then `tests/test_verify.py`.
 **Try yourself:** Corrupt one byte of a downloaded file, run `verify --json`, and
 work out by hand from `piece_length` why that piece number is reported.
 
+## [#38 — Parallel magnet metadata](https://github.com/frogscooper/cbtorrent/pull/38)
+
+**What changed:** A magnet's info dictionary is now fetched from up to 8 peers
+at once. Before, each of 3 workers fetched the whole dictionary from a single
+peer, so one silent peer could hold a worker for 10 seconds.
+
+**How it works:** `resolve()` dials peers and runs one `metadata_peer` task per
+connection. All of them share one `MetadataAssembler`, which hands out 16 KiB
+blocks (`schedule`), takes back blocks from peers that reject or stall, and
+checks the full dictionary when every block has arrived (`_verify`).
+
+**Rule:** no block is trusted before the SHA-1 matches. A failed hash bans a
+sole sender or marks every sender as a suspect. After success, any peer whose
+earlier block differed is banned.
+
+**Read first:** `MetadataAssembler` in `cbtorrent/magnet.py`, then
+`tests/test_magnet.py` and the scripted peers in `tests/magnet_peers.py`.
+
+**Try yourself:** Set `MAX_COPIES = 1` and run
+`python -m unittest tests.test_magnet`; the slow-peer duplication test fails. Restore it.
+
 
 ## [#40 — Faster uTP transport](https://github.com/frogscooper/cbtorrent/pull/40)
 
