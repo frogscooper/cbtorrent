@@ -60,6 +60,11 @@ class _FastTcpProtocol(asyncio.Protocol):
         self._drain_event = asyncio.Event()
         self._drain_event.set()
         self._closed_event = asyncio.Event()
+        self._read_want = 1  # wake the reader only once this much is buffered
+        # Optional callback run on new data before the reader is woken; it
+        # may consume whole frames at the head and returns True if it did.
+        self.on_data = None
+        self.served_epoch = 0  # bumped whenever on_data consumed frames
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self.transport = transport  # type: ignore[assignment]
@@ -81,11 +86,21 @@ class _FastTcpProtocol(asyncio.Protocol):
 
     def data_received(self, data: bytes) -> None:
         self._buf.extend(data)
+        if self.on_data is not None:
+            try:
+                if self.on_data():
+                    self.served_epoch += 1
+                    if self._read_waiter is not None:
+                        self._read_want = _frame_need(self._buf, self._pos)
+            except Exception:
+                # Stop the shortcut; the reader meets the same frame in receive().
+                self.on_data = None
         if not self._paused_read and len(self._buf) - self._pos >= _TCP_HIGH_WATER:
             if self.transport is not None:
                 self.transport.pause_reading()
                 self._paused_read = True
-        self._wake_reader()
+        if self._paused_read or len(self._buf) - self._pos >= self._read_want:
+            self._wake_reader()
 
     def eof_received(self) -> bool:
         self._eof = True
@@ -99,6 +114,7 @@ class _FastTcpProtocol(asyncio.Protocol):
         self._drain_event.set()
 
     def connection_lost(self, exc: BaseException | None) -> None:
+        self.on_data = None
         self._eof = True
         if exc is not None and self._exc is None:
             self._exc = exc
@@ -121,16 +137,19 @@ class _FastTcpProtocol(asyncio.Protocol):
             self._pos = 0
         self._maybe_resume_reading()
 
-    async def _wait_data(self) -> None:
+    async def _wait_data(self, want: int = 1) -> None:
+        """Wait until `want` bytes are buffered (or EOF/error, or a pause)."""
         if self._eof:
             return
         w = self._loop.create_future()
         self._read_waiter = w
+        self._read_want = max(1, want)
         try:
             await w
         finally:
             if self._read_waiter is w:
                 self._read_waiter = None
+                self._read_want = 1
 
     async def read(self, n: int = -1) -> bytes:
         while self._pos >= len(self._buf):
@@ -195,6 +214,28 @@ class _FastTcpProtocol(asyncio.Protocol):
 
     def get_extra_info(self, name, default=None):
         return self.transport.get_extra_info(name, default) if self.transport is not None else default
+
+
+def _frame_need(buf, pos) -> int:
+    """Bytes needed at `pos` to hold the next whole length-prefixed frame."""
+    if len(buf) - pos < 4:
+        return 4
+    return 4 + _UNPACK_U32(buf, pos)[0]
+
+
+async def start_fast_server(callback, host, port):
+    """Like asyncio.start_server, but connections are `_FastTcpProtocol`s.
+
+    `callback(proto, proto)` runs from connection_made, as a plain function.
+    """
+    loop = asyncio.get_running_loop()
+
+    class _Accepted(_FastTcpProtocol):
+        def connection_made(self, transport):
+            super().connection_made(transport)
+            callback(self, self)
+
+    return await loop.create_server(lambda: _Accepted(loop), host, port)
 
 
 async def open_fast_connection(host: str, port: int):
@@ -356,6 +397,13 @@ def PieceBuffer(size):
     return NativePieceBuffer(size) if native.active() else PyPieceBuffer(size)
 
 
+_PIECE_HEADER = struct.Struct("!IBII")
+_REQUEST_PREFIX = b"\x00\x00\x00\x0d\x06"
+_REQUEST_BODY = struct.Struct("!III")
+SERVE_WRITE_LIMIT = 256 * 1024  # stop answering from callbacks above this much queued output
+SERVE_BUDGET = 64  # requests answered per Python serving callback
+
+
 def message(kind: int, payload: bytes = b"") -> bytes:
     return struct.pack("!IB", 1 + len(payload), kind) + payload
 
@@ -381,6 +429,10 @@ class Peer:
         self.extensions = MetadataServer(torrent) if hasattr(torrent, "info_bytes") else None
         self.pex = pex
         self.upload_source = upload_source
+        # Verified source whose REQUESTs the native core may answer itself
+        # while this peer is unchoked and interested (see _serve_step).
+        self.serve_source = upload_source
+        self._serve_store = None
         self.on_upload_interest = on_upload_interest
         self.handshake_done = False
         self.handshaken = False
@@ -395,38 +447,63 @@ class Peer:
             hashes = getattr(torrent, "hashes", ())
             self._nc.set_frame_limit(max(MAX_EXTENDED + 1, 1 + (len(hashes) + 7) // 8))
             self.pending = native.NativePending(self._nc)
+        if upload_source is not None:
+            self.enable_serving(upload_source)
 
     async def _ensure_buf(self, size: int):
-        """Ensure at least `size` unread bytes sit in the active receive buffer."""
+        """Ensure at least `size` unread bytes sit in the active receive buffer.
+
+        With a serving callback installed (native, or the seeder's fast
+        protocol), the callback may consume REQUEST frames while this waits;
+        it then returns early, possibly short of `size`, so the caller
+        re-plans against the new head frame (receive() and read() loop). The
+        timeout covers one wait; answered requests count as peer activity.
+        """
         nc = self._nc
         if nc is not None:
             if nc.buffered < size:
-                async with asyncio.timeout(self.timeout):
-                    while nc.buffered < size:
-                        if nc._exc is not None and not nc.buffered:
-                            raise nc._exc
-                        if nc._eof:
-                            partial = nc.take(nc.buffered)
-                            self.metrics.wire_received_bytes += len(partial)
-                            self.received_bytes += len(partial)
-                            raise asyncio.IncompleteReadError(partial, size)
-                        await nc._wait_data(size)
+                deadline = asyncio.get_running_loop().time() + self.timeout
+                while nc.buffered < size:
+                    if nc._exc is not None and not nc.buffered:
+                        raise nc._exc
+                    if nc._eof:
+                        partial = nc.take(nc.buffered)
+                        self.metrics.wire_received_bytes += len(partial)
+                        self.received_bytes += len(partial)
+                        raise asyncio.IncompleteReadError(partial, size)
+                    epoch = nc.served_epoch
+                    try:
+                        async with asyncio.timeout_at(deadline):
+                            await nc._wait_data(size)
+                    except TimeoutError:
+                        if nc.served_epoch == epoch:
+                            raise
+                    if nc.served_epoch != epoch:
+                        break
             return None, 0
         fp = self._fast_proto
         if fp is not None:
             if len(fp._buf) - fp._pos < size:
-                async with asyncio.timeout(self.timeout):
-                    while len(fp._buf) - fp._pos < size:
-                        if fp._exc is not None and fp._pos >= len(fp._buf):
-                            raise fp._exc
-                        if fp._eof:
-                            partial = bytes(fp._buf[fp._pos:])
-                            fp._buf.clear()
-                            fp._pos = 0
-                            self.metrics.wire_received_bytes += len(partial)
-                            self.received_bytes += len(partial)
-                            raise asyncio.IncompleteReadError(partial, size)
-                        await fp._wait_data()
+                deadline = asyncio.get_running_loop().time() + self.timeout
+                while len(fp._buf) - fp._pos < size:
+                    if fp._exc is not None and fp._pos >= len(fp._buf):
+                        raise fp._exc
+                    if fp._eof:
+                        partial = bytes(fp._buf[fp._pos:])
+                        fp._buf.clear()
+                        fp._pos = 0
+                        self.metrics.wire_received_bytes += len(partial)
+                        self.received_bytes += len(partial)
+                        raise asyncio.IncompleteReadError(partial, size)
+                    epoch = fp.served_epoch
+                    try:
+                        async with asyncio.timeout_at(deadline):
+                            await fp._wait_data(size)
+                    except TimeoutError:
+                        if fp.served_epoch == epoch:
+                            raise
+                    if fp.served_epoch != epoch:
+                        break
             return fp._buf, fp._pos
         buf = self._rbuf
         pos = self._rpos
@@ -498,39 +575,34 @@ class Peer:
         await self.send(message(0 if choke else 1))
 
     async def advertise_have(self, index: int):
+        if self.advertise_have_nowait(index):
+            await self.drain()
+
+    def advertise_have_nowait(self, index: int) -> bool:
+        """Queue a HAVE without a coroutine; True when the caller must await drain().
+
+        Lets one verified piece fan out to every peer with plain writes instead
+        of a task per peer; only connections under write backpressure wait.
+        """
         if (not self.handshake_done or not self.seen_message
                 or self.writer.is_closing()
                 or (self.available_mask & (1 << index)) or index in self._advertised):
-            return
+            return False
         self._advertised.add(index)
-        await self.send(message(4, struct.pack("!I", index)))
+        return self.send_nowait(message(4, struct.pack("!I", index)))
 
-    async def read(self, size):
-        if size == 0:
-            return b""
-        if self._nc is not None:
-            await self._ensure_buf(size)
-            data = self._nc.take(size)
-            self.metrics.wire_received_bytes += size
-            self.received_bytes += size
-            return data
-        buf, pos = await self._ensure_buf(size)
-        data = bytes(buf[pos:pos + size])
-        self._consume_buf(size)
-        return data
+    def send_nowait(self, data) -> bool:
+        """The synchronous half of send(): queue `data` and count it.
 
-    async def send(self, data):
-        # Writing to a dropped connection only makes asyncio log
-        # "socket.send() raised exception." for every further write.
+        Returns True when the transport is over its high-water mark (or is a
+        plain stream writer), so `await self.drain()` must follow, as in send().
+        """
         nc = self._nc
         if nc is not None:
             nc.write(data)
             self.metrics.wire_sent_bytes += len(data)
             self.sent_bytes += len(data)
-            if nc.write_paused:
-                async with asyncio.timeout(self.timeout):
-                    await nc.drain()
-            return
+            return nc.write_paused
         fp = self._fast_proto
         if fp is not None:
             if fp._exc is not None:
@@ -540,17 +612,49 @@ class Peer:
             fp.transport.write(data)
             self.metrics.wire_sent_bytes += len(data)
             self.sent_bytes += len(data)
-            if not fp._drain_event.is_set():
-                async with asyncio.timeout(self.timeout):
-                    await fp.drain()
-            return
+            return not fp._drain_event.is_set()
         if self.writer.is_closing():
             raise ConnectionResetError("connection already closed")
         self.writer.write(data)
         self.metrics.wire_sent_bytes += len(data)
         self.sent_bytes += len(data)
+        return True
+
+    async def drain(self):
+        """Wait out write backpressure after send_nowait(), bounded like send()."""
         async with asyncio.timeout(self.timeout):
-            await self.writer.drain()
+            if self._nc is not None:
+                if self._nc.write_paused:
+                    await self._nc.drain()
+            elif self._fast_proto is not None:
+                if not self._fast_proto._drain_event.is_set():
+                    await self._fast_proto.drain()
+            else:
+                await self.writer.drain()
+
+    async def read(self, size):
+        if size == 0:
+            return b""
+        nc = self._nc
+        if nc is not None:
+            while nc.buffered < size:
+                await self._ensure_buf(size)
+            data = nc.take(size)
+            self.metrics.wire_received_bytes += size
+            self.received_bytes += size
+            return data
+        buf, pos = await self._ensure_buf(size)
+        while len(buf) - pos < size:
+            buf, pos = await self._ensure_buf(size)
+        data = bytes(buf[pos:pos + size])
+        self._consume_buf(size)
+        return data
+
+    async def send(self, data):
+        # Writing to a dropped connection only makes asyncio log
+        # "socket.send() raised exception." for every further write.
+        if self.send_nowait(data):
+            await self.drain()
 
     async def handshake(self, peer_id):
         await self.send(PROTOCOL + RESERVED + self.torrent.info_hash + peer_id)
@@ -571,9 +675,39 @@ class Peer:
             # One native call per complete frame; the limit was set in __init__.
             while (size := nc.frame_len()) < 0:
                 await self._ensure_buf(nc.need())
+            if size == 13 and self.serve_source is not None and not self.am_choking and self.peer_interested:
+                if await self._serve_head():
+                    # Answered REQUESTs only. Return like a keep-alive so the
+                    # caller re-plans: the next frame may be a PIECE that its
+                    # own fast path must parse.
+                    return None, b""
             data = nc.take_frame(size)
             self.metrics.wire_received_bytes += 4 + size
             self.received_bytes += 4 + size
+            if size == 0:
+                return None, b""
+        elif (fp := self._fast_proto) is not None:
+            # Consume only whole frames so the head of the buffer is always a
+            # frame boundary (the seeder's serving callback relies on it).
+            limit = max(MAX_EXTENDED + 1, 1 + (len(self.torrent.hashes) + 7) // 8)
+            while True:
+                buf, pos = fp._buf, fp._pos
+                avail = len(buf) - pos
+                if avail >= 4:
+                    size = _UNPACK_U32(buf, pos)[0]
+                    if size > limit:
+                        raise ValueError("oversized peer message")
+                    if avail >= 4 + size:
+                        if (size == 13 and fp.on_data is not None and buf[pos + 4] == 6
+                                and not self.am_choking and self.peer_interested):
+                            if await self._serve_head():
+                                return None, b""  # as in the native branch above
+                        break
+                    await self._ensure_buf(4 + size)
+                else:
+                    await self._ensure_buf(4)
+            data = bytes(buf[pos + 4:pos + 4 + size])
+            self._consume_buf(4 + size)
             if size == 0:
                 return None, b""
         else:
@@ -635,8 +769,8 @@ class Peer:
             if (not self.am_choking and self.peer_interested
                     and 0 < length <= BLOCK_SIZE and index in self.upload_source.verified
                     and offset >= 0 and offset + length <= self.torrent.piece_size(index)):
-                self.metrics.uploaded_bytes += await self.send_block(
-                    self.upload_source, index, offset, length)
+                sent = await self.send_block(self.upload_source, index, offset, length)
+                self.metrics.uploaded_bytes += sent  # after the await: no lost updates
             elif self.fast_ext:
                 await self.send(message(16, payload))
         elif kind in (13, 14, 15, 16, 17):
@@ -677,6 +811,145 @@ class Peer:
             raise ValueError("unsupported peer message")
         self.seen_message = True
         return kind, payload
+
+    def _serve_step(self) -> tuple[bool, int]:
+        """Answer the REQUEST frames at the head of the native receive buffer.
+
+        Applies only while serve_source is set and this peer is unchoked and
+        interested. The core serves well-formed requests for pieces this
+        connection has confirmed are in serve_source.verified, straight from
+        the native store; any other frame is left for receive(). Returns
+        (consumed anything, native SERVE_* status).
+        """
+        source = self.serve_source
+        if source is None or self.am_choking or not self.peer_interested:
+            return False, native.SERVE_STOP
+        nc = self._nc
+        if nc.encrypted:
+            # Measured ~10% slower than per-request send_block on MSE/PE
+            # connections (README, upload serving), so receive() answers them.
+            return False, native.SERVE_STOP
+        store = getattr(source, "native_store", None)
+        if store is None or (self._serve_store is not None and self._serve_store is not store):
+            return False, native.SERVE_STOP
+        if self._serve_store is None:
+            self._serve_store = store
+            if len(source.verified) == store.npieces:
+                nc.serve_allow(store)
+        metrics = self.metrics
+        served = False
+        while True:
+            status, consumed, blocks, payload, index = nc.serve(store)
+            if consumed:
+                served = True
+                self.seen_message = True
+                metrics.wire_received_bytes += consumed
+                self.received_bytes += consumed
+                sent = 13 * blocks + payload
+                metrics.wire_sent_bytes += sent
+                self.sent_bytes += sent
+                metrics.uploaded_bytes += payload
+            if status != native.SERVE_UNKNOWN_PIECE or index not in source.verified:
+                return served, status  # an unverified piece goes to receive() to reject
+            nc.serve_allow(store, index)
+
+    def _on_native_data(self) -> bool:
+        """Native readable callback: answer new REQUESTs without waking a task."""
+        return self._serve_step()[0]
+
+    def _on_fast_data(self) -> bool:
+        """Fast-protocol data callback: answer new REQUESTs without waking a task."""
+        return self._serve_step_py()[0]
+
+    def enable_serving(self, source):
+        """Let this connection answer REQUESTs for `source` from its data callback.
+
+        Requests are still only answered while the peer is unchoked and
+        interested, and only for pieces in source.verified. The pure-Python
+        fast protocol gets the same callback; callers must then consume only
+        whole frames from the receive buffer (receive() does).
+        """
+        self.serve_source = source
+        if self._nc is not None:
+            self._nc.on_data = self._on_native_data
+        elif self._fast_proto is not None:
+            self._fast_proto.on_data = self._on_fast_data
+
+    def _serve_step_py(self) -> tuple[bool, int]:
+        """_serve_step for the pure-Python fast protocol: one joined write.
+
+        Same rules and statuses as the native core's serve(); the write
+        limit is checked against the transport's buffer before each block.
+        """
+        source = self.serve_source
+        fp = self._fast_proto
+        if source is None or self.am_choking or not self.peer_interested:
+            return False, native.SERVE_STOP
+        transport = fp.transport
+        if transport is None or transport.is_closing():
+            return False, native.SERVE_STOP
+        buf, pos = fp._buf, fp._pos
+        start, end = pos, len(buf)
+        room = SERVE_WRITE_LIMIT - transport.get_write_buffer_size()
+        verified, piece_size = source.verified, self.torrent.piece_size
+        parts = []
+        payload = 0
+        status = native.SERVE_BUDGET
+        while len(parts) < 2 * SERVE_BUDGET:
+            if room < 0:
+                status = native.SERVE_FULL
+                break
+            if end - pos < 4 or end - pos < _frame_need(buf, pos):
+                status = native.SERVE_NEED_DATA
+                break
+            if buf[pos:pos + 5] != _REQUEST_PREFIX:
+                status = native.SERVE_STOP
+                break
+            index, offset, length = _REQUEST_BODY.unpack_from(buf, pos + 5)
+            if index not in verified or not 0 < length <= BLOCK_SIZE or offset + length > piece_size(index):
+                status = native.SERVE_STOP
+                break  # receive() rejects, ignores, or fails the connection
+            try:
+                block = source.read(index, offset, length)
+            except (OSError, ValueError):
+                status = native.SERVE_STOP
+                break  # receive() meets the same request and reports the error
+            parts.append(_PIECE_HEADER.pack(9 + length, 7, index, offset))
+            parts.append(block)
+            payload += length
+            room -= 13 + length
+            pos += 17
+        if not parts:
+            return False, status
+        consumed = pos - start
+        fp._pos = pos
+        fp._compact()
+        data = b"".join(parts)
+        transport.write(data)
+        metrics = self.metrics
+        self.seen_message = True
+        metrics.wire_received_bytes += consumed
+        self.received_bytes += consumed
+        metrics.wire_sent_bytes += len(data)
+        self.sent_bytes += len(data)
+        metrics.uploaded_bytes += payload
+        return True, status
+
+    async def _serve_head(self) -> bool:
+        """Serve until the head frame needs receive(); waits out back-pressure."""
+        writer = self._nc if self._nc is not None else self._fast_proto
+        step_fn = self._serve_step if self._nc is not None else self._serve_step_py
+        served = False
+        while True:
+            step, status = step_fn()
+            served |= step
+            if status == native.SERVE_FULL:
+                async with asyncio.timeout(self.timeout):
+                    await writer.drain()
+            elif status == native.SERVE_BUDGET:
+                await asyncio.sleep(0)  # let other connections run
+            else:
+                return served
 
     async def _offer_missing_pieces(self):
         if (self.upload_source is not None and self.upload_source.verified
@@ -725,6 +998,29 @@ class Peer:
         block = source.read(index, offset, length)
         await self.send(message(7, struct.pack("!II", index, offset) + block))
         return len(block)
+
+    async def send_blocks(self, source, requests):
+        """Send PIECE messages for several (index, offset, length) requests.
+
+        Natively each block is queued from the store and flushed together;
+        otherwise the messages are joined into one write and one drain check.
+        Returns the payload bytes sent.
+        """
+        nc = self._nc
+        if nc is not None and getattr(source, "native_store", None) is not None:
+            total = 0
+            for index, offset, length in requests:
+                total += await self.send_block(source, index, offset, length)
+            return total
+        parts = []
+        total = 0
+        for index, offset, length in requests:
+            block = source.read(index, offset, length)
+            parts.append(_PIECE_HEADER.pack(9 + len(block), 7, index, offset))
+            parts.append(block)
+            total += len(block)
+        await self.send(b"".join(parts))
+        return total
 
     def cancel_block(self, index, offset):
         nc = self._nc
@@ -961,8 +1257,10 @@ class Peer:
                     if avail < 4:
                         if consumed > 0:
                             break
-                        buf, pos = await self._ensure_buf(4)
-                        avail = len(buf) - pos
+                        # Re-read the head after any wait: a serving callback
+                        # may have consumed REQUEST frames meanwhile.
+                        await self._ensure_buf(4)
+                        continue
                     size = _UNPACK_U32(buf, pos)[0]
                     if size > frame_limit:
                         raise ValueError("oversized peer message")
@@ -975,7 +1273,8 @@ class Peer:
                     if avail < frame_len:
                         if consumed > 0:
                             break
-                        buf, pos = await self._ensure_buf(frame_len)
+                        await self._ensure_buf(frame_len)
+                        continue
                     kind = buf[pos + 4]
                     if kind != 7:
                         if consumed > 0:

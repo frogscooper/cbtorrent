@@ -764,6 +764,163 @@ then `NativeMseTests` in `tests/test_native.py`.
 Restore and rebuild.
 
 
+## [#37 — Faster torrent creation](https://github.com/frogscooper/cbtorrent/pull/37)
+
+**What changed:** `python -m cbtorrent create` now hashes pieces on up to 8
+threads, so it runs about 3–5x faster. The resulting `.torrent` bytes are the
+same as before. A new option, `--piece-length auto`, picks a larger piece size
+for big payloads.
+
+**How it works:** First, `create()` walks the source and builds the file list.
+Then `piece_hashes()` splits the joined files into chunks of whole pieces, about
+8 MiB each. Each worker reads one chunk at a time, even when it crosses files,
+and hashes each piece in it. With the native core this runs in Zig
+(`native/src/create.zig`). Without it, Python runs a `hashlib` thread pool.
+
+**Rule:** workers reopen every file from the source root without following
+links, then check that it is still a regular file of the same size. If not,
+`create` fails with "source changed".
+
+**Read first:** `piece_hashes` and `_python_hashes` in `cbtorrent/metainfo.py`,
+then `tests/test_create.py`.
+
+**Try yourself:** In `_open_below`, delete the `st_size != length` check. Then
+run `CBTORRENT_NATIVE=off python -m unittest tests.test_create`. Which file
+change now goes unnoticed?
+
+## [#35 — Local Service Discovery (BEP 14)](https://github.com/frogscooper/cbtorrent/pull/35)
+
+**What changed:** cbtorrent can now find peers on your own LAN. Public downloads
+and seeds shout a small `BT-SEARCH` datagram to a multicast group, and listen for
+other clients doing the same.
+
+**How it works:** `LsdService` in `cbtorrent/lsd.py` owns one multicast socket: it
+announces at start and every 5 minutes, and parses what it hears. `LsdDiscovery`
+runs IPv4 (and IPv6 when possible) for one torrent. In `client.py`, each new peer
+— source IP plus announced port — joins the same candidate list as DHT and PEX,
+tagged `lsd`.
+
+**Rule:** announces are untrusted. Parsing is strict and size-bounded, our own
+cookie is ignored, each sender is rate-limited, and private torrents never use LSD.
+
+**Read first:** `parse_announce` and `LsdService._received` in `cbtorrent/lsd.py`,
+then `tests/test_lsd.py`.
+
+**Try yourself:** In `_received`, remove the cookie check and run
+`python -m unittest tests.test_lsd`. Which test notices you discovering yourself?
+
+
+## [#36 — Read-only `verify` command](https://github.com/frogscooper/cbtorrent/pull/36)
+
+**What changed:** `python -m cbtorrent verify TORRENT --file PATH` checks a finished
+download against its torrent and says which pieces and files are wrong, without
+touching the files.
+
+**How it works:** `_Layout` in `cbtorrent/verify.py` first looks at every file
+(refusing symlinks and special files) and records how many bytes exist. A piece
+with any byte past the end of a short or absent file is *missing*; the rest are
+hashed: by the Zig store's parallel `rehash` when it is active and every file
+exists, otherwise by Python. A present piece that fails SHA-1 is *bad*.
+`verify_payload` then maps pieces back to the files they overlap.
+
+**Rule:** read-only. Payload files are opened read-only and never created or
+resized; only `--report` is written, exclusively. Exit 0 ok, 1 bad/missing, 2 error.
+
+**Read first:** `verify_payload` and `_Layout.present` in `cbtorrent/verify.py`,
+then `tests/test_verify.py`.
+
+**Try yourself:** Corrupt one byte of a downloaded file, run `verify --json`, and
+work out by hand from `piece_length` why that piece number is reported.
+
+## [#38 — Parallel magnet metadata](https://github.com/frogscooper/cbtorrent/pull/38)
+
+**What changed:** A magnet's info dictionary is now fetched from up to 8 peers
+at once. Before, each of 3 workers fetched the whole dictionary from a single
+peer, so one silent peer could hold a worker for 10 seconds.
+
+**How it works:** `resolve()` dials peers and runs one `metadata_peer` task per
+connection. All of them share one `MetadataAssembler`, which hands out 16 KiB
+blocks (`schedule`), takes back blocks from peers that reject or stall, and
+checks the full dictionary when every block has arrived (`_verify`).
+
+**Rule:** no block is trusted before the SHA-1 matches. A failed hash bans a
+sole sender or marks every sender as a suspect. After success, any peer whose
+earlier block differed is banned.
+
+**Read first:** `MetadataAssembler` in `cbtorrent/magnet.py`, then
+`tests/test_magnet.py` and the scripted peers in `tests/magnet_peers.py`.
+
+**Try yourself:** Set `MAX_COPIES = 1` and run
+`python -m unittest tests.test_magnet`; the slow-peer duplication test fails. Restore it.
+
+
+## [#40 — Faster uTP transport](https://github.com/frogscooper/cbtorrent/pull/40)
+
+**What changed:** uTP moves about 2.5x more data per second on loopback at half
+the CPU, and no longer mistakes reordered packets for lost ones.
+
+**How it works:** `UtpEndpoint._read_ready` reads a batch of datagrams, hands each
+to `UtpConnection.on_packet`, then calls `_after_batch` once per connection, which
+sends new data and a single ACK. `_process_acks` removes acknowledged and SACKed
+packets; a hole is resent only after three later packets are SACKed *and* a packet
+sent `_reo_wnd()` after it has arrived. `on_tick` runs the tail-loss timer, then
+the retransmission timeout.
+
+**Rule:** LEDBAT stays in charge: cwnd is halved at most once per window of data,
+drops to one packet on timeout, and every buffer keeps its bound.
+
+**Read first:** `_process_acks` and `on_tick` in `cbtorrent/utp.py`, then
+`tests/test_utp.py`.
+
+**Try yourself:** Make `_reo_wnd` return `0.0`, run
+`python -m unittest tests.test_utp`, and read the failing assertion: how many
+packets were resent although none was lost?
+
+## [#39 — Less downloader CPU per MiB](https://github.com/frogscooper/cbtorrent/pull/39)
+
+**What changed:** the scheduler stops redoing whole-swarm work for every decision.
+Downloads use 9–24% less CPU (median, both modes) on a loopback swarm.
+
+**How it works:** `rarity_buckets` counts how many peers have each piece with
+big-int "adders" (bit `j` of every piece's count lives in one integer), instead of
+looping over every set bit. `UntriedPeers` keeps the never-observed addresses as a
+set and folds in new `observations` keys from a cursor. `add_peer` keeps a `known`
+set beside the `peers` list. HAVE fan-out writes to each peer at once and only
+awaits peers whose send buffer is full.
+
+**Rule:** FlowNet must see exactly what the old rescans produced: the tests build
+both and compare them, including inside a real partial swarm.
+
+**Read first:** `rarity_buckets` and `UntriedPeers` in `cbtorrent/client.py`, then
+`tests/test_download_cpu.py`.
+
+**Try yourself:** Work through `rarity_buckets([0b011, 0b110], 0b111)` by hand and
+check that the middle piece ends up in the last (most common) group.
+
+
+## [#41 — Faster upload serving](https://github.com/frogscooper/cbtorrent/pull/41)
+
+**What changed:** Seeding now answers bursts of REQUESTs in one step, instead of
+waking a Python task and writing a separate message for each 16 KiB block.
+
+**How it works:** When bytes arrive, the connection's `on_data` callback calls
+`Peer._serve_step`. Natively, `cb_conn_serve` in `native/src/conn.zig` turns the
+REQUEST frames at the head of the buffer into PIECE messages, reading from
+`Store.readVerified`'s window cache. In Python, `_serve_step_py` joins them into
+one write. Anything else stays in the buffer for `receive()`.
+
+**Rule:** serve only verified pieces, only to an unchoked interested peer, and
+stop at 256 KiB queued. The native bitmap is set from Python's `verified` set.
+Encrypted connections skip the callback because it measured slower there.
+
+**Read first:** `Peer._serve_step` and `_serve_step_py` in `cbtorrent/wire.py`,
+then `tests/test_upload.py`.
+
+**Try yourself:** Delete `self.am_choking or` from the first check in
+`_serve_step_py` and run `CBTORRENT_NATIVE=off python -m unittest tests.test_upload`.
+Which test fails? Now remove the `index not in verified` check instead: why does
+nothing fail? (Look at `FileSource.read`.)
+
 ## [#34](https://github.com/frogscooper/cbtorrent/pull/34) — IPv6: dual-stack listener, BEP 32 DHT, and dual-family tracker announces
 
 **What changed:** cbtorrent now finds and serves peers over IPv6 too. With the

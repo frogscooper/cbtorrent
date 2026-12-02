@@ -46,6 +46,26 @@ pub const EV_NO_ENTRY: u32 = 2;
 pub const EV_COMPLETE: u32 = 4;
 pub const EV_RACED: u32 = 8;
 
+pub const SERVE_NEED_DATA: i64 = 0;
+pub const SERVE_STOP: i64 = 1;
+pub const SERVE_FULL: i64 = 2;
+pub const SERVE_BUDGET: i64 = 3;
+pub const SERVE_UNKNOWN_PIECE: i64 = 4;
+/// `serveAllow` index meaning "every piece of the store".
+pub const SERVE_ALL: u32 = 0xFFFF_FFFF;
+
+/// Shared with Python (ctypes) — layout must match native.py ServeResult.
+pub const ServeResult = extern struct {
+    consumed: u64,
+    blocks: u64,
+    payload: u64,
+    /// Bytes still queued after the final flush, or a negative errno.
+    queued: i64,
+    /// With SERVE_UNKNOWN_PIECE: the piece Python must check first.
+    index: u32,
+    _pad: u32,
+};
+
 /// Shared with Python (ctypes) — layout must match native.py.
 pub const PieceState = extern struct {
     data: [*]u8,
@@ -145,6 +165,9 @@ pub const Conn = struct {
     /// MSE/PE ciphers (owned copies), null for plaintext connections.
     rx: ?rc4.Rc4 = null,
     tx: ?rc4.Rc4 = null,
+    /// Pieces Python has confirmed are verified, so serve() may upload them.
+    /// Bits are only ever set: verified pieces are never un-verified.
+    serve_bits: []u8 = &.{},
 
     pub fn create(fd: posix.fd_t, frame_limit: u32) ?*Conn {
         const self = alloc.create(Conn) catch return null;
@@ -159,6 +182,7 @@ pub const Conn = struct {
     pub fn destroy(self: *Conn) void {
         alloc.free(self.rbuf);
         if (self.wbuf.len > 0) alloc.free(self.wbuf);
+        if (self.serve_bits.len > 0) alloc.free(self.serve_bits);
         self.pending.deinit(alloc);
         alloc.destroy(self);
     }
@@ -189,7 +213,7 @@ pub const Conn = struct {
         return true;
     }
 
-    /// Read until EAGAIN, EOF, or the high-water mark.
+    /// Read until EAGAIN, a short read, EOF, or the high-water mark.
     /// Returns (bytes << 2) | eof_bit | full_bit, or a negative errno.
     pub fn pump(self: *Conn) i64 {
         if (self.closed) return E_CLOSED;
@@ -198,7 +222,8 @@ pub const Conn = struct {
         while (self.buffered() < READ_HIGH_WATER) {
             if (!self.makeRoom(RECV_CHUNK)) break;
             const room = self.rbuf[self.rend..];
-            const rc = sys.recvfrom(self.fd, room.ptr, @min(room.len, RECV_CHUNK), 0, null, null);
+            const want = @min(room.len, RECV_CHUNK);
+            const rc = sys.recvfrom(self.fd, room.ptr, want, 0, null, null);
             switch (posix.errno(rc)) {
                 .SUCCESS => {},
                 .INTR => continue,
@@ -216,6 +241,9 @@ pub const Conn = struct {
             if (self.rx) |*r| r.crypt(self.rbuf[self.rend..][0..n], self.rbuf[self.rend..][0..n]);
             self.rend += n;
             total += n;
+            // A short read drained the socket; the (level-triggered) selector
+            // reports any later data, so skip the recv that would hit EAGAIN.
+            if (n < want) break;
         }
         const full = self.buffered() >= READ_HIGH_WATER;
         return (@as(i64, @intCast(total)) << 2) | @as(i64, @intFromBool(eof)) | (@as(i64, @intFromBool(full)) << 1);
@@ -357,6 +385,12 @@ pub const Conn = struct {
 
     /// Queue a PIECE message whose payload is read straight from storage.
     pub fn sendBlock(self: *Conn, st: *store_mod.Store, index: u32, offset: u32, length: u32, abs: u64) i64 {
+        return self.queueBlock(st, index, offset, length, abs, false);
+    }
+
+    /// queueBlock reads through the store's window cache when `cached`
+    /// (serve(): the piece is known to be verified), else with one pread.
+    fn queueBlock(self: *Conn, st: *store_mod.Store, index: u32, offset: u32, length: u32, abs: u64, comptime cached: bool) i64 {
         if (self.closed) return E_CLOSED;
         const frame = 13 + @as(usize, length);
         if (!self.reserveW(frame)) return -@as(i64, @intFromEnum(posix.E.NOBUFS));
@@ -365,7 +399,8 @@ pub const Conn = struct {
         hdr[4] = 7;
         std.mem.writeInt(u32, hdr[5..9], index, .big);
         std.mem.writeInt(u32, hdr[9..13], offset, .big);
-        const rc = st.io(abs, self.wbuf[self.wend + 13 ..][0..length], false);
+        const dst = self.wbuf[self.wend + 13 ..][0..length];
+        const rc = if (cached) st.readVerified(index, offset, dst) else st.io(abs, dst, false);
         if (rc != 0) return rc;
         if (self.tx) |*t| {
             const out = self.wbuf[self.wend..][0..frame];
@@ -375,6 +410,89 @@ pub const Conn = struct {
         // No send here: blocks queued in one event-loop pass leave together
         // when the writer callback flushes (one syscall instead of one each).
         return @intCast(self.queued());
+    }
+
+    /// Mark `index` (or every piece, with SERVE_ALL) as servable. False when
+    /// the bitmap cannot be allocated or the index is out of range.
+    pub fn serveAllow(self: *Conn, index: u32, npieces: u32) bool {
+        const nbytes = (@as(usize, npieces) + 7) / 8;
+        if (nbytes == 0) return false;
+        if (self.serve_bits.len != nbytes) {
+            if (self.serve_bits.len != 0) return false; // one store per connection
+            self.serve_bits = alloc.alloc(u8, nbytes) catch return false;
+            @memset(self.serve_bits, 0);
+        }
+        if (index == SERVE_ALL) {
+            @memset(self.serve_bits, 0xFF);
+            return true;
+        }
+        if (index >= npieces) return false;
+        PieceState.setBit(self.serve_bits.ptr, index);
+        return true;
+    }
+
+    /// Answer the REQUEST frames at the front of the receive buffer with
+    /// PIECE messages read from `st`, then flush once.
+    ///
+    /// Only well-formed, in-bounds requests for pieces allowed by serveAllow
+    /// are answered here; any other frame (control messages, CANCEL,
+    /// keep-alives, malformed or out-of-range requests) is left unconsumed
+    /// for Python with SERVE_STOP, and a request for a piece not yet allowed
+    /// with SERVE_UNKNOWN_PIECE. The caller only calls this while the peer is
+    /// unchoked and interested. No block is queued once more than
+    /// `write_limit` bytes are waiting (SERVE_FULL): unread requests then
+    /// stay in the bounded receive buffer and TCP pushes back on the peer.
+    pub fn serve(self: *Conn, st: *store_mod.Store, max_frames: u32, write_limit: u64, out: *ServeResult) i64 {
+        out.* = .{ .consumed = 0, .blocks = 0, .payload = 0, .queued = 0, .index = 0, ._pad = 0 };
+        if (self.closed) return E_CLOSED;
+        var status: i64 = SERVE_BUDGET;
+        var n: u32 = 0;
+        while (n < max_frames) : (n += 1) {
+            if (self.queued() > write_limit) {
+                status = SERVE_FULL;
+                break;
+            }
+            const avail = self.buffered();
+            if (avail < 4) {
+                status = SERVE_NEED_DATA;
+                break;
+            }
+            const head = self.rbuf[self.rstart..self.rend];
+            const size = std.mem.readInt(u32, head[0..4], .big);
+            if (size > self.frame_limit) return E_OVERSIZED;
+            if (avail < 4 + @as(usize, size)) {
+                status = SERVE_NEED_DATA;
+                break;
+            }
+            if (size != 13 or head[4] != 6) {
+                status = SERVE_STOP;
+                break;
+            }
+            const index = std.mem.readInt(u32, head[5..9], .big);
+            const offset = std.mem.readInt(u32, head[9..13], .big);
+            const length = std.mem.readInt(u32, head[13..17], .big);
+            const span = st.pieceSpan(index) orelse {
+                status = SERVE_STOP;
+                break;
+            };
+            if (length == 0 or length > BLOCK or @as(u64, offset) + length > span.size) {
+                status = SERVE_STOP;
+                break;
+            }
+            if (self.serve_bits.len * 8 <= index or !PieceState.bit(self.serve_bits.ptr, index)) {
+                out.index = index;
+                status = SERVE_UNKNOWN_PIECE;
+                break;
+            }
+            const rc = self.queueBlock(st, index, offset, length, span.start + offset, true);
+            if (rc < 0) return rc;
+            self.consume(17);
+            out.consumed += 17;
+            out.blocks += 1;
+            out.payload += length;
+        }
+        out.queued = if (out.blocks > 0) self.flush() else @intCast(self.queued());
+        return status;
     }
 
     fn appendReq(self: *Conn, kind: u8, index: u32, offset: u32, length: u32) bool {
@@ -822,4 +940,151 @@ test "tx cipher: queued, direct-send, request, cancel, and block bytes match one
     ref.discard(1024);
     ref.crypt(wire[plain_start..w], wire[plain_start..w]);
     try testing.expectEqualSlices(u8, expect[plain_start..e], wire[plain_start..w]);
+}
+
+fn reqFrame(buf: []u8, kind: u8, index: u32, offset: u32, length: u32) void {
+    std.mem.writeInt(u32, buf[0..4], 13, .big);
+    buf[4] = kind;
+    std.mem.writeInt(u32, buf[5..9], index, .big);
+    std.mem.writeInt(u32, buf[9..13], offset, .big);
+    std.mem.writeInt(u32, buf[13..17], length, .big);
+}
+
+test "serve answers allowed requests and stops on everything else" {
+    var fds: [2]i32 = undefined;
+    try testing.expect(posix.errno(sys.socketpair(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0, &fds)) == .SUCCESS);
+    defer _ = sys.close(fds[0]);
+    defer _ = sys.close(fds[1]);
+    const c = Conn.create(fds[0], 1 << 20).?;
+    defer c.destroy();
+
+    // Three pieces of 2 blocks; the last is short (BLOCK + 100 bytes).
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const plen: u64 = 2 * BLOCK;
+    var payload: [2 * 2 * BLOCK + BLOCK + 100]u8 = undefined;
+    pattern(&payload, 5);
+    try tmp.dir.writeFile(.{ .sub_path = "p.bin", .data = &payload });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &root_buf);
+    root_buf[root.len] = 0;
+    const root_z: [*:0]const u8 = @ptrCast(&root_buf);
+    const rels = [_][*:0]const u8{"p.bin"};
+    const lens = [_]u64{payload.len};
+    const hashes: [60]u8 = @splat(0);
+    var err: i32 = 0;
+    const st = store_mod.open(root_z, 1, &rels, &lens, plen, 3, &hashes, false, false, 4, &err) orelse return error.StoreOpen;
+    defer st.destroy();
+
+    var res: ServeResult = undefined;
+    // Nothing buffered.
+    try testing.expectEqual(SERVE_NEED_DATA, c.serve(st, 64, 1 << 20, &res));
+
+    // Two requests for piece 2 (not yet allowed), a CANCEL, an oversized request.
+    var frames: [17 * 4]u8 = undefined;
+    reqFrame(frames[0..17], 6, 2, BLOCK, 100);
+    reqFrame(frames[17..34], 6, 2, 0, BLOCK);
+    reqFrame(frames[34..51], 8, 2, 0, BLOCK);
+    reqFrame(frames[51..68], 6, 0, BLOCK, BLOCK + 1);
+    _ = sys.write(fds[1], &frames, frames.len);
+    _ = c.pump();
+    try testing.expectEqual(SERVE_UNKNOWN_PIECE, c.serve(st, 64, 1 << 20, &res));
+    try testing.expectEqual(@as(u32, 2), res.index);
+    try testing.expectEqual(@as(u64, 0), res.consumed);
+    try testing.expect(c.serveAllow(2, 3));
+    try testing.expect(!c.serveAllow(3, 3));
+    try testing.expectEqual(SERVE_STOP, c.serve(st, 64, 1 << 20, &res));
+    try testing.expectEqual(@as(u64, 2), res.blocks);
+    try testing.expectEqual(@as(u64, 34), res.consumed);
+    try testing.expectEqual(@as(u64, BLOCK + 100), res.payload);
+    try testing.expectEqual(@as(i64, 0), res.queued);
+    try testing.expectEqual(@as(u8, 8), c.rbuf[c.rstart + 4]); // the CANCEL is left for Python
+
+    var wire: [2 * (13 + BLOCK)]u8 = undefined;
+    const got = readAll(fds[1], &wire);
+    try testing.expectEqual(@as(usize, 2 * 13 + BLOCK + 100), got);
+    try testing.expectEqual(@as(u32, 9 + 100), std.mem.readInt(u32, wire[0..4], .big));
+    try testing.expectEqual(@as(u8, 7), wire[4]);
+    try testing.expectEqualSlices(u8, payload[4 * BLOCK + BLOCK ..][0..100], wire[13..113]);
+    try testing.expectEqualSlices(u8, payload[4 * BLOCK ..][0..BLOCK], wire[113 + 13 ..][0..BLOCK]);
+
+    // Python consumes the CANCEL; the oversized request also stops.
+    c.consume(17);
+    try testing.expectEqual(SERVE_STOP, c.serve(st, 64, 1 << 20, &res));
+    c.consume(17);
+
+    // A request past the last piece's end, and an out-of-range index, stop.
+    reqFrame(frames[0..17], 6, 2, BLOCK, 101);
+    reqFrame(frames[17..34], 6, 3, 0, BLOCK);
+    _ = sys.write(fds[1], &frames, 34);
+    _ = c.pump();
+    try testing.expectEqual(SERVE_STOP, c.serve(st, 64, 1 << 20, &res));
+    c.consume(17);
+    try testing.expectEqual(SERVE_STOP, c.serve(st, 64, 1 << 20, &res));
+    c.consume(17);
+
+    // The write limit bounds queued output: with the peer not reading,
+    // serve stops once the queue passes the limit and leaves the rest.
+    try testing.expect(c.serveAllow(SERVE_ALL, 3));
+    var many: [17 * 64]u8 = undefined;
+    for (0..64) |i| reqFrame(many[i * 17 ..][0..17], 6, @intCast(i % 2), @intCast((i / 2 % 2) * BLOCK), BLOCK);
+    _ = sys.write(fds[1], &many, many.len);
+    _ = c.pump();
+    var served: u64 = 0;
+    var full = false;
+    var rounds: usize = 0;
+    while (served < 64 and rounds < 1000) : (rounds += 1) {
+        const status = c.serve(st, 8, 256 * 1024, &res);
+        served += res.blocks;
+        try testing.expect(c.queued() <= 256 * 1024 + 13 + BLOCK);
+        if (status == SERVE_FULL) {
+            full = true;
+            var sink: [64 * 1024]u8 = undefined;
+            _ = readAll(fds[1], &sink);
+            _ = c.flush();
+        }
+    }
+    try testing.expect(full);
+    try testing.expectEqual(@as(u64, 64), served);
+}
+
+test "store window cache returns the same bytes as direct reads, across pieces and evictions" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Two files; pieces of 640 KiB (windows of 256 + 256 + 128 KiB), 11 pieces, last short.
+    const plen: u64 = 640 * 1024;
+    const total: usize = 10 * 640 * 1024 + 70_001;
+    const payload = try alloc.alloc(u8, total);
+    defer alloc.free(payload);
+    pattern(payload, 21);
+    const split: usize = 3 * 640 * 1024 + 12345;
+    try tmp.dir.writeFile(.{ .sub_path = "a.bin", .data = payload[0..split] });
+    try tmp.dir.writeFile(.{ .sub_path = "b.bin", .data = payload[split..] });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &root_buf);
+    root_buf[root.len] = 0;
+    const root_z: [*:0]const u8 = @ptrCast(&root_buf);
+    const rels = [_][*:0]const u8{ "a.bin", "b.bin" };
+    const lens = [_]u64{ split, total - split };
+    const hashes: [11 * 20]u8 = @splat(0);
+    var err: i32 = 0;
+    const st = store_mod.open(root_z, 2, &rels, &lens, plen, 11, &hashes, false, false, 4, &err) orelse return error.StoreOpen;
+    defer st.destroy();
+
+    var out: [BLOCK]u8 = undefined;
+    var rng = std.Random.DefaultPrng.init(42);
+    const r = rng.random();
+    for (0..4000) |_| {
+        const index = r.uintLessThan(u32, 11);
+        const size: u32 = @intCast(st.pieceSpan(index).?.size);
+        const offset = r.uintLessThan(u32, size);
+        const length = @min(r.intRangeAtMost(u32, 1, BLOCK), size - offset);
+        try testing.expectEqual(@as(i32, 0), st.readVerified(index, offset, out[0..length]));
+        const abs = @as(usize, index) * plen + offset;
+        try testing.expectEqualSlices(u8, payload[abs..][0..length], out[0..length]);
+    }
+    try testing.expectEqual(store_mod.E_BOUNDS, st.readVerified(10, 70_000, out[0..2]));
+    try testing.expectEqual(store_mod.E_BOUNDS, st.readVerified(11, 0, out[0..1]));
+    _ = st.syncClose(false);
+    try testing.expectEqual(store_mod.E_CLOSED, st.readVerified(0, 0, out[0..1]));
 }

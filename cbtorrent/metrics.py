@@ -34,6 +34,12 @@ class Metrics:
     pex_sent_bytes: int = 0
     pex_received_bytes: int = 0
     pex_peers: int = 0
+    lsd_announces: int = 0
+    lsd_sent_bytes: int = 0
+    lsd_received_bytes: int = 0
+    lsd_rejected: int = 0
+    lsd_failures: int = 0
+    lsd_peers: int = 0
     policy_seconds: float = 0.0
     policy_update_seconds: float = 0.0
     policy_deferrals: int = 0

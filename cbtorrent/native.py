@@ -27,7 +27,7 @@ import sys
 import threading
 from pathlib import Path
 
-ABI_VERSION = 4
+ABI_VERSION = 6
 BLOCK = 16 * 1024
 READ_LOW_WATER = 1024 * 1024
 WRITE_HIGH_WATER = 256 * 1024
@@ -39,6 +39,9 @@ MAX_OPEN_FILES = 64
 EV_ACCEPTED, EV_NO_ENTRY, EV_COMPLETE, EV_RACED = 1, 2, 4, 8
 DRAIN_NEED_DATA, DRAIN_NON_PIECE, DRAIN_COMPLETE, DRAIN_BUDGET = 0, 1, 2, 3
 NO_MISMATCH = 0xFFFF_FFFF
+SERVE_NEED_DATA, SERVE_STOP, SERVE_FULL, SERVE_BUDGET, SERVE_UNKNOWN_PIECE = 0, 1, 2, 3, 4
+SERVE_ALL = 0xFFFF_FFFF
+SERVE_BUDGET_FRAMES = 256
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
 _LIB_NAMES = ("libcbcore.so", "libcbcore.dylib")
@@ -61,6 +64,12 @@ class Event(_c.Structure):
     _fields_ = [("index", _u32), ("offset", _u32), ("length", _u32), ("flags", _u32), ("sent", _f64)]
 
 
+class ServeResult(_c.Structure):
+    """Mirror of conn.zig ServeResult."""
+    _fields_ = [("consumed", _u64), ("blocks", _u64), ("payload", _u64), ("queued", _i64),
+                ("index", _u32), ("_pad", _u32)]
+
+
 _EVENT = struct.Struct("=IIIId")
 
 _SIGNATURES = {
@@ -72,6 +81,8 @@ _SIGNATURES = {
     "cb_rc4_clone": (_vp, [_vp]),
     "cb_rc4_free": (None, [_vp]),
     "cb_rc4_crypt": (None, [_vp, _vp, _vp, _sz]),
+    "cb_create_hash": (_i64, [_c.c_char_p, _u32, _c.POINTER(_c.c_char_p), _c.POINTER(_u64),
+                              _u64, _u32, _vp]),
     "cb_store_open": (_vp, [_c.c_char_p, _u32, _c.POINTER(_c.c_char_p), _c.POINTER(_u64),
                             _u64, _u32, _c.c_char_p, _i32, _i32, _u32, _c.POINTER(_i32)]),
     "cb_store_free": (None, [_vp]),
@@ -96,6 +107,8 @@ _SIGNATURES = {
     "cb_conn_flush": (_i64, [_vp]),
     "cb_conn_queued": (_u64, [_vp]),
     "cb_conn_send_block": (_i64, [_vp, _vp, _u32, _u32, _u32, _u64]),
+    "cb_conn_serve_allow": (_i32, [_vp, _vp, _u32]),
+    "cb_conn_serve": (_i64, [_vp, _vp, _u32, _u64, _c.POINTER(ServeResult)]),
     "cb_conn_pending_len": (_u32, [_vp]),
     "cb_conn_pending_get": (_i64, [_vp, _u32, _u32]),
     "cb_conn_pending_put": (_i32, [_vp, _u32, _u32, _u32, _f64]),
@@ -193,8 +206,9 @@ def status() -> dict:
 
 # ------------------------------------------------------------------ errors
 
+SHORT_ERROR = "payload changed or is shorter than the torrent"
 _STORE_ERRORS = {
-    -100_000: (OSError, "payload changed or is shorter than the torrent"),
+    -100_000: (OSError, SHORT_ERROR),
     -100_001: (OSError, "storage is closed"),
     -100_002: (OSError, "write exceeded manifest bounds"),
     -100_003: (ValueError, "payload must be a regular file"),
@@ -290,6 +304,31 @@ class NativeRC4:
         if handle and lib is not None:
             self._h = None
             lib.cb_rc4_free(handle)
+
+
+# ------------------------------------------------------------------ create
+
+def create_hashes(root, rels, lengths, piece_length, threads) -> bytes:
+    """Concatenated piece SHA-1s of files `rels` (laid end to end) below `root`.
+
+    Runs on `threads` native workers without the GIL. Paths are opened with
+    O_NOFOLLOW from `root`, files must be regular and still `lengths[i]` bytes.
+    """
+    total = sum(lengths)
+    npieces = -(-total // piece_length)
+    if not npieces:
+        return b""
+    encoded = [os.fsencode(rel) for rel in rels]
+    rel_array = (_c.c_char_p * len(encoded))(*encoded)
+    len_array = (_u64 * len(lengths))(*lengths)
+    out = _c.create_string_buffer(npieces * 20)
+    rc = lib.cb_create_hash(os.fsencode(str(root)), len(encoded), rel_array, len_array,
+                            piece_length, max(1, threads), out)
+    if rc < 0:
+        raise error_for(rc, root)
+    if rc != npieces:
+        raise OSError("native create hashed an unexpected piece count")
+    return out.raw
 
 
 # ------------------------------------------------------------------- store
@@ -409,6 +448,14 @@ class NativeConnection:
         self._events = (Event * MAX_EVENTS)()
         self._event_view = memoryview(self._events).cast("B")
         self._keys = (_u64 * 4096)()
+        # Called after each read that added bytes, before waking the reader
+        # (Peer answers REQUESTs here); returns True when it consumed frames.
+        # An exception disables it.
+        self.on_data = None
+        self.served_epoch = 0  # bumped whenever on_data consumed frames
+        self.encrypted = False  # set once set_ciphers() installs a tx cipher
+        self._serve = ServeResult()
+        self._serve_ref = _c.byref(self._serve)
         self._start_reading()
 
     # -- event-loop plumbing ------------------------------------------------
@@ -438,6 +485,17 @@ class NativeConnection:
         if result < 0:
             self._abort(error_for(result))
             return
+        if result >> 2 and self.on_data is not None:
+            try:
+                if self.on_data():
+                    self.served_epoch += 1
+                    if self._read_waiter is not None:
+                        # The head frame changed: wait for the new one instead.
+                        self._read_want = lib.cb_conn_need(self._h)
+            except Exception:
+                # Stop the shortcut; the woken reader hits the same error in
+                # its own task (receive()), where it is reported normally.
+                self.on_data = None
         if result & 1:
             self._eof = True
             self._stop_reading()
@@ -490,6 +548,7 @@ class NativeConnection:
         if self._finalized:
             return
         self._finalized = True
+        self.on_data = None
         self._stop_reading()
         if self._writing:
             self._loop.remove_writer(self._fd)
@@ -606,6 +665,7 @@ class NativeConnection:
                                      tx._h if tx is not None else None)
         if rc < 0:
             raise error_for(rc)
+        self.encrypted = tx is not None
 
     # -- StreamWriter subset ------------------------------------------------
 
@@ -687,6 +747,42 @@ class NativeConnection:
         if queued < 0:
             raise self._exc or error_for(queued)
         return 13 + length
+
+    def serve_allow(self, store, index=SERVE_ALL) -> None:
+        """Let serve() upload `index` (default: every piece) from `store`.
+
+        Call only for pieces in the source's verified set; bits are never cleared.
+        """
+        handle = store.handle
+        if not handle:
+            raise OSError("storage is closed")
+        if lib.cb_conn_serve_allow(self._h, handle, index) < 0:
+            raise MemoryError("cannot record servable piece")
+
+    def serve(self, store, budget=SERVE_BUDGET_FRAMES, write_limit=WRITE_HIGH_WATER):
+        """Answer buffered REQUEST frames natively, then flush once.
+
+        Returns (status, consumed, blocks, payload, index); see Conn.serve.
+        Only call while the peer may be served (unchoked and interested).
+        """
+        if self._exc is not None:
+            raise self._exc
+        if self._closing:
+            raise ConnectionResetError("connection already closed")
+        handle = store.handle
+        if not handle:
+            raise OSError("storage is closed")
+        result = self._serve
+        status = lib.cb_conn_serve(self._h, handle, budget, write_limit, self._serve_ref)
+        if status < 0:
+            raise error_for(status)
+        if result.blocks:
+            self._after_queue(result.queued)
+            if self._exc is not None:
+                raise self._exc
+        if result.consumed and not self._reading:
+            self._maybe_resume_reading()
+        return status, result.consumed, result.blocks, result.payload, result.index
 
     def cancel(self, index, offset) -> int:
         n = lib.cb_conn_cancel(self._h, index, offset)

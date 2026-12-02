@@ -5,12 +5,14 @@ import math
 import os
 from dataclasses import asdict
 from hashlib import sha1
+from itertools import islice
 from pathlib import Path
 from time import perf_counter
 
 from . import native
 from .metrics import Metrics
 from .dht import DhtDiscovery
+from .lsd import LsdDiscovery
 from .diagnostics import describe_error, install_reset_filter
 from .mse import CRYPTO_PLAINTEXT, CRYPTO_RC4, MseError, handshake_initiator
 from .observe import build_snapshot
@@ -50,6 +52,78 @@ class MixedPieceError(ValueError):
 DIAL_AHEAD = 8
 
 
+def rarity_buckets(masks, full_mask):
+    """Piece masks grouped by how many of `masks` have each piece, rarest first.
+
+    Same result as counting every set bit of every mask into per-piece totals
+    and grouping pieces by total (empty groups omitted), but bit-sliced: a
+    ripple-carry counter over whole masks costs O(len(masks) * log(len(masks)))
+    big-int operations instead of one Python step per available piece.
+    """
+    counters = []  # counters[j] has bit i set when bit j of piece i's count is 1
+    for mask in masks:
+        carry = mask
+        for j, counter in enumerate(counters):
+            counters[j] = counter ^ carry
+            carry &= counter
+            if not carry:
+                break
+        else:
+            if carry:
+                counters.append(carry)
+    groups = {0: full_mask}
+    for j, counter in enumerate(counters):
+        bit = 1 << j
+        split = {}
+        for count, group in groups.items():
+            high = group & counter
+            if group ^ high:
+                split[count] = group ^ high
+            if high:
+                split[count | bit] = high
+        groups = split
+    return tuple(groups[count] for count in sorted(groups))
+
+
+def tail_availability(sessions, tail_mask):
+    """{address: frozenset of tail pieces it has}; equal masks share one frozenset."""
+    shared, result = {}, {}
+    for address, session in sessions.items():
+        masked = session.available_mask & tail_mask
+        pieces = shared.get(masked)
+        if pieces is None:
+            pieces = shared[masked] = frozenset(iter_mask_indices(masked))
+        result[address] = pieces
+    return result
+
+
+class UntriedPeers:
+    """Known addresses that have no observation yet, kept incrementally.
+
+    `observations` only ever gains keys, and dicts iterate in insertion order,
+    so keys added since the last count are folded in from a cursor instead of
+    rescanning every known address for each scheduling context.
+    """
+
+    def __init__(self, peers, observations):
+        self._observations = observations
+        self._untried = {address for address in peers if address not in observations}
+        self._cursor = len(observations)
+
+    def add(self, address):
+        if address not in self._observations:
+            self._untried.add(address)
+
+    def count(self, retired, busy, sessions, retry_at, now):
+        """How many untried addresses could be dialed now (not busy, connected, or backing off)."""
+        observations = self._observations
+        if self._cursor != len(observations):
+            self._untried.difference_update(islice(observations, self._cursor, None))
+            self._cursor = len(observations)
+        return sum(1 for address in self._untried if address not in retired and address not in busy
+                   and address not in sessions and retry_at.get(address, 0) <= now)
+
+
 def address_family(host):
     """'ipv4' or 'ipv6' for an IP literal, 'name' for anything else."""
     try:
@@ -74,7 +148,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                    listen_port=0, progress=None, observe=None,
                    use_dht=False, dht_bootstrap=None, dht_cache=None, peer_retries=2, retry_delay=0.5,
                    endgame=True, endgame_delay=1.0, endgame_budget=2 * 1024 * 1024,
-                   use_pex=True, port_mapping=False,
+                   use_pex=True, use_lsd=False, lsd_options=None, port_mapping=False,
                    encryption="off", transport="tcp",
                    use_webseeds=False, allow_local_webseeds=False, ipv6=True):
     """Each task owns one connection. Endgame can share one piece assembly.
@@ -82,6 +156,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     Piece SHA-1 verification and disk writes run on a single serialized I/O
     worker thread off the event loop, preventing seek races and event-loop stalls.
     Verified partial pieces are available through the incoming listener.
+    BEP 14 Local Service Discovery (`use_lsd`) is opt-in here and never runs
+    for private torrents; `lsd_options` is passed to LsdDiscovery (tests).
     Optional MSE/PE encryption (`encryption`: off|auto|prefer|require) and
     BEP 29 uTP transport (`transport`: tcp|auto|utp) are supported.
     """
@@ -198,10 +274,19 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     failure_phases = {}
     peer_id = b"-CB0002-" + os.urandom(12)
     peer_sources = {address: "explicit" for address in peers}
+    known = set(peers)  # mirrors `peers` for O(1) membership tests
+    untried = UntriedPeers(peers, observations)
+
+    def add_peer(address, source):
+        peers.append(address)
+        known.add(address)
+        untried.add(address)
+        peer_sources.setdefault(address, source)
 
     def family_allowed(address):
         # ipv6=False drops discovered IPv6 peers; explicit --peer entries stay.
         return ipv6 or address_family(address[0]) != "ipv6"
+
     pex_referrers = {}
     pex_sources, pex_hosts = {}, set()
     pex_task = None
@@ -213,6 +298,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     webseed_tasks = []
     storage = server = tracker_task = None
     discovery = None
+    lsd = None
     mapper = None
     tracker_urls = torrent.trackers[:8] if use_trackers else ()
     started_trackers = set()
@@ -237,12 +323,11 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             for address in addresses:
                 if len(peers) >= 500 or len(pex_hosts) >= 200 or len(source_hosts) >= 25:
                     break
-                if address[0] in pex_hosts or address in peers or not family_allowed(address):
+                if address[0] in pex_hosts or address in known or not family_allowed(address):
                     continue
                 source_hosts.add(address[0])
                 pex_hosts.add(address[0])
-                peers.append(address)
-                peer_sources.setdefault(address, "pex")
+                add_peer(address, "pex")
                 pex_referrers[address] = remote
                 metrics.pex_peers += 1
                 schedule_changed.set()
@@ -331,13 +416,21 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             schedule_changed.set()
 
     async def notify_have(index, exclude=None):
+        # Plain writes, not a task per peer: only peers under write
+        # backpressure are awaited. A failed write is ignored, as before.
         bit = 1 << index
-        targets = [other for other in tuple(sessions.values())
-                   if other is not exclude and other.handshake_done and other.seen_message
-                   and not other.writer.is_closing() and not (other.available_mask & bit)]
-        if targets:
-            await asyncio.gather(*(other.advertise_have(index) for other in targets),
-                                 return_exceptions=True)
+        backlogged = []
+        for other in tuple(sessions.values()):
+            if (other is exclude or not other.handshake_done or not other.seen_message
+                    or other.writer.is_closing() or other.available_mask & bit):
+                continue
+            try:
+                if other.advertise_have_nowait(index):
+                    backlogged.append(other.drain())
+            except Exception:
+                pass
+        if backlogged:
+            await asyncio.gather(*backlogged, return_exceptions=True)
 
     async def refresh_pex():
         while True:
@@ -405,6 +498,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         result["peer_failure_phases"] = dict(failure_phases)
         result["tracker_errors"] = list(tracker_errors)
         result["dht_errors"] = list(discovery.errors) if discovery else []
+        result["lsd_errors"] = list(lsd.errors) if lsd else []
         result["port_mapping"] = mapper.status() if mapper else None
         if hasattr(policy, "diagnostics"):
             result["policy_diagnostics"] = policy.diagnostics()
@@ -435,9 +529,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                                     event=event, timeout=t_lim)
             metrics.tracker_response_bytes += result.response_bytes
             for address in result.peers:
-                if address not in peers and len(peers) < 500 and family_allowed(address):
-                    peers.append(address)
-                    peer_sources.setdefault(address, "tracker")
+                if address not in known and len(peers) < 500 and family_allowed(address):
+                    add_peer(address, "tracker")
                     schedule_changed.set()
             intervals[url] = perf_counter() + max(1, result.interval)
             started_trackers.add(url)
@@ -762,14 +855,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             if not partial:
                 rarity_cache[:] = [now, None, None, n_sess]
             else:
-                counts = [0] * num_pieces
-                for avail_mask in partial:
-                    for idx in iter_mask_indices(avail_mask):
-                        counts[idx] += 1
-                by_count: dict[int, int] = {}
-                for idx, cnt in enumerate(counts):
-                    by_count[cnt] = by_count.get(cnt, 0) | (1 << idx)
-                asc = tuple(by_count[c] for c in sorted(by_count))
+                asc = rarity_buckets(partial, full_mask)
                 rarity_cache[:] = [now, asc, asc[::-1], n_sess]
         buckets = rarity_cache[2] if abundant else rarity_cache[1]
         if buckets is None:
@@ -809,13 +895,10 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         tail_indices = tuple(iter_mask_indices(tail_mask)) if tail_mask else ()
         now = perf_counter()
         busy_now = set(tasks.values()) | {address for address, _ in dialing.values()}
-        unexplored = sum(1 for p in peers if p not in retired and p not in busy_now
-                         and p not in sessions and p not in observations
-                         and retry_at.get(p, 0) <= now)
+        unexplored = untried.count(retired, busy_now, sessions, retry_at, now)
         return SchedulingContext(
             now, unclaimed_cnt, {i: torrent.piece_size(i) for i in tail_indices},
-            {p: frozenset(iter_mask_indices(session.available_mask & tail_mask))
-             for p, session in sessions.items()} if tail_mask else {},
+            tail_availability(sessions, tail_mask) if tail_mask else {},
             active.copy(), slots[0], torrent.piece_length,
             total_pieces=num_pieces, unexplored_count=unexplored,
             max_connections=max_connections,
@@ -1089,6 +1172,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                             timeout=timeout, max_clients=max_connections, pex_factory=make_pex,
                             encryption=server_enc, enable_utp=(transport != "tcp"), ipv6=ipv6)
         port = await server.start(listen_host, listen_port)
+        local_port = port
         if transport in ("auto", "utp"):
             utp_endpoint = UtpEndpoint(max_connections=max_connections)
             # uTP is IPv4-only for now.
@@ -1107,15 +1191,27 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         if remaining and use_dht and not torrent.private:
             def found_peers(addresses):
                 for address in addresses:
-                    if address not in peers and len(peers) < 500 and family_allowed(address):
-                        peers.append(address)
-                        peer_sources.setdefault(address, "dht")
+                    if address not in known and len(peers) < 500 and family_allowed(address):
+                        add_peer(address, "dht")
                         schedule_changed.set()
             discovery = DhtDiscovery(torrent, port, metrics, bootstrap=dht_bootstrap,
                                      timeout=min(timeout, 15.0), on_peers=found_peers,
                                      bind_host=listen_host, cache=dht_cache,
                                      families=None if ipv6 else (4,))
             discovery.start()
+        if remaining and use_lsd and not torrent.private:
+            def lsd_peers(addresses):
+                for address in addresses:
+                    if address not in known and len(peers) < 500 and family_allowed(address):
+                        add_peer(address, "lsd")
+                        metrics.lsd_peers += 1
+                        schedule_changed.set()
+            # Announce the local listen port: LAN peers reach us directly,
+            # not through a router mapping.
+            lsd_interface = None if listen_host in ("", "0.0.0.0", "::") or ":" in listen_host else listen_host
+            lsd = LsdDiscovery(torrent, local_port, metrics, on_peers=lsd_peers,
+                               interface=lsd_interface, **(lsd_options or {}))
+            lsd.start()
         if remaining and tracker_urls:
             tracker_task = asyncio.create_task(run_trackers())
         else:
@@ -1331,19 +1427,21 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             if not tasks and not dialing:
                 trackers_pending = tracker_task is not None and not trackers_initial_done.is_set()
                 dht_pending = discovery is not None and not discovery.first_done.is_set()
+                lsd_pending = lsd is not None and not lsd.first_done.is_set()
                 webseeds_alive = any(not t.done() for t in webseed_tasks)
-                if waits or trackers_pending or dht_pending or webseeds_alive:
+                if waits or trackers_pending or dht_pending or lsd_pending or webseeds_alive:
                     waiters = [asyncio.create_task(schedule_changed.wait())]
-                    if discovery is not None:
-                        waiters.append(asyncio.create_task(discovery.changed.wait()))
+                    sources = [source for source in (discovery, lsd) if source is not None]
+                    waiters.extend(asyncio.create_task(source.changed.wait()) for source in sources)
                     try:
                         done_w, _ = await asyncio.wait(
                             waiters, return_when=asyncio.FIRST_COMPLETED, timeout=wait_timeout,
                         )
                         if waiters[0] in done_w:
                             schedule_changed.clear()
-                        if len(waiters) > 1 and waiters[1] in done_w:
-                            discovery.changed.clear()
+                        for source, waiter in zip(sources, waiters[1:]):
+                            if waiter in done_w:
+                                source.changed.clear()
                     finally:
                         for w in waiters:
                             w.cancel()
@@ -1387,6 +1485,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         webseed_tasks.clear()
         if discovery is not None:
             await discovery.close()
+        if lsd is not None:
+            await lsd.close()
         await server.close()
         await storage.publish_async()
         if hasattr(policy, "finish"):
@@ -1407,6 +1507,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     finally:
         if discovery is not None:
             await discovery.close()
+        if lsd is not None:
+            await lsd.close()
         if tracker_task is not None:
             tracker_task.cancel()
             await asyncio.gather(tracker_task, return_exceptions=True)

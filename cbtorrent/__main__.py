@@ -8,6 +8,7 @@ from .benchmark import run_benchmark
 from .client import DownloadError, download, loopback_host
 from .dht import DhtDiscovery
 from .dht_cache import DhtCache, default_dht_cache_path
+from .lsd import LsdDiscovery
 from .diagnostics import describe_error, install_reset_filter
 from .metainfo import Torrent, create
 from .magnet import Magnet, load_source, download_magnet
@@ -17,6 +18,15 @@ from .priors import NetworkPriors, default_network_priors_path
 from .seeder import FileSource, SeedServer
 from .portmap import PortMapper
 from .tracker import announce
+
+
+def piece_length_arg(value):
+    if value == "auto":
+        return value
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("piece length must be a byte count or 'auto'") from None
 
 
 def endpoint(value):
@@ -40,7 +50,7 @@ async def seed_file(args):
     started = set()
     next_updates = {}
     port = 0
-    discovery = mapper = None
+    discovery = mapper = lsd = None
 
     async def update(url, event):
         try:
@@ -70,6 +80,10 @@ async def seed_file(args):
                                      bootstrap=args.dht_bootstrap, bind_host=args.listen_host,
                                      cache=dht_cache)
             discovery.start()
+        if not args.no_lsd and not torrent.private:
+            interface = None if args.listen_host in ("", "0.0.0.0", "::") or ":" in args.listen_host else args.listen_host
+            lsd = LsdDiscovery(torrent, port, metrics, interface=interface)
+            lsd.start()
         print(f"Seeding {torrent.name} on {args.listen_host}:{port}", flush=True)
         urls = torrent.trackers[:8] if not args.no_trackers else ()
         await asyncio.gather(*(update(url, "started") for url in urls))
@@ -81,6 +95,8 @@ async def seed_file(args):
     finally:
         if discovery is not None:
             await discovery.close()
+        if lsd is not None:
+            await lsd.close()
         await server.close()
         if mapper is not None:
             await mapper.close()
@@ -89,7 +105,7 @@ async def seed_file(args):
             await asyncio.gather(*(update(url, "stopped") for url in tuple(started)))
 
 
-HEADLESS_COMMANDS = frozenset({"download", "seed", "create", "inspect", "benchmark", "gui"})
+HEADLESS_COMMANDS = frozenset({"download", "seed", "create", "inspect", "verify", "benchmark", "gui"})
 
 
 def normalize_argv(argv):
@@ -112,7 +128,7 @@ def build_parser():
     parser = argparse.ArgumentParser(
         description=(
         "Desktop GUI is the default (run with no arguments).\n"
-        "Use a subcommand for headless/CLI: download, seed, create, inspect, benchmark, gui."))
+        "Use a subcommand for headless/CLI: download, seed, create, inspect, verify, benchmark, gui."))
     commands = parser.add_subparsers(dest="command", required=False)
     get = commands.add_parser("download", help="download and share verified pieces")
     get.add_argument("torrent", help=".torrent path or quoted v1 magnet URI")
@@ -173,9 +189,19 @@ def build_parser():
     make.add_argument("--tracker", action="append", default=[])
     make.add_argument("--node", type=endpoint, action="append", default=[],
                       help="include a DHT bootstrap HOST:PORT in the torrent (repeatable)")
-    make.add_argument("--piece-length", type=int, default=256 * 1024)
+    make.add_argument("--piece-length", type=piece_length_arg, default=256 * 1024,
+                      help="bytes per piece, or 'auto' (power of two >= 256 KiB, <= ~2000 pieces); "
+                           "default 262144")
     info = commands.add_parser("inspect", help="show torrent metadata")
     info.add_argument("torrent", type=Path)
+    check = commands.add_parser(
+        "verify", help="read-only hash check of a completed download (exit 0 ok, 1 bad/missing, 2 error)")
+    check.add_argument("torrent", type=Path)
+    check.add_argument("--file", type=Path, required=True,
+                       help="downloaded file, or root directory containing the torrent files")
+    check.add_argument("--json", action="store_true", help="print the full JSON report")
+    check.add_argument("--report", type=Path, help="also save the JSON report (new file only)")
+    check.add_argument("--progress", action="store_true", help="print hashing progress to stderr")
     bench = commands.add_parser("benchmark", help="paired local-TCP heuristic/bandit trials")
     bench.add_argument("--trials", type=int, default=3)
     bench.add_argument("--size-mib", type=float, default=1)
@@ -206,6 +232,8 @@ def build_parser():
         command.add_argument("--no-dht-cache", action="store_true", help="do not read or save persistent DHT routing contacts")
         command.add_argument("--dht-bootstrap", type=endpoint, action="append", default=None,
                              help="DHT bootstrap HOST:PORT (repeatable; replaces built-in bootstrap nodes)")
+        command.add_argument("--no-lsd", action="store_true",
+                             help="disable BEP 14 Local Service Discovery (LAN multicast; never used for private torrents)")
     return parser
 
 
@@ -217,11 +245,34 @@ def write_report(path, report):
             stream.write("\n")
 
 
+def run_verify(args):
+    """Exit 0 when complete and correct, 1 for bad or missing pieces, 2 for usage/IO errors."""
+    from .verify import format_report, stderr_progress, verify_payload
+    try:
+        if args.report is not None and (args.report.exists() or args.report.is_symlink()):
+            raise FileExistsError(f"report already exists: {args.report}")
+        torrent = Torrent.load(args.torrent)
+        report = verify_payload(torrent, args.file,
+                                progress=stderr_progress if args.progress else None)
+        if args.report is not None:
+            # Exclusive create; unlike other reports, never create parent directories.
+            with args.report.open("x", encoding="utf-8") as stream:
+                json.dump(report, stream, indent=2)
+                stream.write("\n")
+    except (OSError, ValueError, OverflowError) as error:
+        print(f"verify: {describe_error(error)}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2) if args.json else format_report(report))
+    return 0 if report["complete"] else 1
+
+
 def main(argv=None):
     argv = normalize_argv(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(argv)
     if not args.command:
         args = build_parser().parse_args(["gui"])
+    if args.command == "verify":
+        return run_verify(args)
     try:
         report_path = getattr(args, "report", None)
         if report_path and report_path.exists():
@@ -232,7 +283,7 @@ def main(argv=None):
                 args.torrent, args.output, peers=args.peer, resume=args.resume,
                 use_trackers=not args.no_trackers, listen_host=args.listen_host,
                 use_dht=not args.no_dht, dht_bootstrap=args.dht_bootstrap,
-                listen_port=args.port, timeout=args.timeout,
+                use_lsd=not args.no_lsd, listen_port=args.port, timeout=args.timeout,
                 piece_timeout=args.piece_timeout, pipeline=args.pipeline,
                 concurrency=args.concurrency, max_connections=args.max_connections,
                 policy_name=args.policy, metadata_timeout=args.metadata_timeout,
@@ -260,7 +311,7 @@ def main(argv=None):
                 peer_retries=args.peer_retries, retry_delay=args.retry_delay,
                 endgame=not args.no_endgame, endgame_delay=args.endgame_delay,
                 endgame_budget=args.endgame_budget,
-                use_pex=not args.no_pex, port_mapping=not args.no_port_mapping,
+                use_pex=not args.no_pex, use_lsd=not args.no_lsd, port_mapping=not args.no_port_mapping,
                 use_webseeds=not args.no_webseeds,
                 encryption=args.encryption, transport=args.transport,
                 listen_host=args.listen_host, listen_port=args.port, ipv6=not args.no_ipv6,

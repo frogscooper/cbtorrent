@@ -8,6 +8,31 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 
 ### Added
 
+- Parallel piece hashing for `create`. The native core gains `cb_create_hash`
+  (ABI 5): Zig workers hash 8 MiB chunks with SHA-NI, opening paths with
+  `O_NOFOLLOW` and rechecking file type and size. Without the native core, a
+  `hashlib` thread pool does the same. The directory walk now uses one `lstat`
+  per entry. Output is byte-identical to before. Medians: 2 GiB file 1.44–3.09 s
+  → 0.35–0.91 s native (0.47–1.03 s Python); 6000-file tree 2.80–6.00 s →
+  0.77–1.33 s native (1.01–1.72 s Python). Peak RSS is about 100 MiB
+  (`benchmarks/create-throughput-20261201.json`, 5 trials, 0 failures).
+  `create --piece-length auto` picks a power of two of at least 256 KiB with at
+  most ~2000 pieces; the default stays 256 KiB (#37).
+
+- `python -m cbtorrent verify TORRENT --file PATH [--json] [--report FILE] [--progress]`
+  (`cbtorrent/verify.py`): read-only per-piece check of a completed single- or
+  multi-file download. Reports ok/bad/missing pieces and bytes, the files holding
+  bad or missing pieces, elapsed time and MiB/s. Uses the native parallel rehash
+  when active, else Python. Exit 0 complete, 1 bad/missing, 2 usage/I/O error.
+
+- BEP 14 Local Service Discovery (`cbtorrent/lsd.py`): public downloads and
+  seeds announce on the LAN multicast group (`239.192.152.143:6771`, IPv6
+  `[ff15::efc0:988f]:6771` best effort) at start and every 5 minutes, and admit
+  matching announces as `lsd` candidates. Strict bounded parsing, cookie
+  self-filtering, per-source admission limits, never for private torrents.
+  CLI `--no-lsd` for `download`, `seed`, and `gui`; Python `download(use_lsd=False)`
+  by default. Reports add `lsd_*` counters and `lsd_errors` (#35).
+
 - Optional Zig data plane (`native/src/`, `build.zig`, `cbtorrent/native.py`):
   native TCP framing, request table, block assembly, CANCEL handling, uploads
   from disk, SHA-NI SHA-1, GIL-free verify-and-write, and multi-threaded resume
@@ -29,7 +54,7 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 - IPv6 (dual-stack by default): BEP 32 IPv6 DHT node beside the IPv4 one,
   tracker announces over both families with merged results (BEP 7; 18-byte UDP
   peers over IPv6, BEP 15), and an upload listener on IPv4 and IPv6 at one port.
-  `--no-ipv6` / `ipv6=False` restores IPv4-only. Download reports add
+  `--no-ipv6` / `ipv6=False` restores IPv4-only, including for LSD-discovered peers. Download reports add
   `family_stats`; `run_live.py` gains `--arm NAME=ARGS` for paired argument sets
   and redacts bare IPv6 addresses. The DHT cache stores IPv6 contacts. Live
   Debian/Arch swarms, 4 rounds, 16/16 completed: IPv4-only/dual completion
@@ -144,6 +169,55 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 
 ### Changed
 
+- Parallel magnet metadata (`MetadataAssembler` in `cbtorrent/magnet.py`):
+  BEP 9 blocks are split across up to 8 peers (was 3 peers, each fetching the
+  whole dictionary alone) and sized from the first extension handshake.
+  Rejected, dropped, or stalled blocks go to another peer, with at most 3 live copies.
+  A failed SHA-1 bans a sole contributor; otherwise it marks contributors as
+  suspects and tries again. Peers whose blocks differ from the verified dictionary
+  are banned and left out of the payload download. Payload peers are handed off ranked by
+  metadata reply speed, and tracker "stopped" announces overlap the payload.
+  Loopback medians (`benchmarks/run_magnet.py`,
+  `benchmarks/magnet-startup-20261201.json`, 5 trials, 0 failures): time to first
+  verified piece 10.06 s → 0.055 s behind unresponsive peers, 3.09 → 0.15 s
+  behind slow ones, 3.07 → 0.18 s in a mixed swarm; no-change scenarios within
+  ±10 ms. Metadata reports add `metadata_peers_dialed`, `metadata_peers_ready`,
+  `metadata_contributors`, `metadata_duplicate_blocks`, `metadata_rejects`,
+  `metadata_hash_failures`, `metadata_banned`. A confirmation rerun on the
+  committed code (`benchmarks/magnet-startup-20261201-confirm.json`, 5 trials,
+  0 failures) reproduces the gains; its "after" medians are within 20 ms of these (#38).
+
+- Faster BEP 29 uTP (`cbtorrent/utp.py`): on selector loops the endpoint drains up
+  to 256 datagrams per wakeup and answers each batch with one deferred ACK;
+  frames are built once and re-stamped on resend; SACKed packets leave the send
+  window; one connection-level retransmission timer (go-back-N after a timeout,
+  cwnd back to one packet); at most one cwnd halving per window of data; and a
+  RACK-style (RFC 8985) reordering window plus tail-loss timer, so reordering
+  smaller than an RTT is no longer treated as loss. Loopback, 9 paired trials per
+  arm, 0 failures: 23.1 → 55.0 MiB/s clean, 1.6 → 1.9 MiB/s at 1% loss, 0.8 → 6.8
+  MiB/s with jitter-induced reordering, about half the CPU per MiB
+  (`benchmarks/utp-paired-20261201.json`). qBittorrent v5.3 interop 16/16.
+  Writers expose `get_extra_info("utp_stats")`. New
+  `benchmarks/run_utp_throughput.py` and `tests/test_utp.py` (#40).
+
+- Lower downloader CPU per MiB with identical scheduling inputs: piece rarity is
+  counted with bit-sliced big-int adders instead of per-bit loops, untried peers
+  are tracked incrementally, tail availability shares equal frozensets, peer
+  membership uses a set, and HAVE fan-out (downloader and `SeedServer.have`)
+  writes directly and awaits only backpressured peers. Paired loopback medians:
+  0.76–0.91x CPU in both modes, 0 of 80 runs failed
+  (`benchmarks/download-cpu-20261201-final.json`, `benchmarks/profile_download.py`) (#39).
+
+- Faster upload serving (#41). REQUEST bursts are answered from the connection's
+  data callback: natively by `cb_conn_serve`, which reads through a verified-piece
+  window cache in the store, and in Python by one joined write per burst. Only
+  verified pieces are served, only to unchoked interested peers, with at most
+  256 KiB of output queued. MSE/PE connections keep the per-request path, batched.
+  Unthrottled loopback, 4 downloaders, 5 paired trials: plaintext seeding went
+  from 255 to 391 MiB/s in Python and from 274 to 389 MiB/s natively, with about
+  40% less seeder CPU per GiB. Encrypted arms are unchanged.
+  Native ABI 5 → 6. New `benchmarks/run_upload_throughput.py`.
+
 - Download reports add `transport_stats` (outbound connections and wire bytes per
   `tcp`, `tcp+mse`, `utp`, `utp+mse`) and `native_core`; `benchmarks/run_live.py`
   adds `--native-modes` to pair `CBTORRENT_NATIVE` modes, with median CPU,
@@ -158,6 +232,9 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   high-latency links (#31).
 
 ### Fixed
+
+- `uploaded_bytes` no longer loses increments when several connections upload at
+  once. Native MSE seeds had under-reported uploads by up to about 65% (#41).
 
 - A piece whose last owner was abandoned after another peer stole most of its
   blocks was discarded and could restart indefinitely. Partial buffers are now

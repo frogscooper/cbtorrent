@@ -4,7 +4,7 @@ import math
 import os
 import struct
 from bisect import bisect_right
-from collections import deque
+from collections import OrderedDict, deque
 from hashlib import sha1
 from pathlib import Path
 
@@ -14,8 +14,11 @@ from .metrics import Metrics
 from .mse import accept_stream
 from .filepaths import open_payload, reject_symlinks
 from .utp import UtpEndpoint
-from .wire import BLOCK_SIZE, PROTOCOL, Peer, message
+from .wire import BLOCK_SIZE, PROTOCOL, Peer, message, start_fast_server
 from .extensions import RESERVED, handshake as extension_handshake
+
+UPLOAD_BATCH = 16  # queued requests answered per write on the unthrottled path
+PIECE_CACHE_BYTES = 8 << 20  # pure-Python FileSource: recently served whole pieces
 
 
 class FileSource:
@@ -26,6 +29,10 @@ class FileSource:
         self.ends = tuple(f.offset + f.length for f in torrent.files)
         self.verified = set()
         self.native_store = None
+        # Pure-Python reads load whole pieces once and keep the most recently
+        # served ones (bounded), instead of one open/seek/read per 16 KiB block.
+        self._pieces = OrderedDict()
+        self._piece_bytes = 0
         try:
             if torrent.multi_file:
                 reject_symlinks(self.path)
@@ -83,9 +90,24 @@ class FileSource:
                 return self.native_store.read(index * self.torrent.piece_length + offset, length)
             except OSError as error:
                 raise OSError("seed file changed during transfer") from error
-        data = self._read_at(index * self.torrent.piece_length + offset, length)
-        if len(data) != length:
+        piece = self._piece(index)
+        return piece[offset:offset + length]
+
+    def _piece(self, index):
+        cache = self._pieces
+        data = cache.get(index)
+        if data is not None:
+            cache.move_to_end(index)
+            return data
+        size = self.torrent.piece_size(index)
+        data = self._read_at(index * self.torrent.piece_length, size)
+        if len(data) != size:
             raise OSError("seed file changed during transfer")
+        cache[index] = data
+        self._piece_bytes += size
+        while self._piece_bytes > PIECE_CACHE_BYTES and len(cache) > 1:
+            _, old = cache.popitem(last=False)
+            self._piece_bytes -= len(old)
         return data
 
     def _read_at(self, start, length):
@@ -113,6 +135,8 @@ class FileSource:
         return bytes(data)
 
     def close(self):
+        self._pieces.clear()
+        self._piece_bytes = 0
         if self.stream is not None:
             self.stream.close()
         store, self.native_store = self.native_store, None
@@ -155,7 +179,7 @@ class SeedServer:
     async def _listen(self, host, port):
         if native.active():
             return await native.start_server(self._accept, host, port)
-        return await asyncio.start_server(self._accept, host, port)
+        return await start_fast_server(self._accept, host, port)
 
     async def start(self, host="127.0.0.1", port=0):
         """Listen on host:port. A wildcard host ("0.0.0.0", "::" or "") listens
@@ -200,9 +224,10 @@ class SeedServer:
         wake = asyncio.Event()
         interested = False
         uploader = None
+        encrypted = False
         try:
             if self.encryption != "off":
-                reader, writer, _enc, m_sent, m_recv = await accept_stream(
+                reader, writer, encrypted, m_sent, m_recv = await accept_stream(
                     reader, writer, self.torrent.info_hash,
                     encryption=self.encryption, timeout=self.timeout,
                 )
@@ -229,6 +254,13 @@ class SeedServer:
                     bitfield[index // 8] |= 128 >> (index % 8)
                 await peer.send(message(5, bitfield))
             self.peers.add(peer)
+            throttled = bool(self.delay or self.latency or self.rate)
+            if not throttled and not encrypted:
+                # The connection's data callback answers REQUEST bursts itself
+                # while the peer is interested (Peer._serve_step). Unthrottled
+                # plaintext only: on MSE/PE connections it measured ~10% slower
+                # than the batched queue below (README, upload serving).
+                peer.enable_serving(self.source)
 
             arrived = {}
             link_free = [0.0]
@@ -246,13 +278,24 @@ class SeedServer:
                             await asyncio.sleep(max(0.0, link_free[0] - loop.time()))
                         elif self.latency or self.rate:
                             await asyncio.sleep(self.latency + (length / self.rate if self.rate else 0))
+                        else:
+                            # Unthrottled: answer a run of queued requests with one write.
+                            batch = []
+                            while queue and len(batch) < UPLOAD_BATCH:
+                                batch.append(queue.popleft())
+                            queued.difference_update(batch)
+                            # Await first: `x += await ...` would lose other
+                            # connections' updates made while this one waited.
+                            sent = await peer.send_blocks(self.source, batch)
+                            self.metrics.uploaded_bytes += sent
+                            continue
                         arrived.pop(request, None)
                         # A cancel or not-interested can remove the queued request while asleep.
                         if not interested or not queue or queue[0] != request:
                             continue
                         queued.discard(queue.popleft())
-                        self.metrics.uploaded_bytes += await peer.send_block(
-                            self.source, index, offset, length)
+                        sent = await peer.send_block(self.source, index, offset, length)
+                        self.metrics.uploaded_bytes += sent
                     wake.clear()
 
             async def receive():
@@ -261,6 +304,7 @@ class SeedServer:
                     kind, payload = await peer.receive()
                     if kind == 2:
                         interested = True
+                        peer.am_choking = False  # this server never chokes an interested peer
                         await peer.send(message(1))
                     elif kind == 3:
                         interested = False
@@ -323,8 +367,19 @@ class SeedServer:
                     pass
 
     async def have(self, index):
-        results = await asyncio.gather(*(peer.send(message(4, struct.pack("!I", index)))
-                                         for peer in tuple(self.peers)), return_exceptions=True)
+        """HAVE to every incoming peer; failed writes are returned, not raised."""
+        frame = message(4, struct.pack("!I", index))
+        results, waits = [], {}
+        for peer in tuple(self.peers):
+            try:
+                if peer.send_nowait(frame):
+                    waits[len(results)] = peer.drain()
+                results.append(None)
+            except Exception as error:
+                results.append(error)
+        if waits:
+            for slot, outcome in zip(waits, await asyncio.gather(*waits.values(), return_exceptions=True)):
+                results[slot] = outcome
         return results
 
     async def close(self):
