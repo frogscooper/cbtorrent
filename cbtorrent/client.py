@@ -124,6 +124,14 @@ class UntriedPeers:
                    and address not in sessions and retry_at.get(address, 0) <= now)
 
 
+def address_family(host):
+    """'ipv4' or 'ipv6' for an IP literal, 'name' for anything else."""
+    try:
+        return "ipv6" if ipaddress.ip_address(host).version == 6 else "ipv4"
+    except ValueError:
+        return "name"
+
+
 def loopback_host(host):
     """A listener on loopback cannot be reached through the gateway, so never map it."""
     if host in ("localhost", ""):
@@ -142,7 +150,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                    endgame=True, endgame_delay=1.0, endgame_budget=2 * 1024 * 1024,
                    use_pex=True, use_lsd=False, lsd_options=None, port_mapping=False,
                    encryption="off", transport="tcp",
-                   use_webseeds=False, allow_local_webseeds=False):
+                   use_webseeds=False, allow_local_webseeds=False, ipv6=True):
     """Each task owns one connection. Endgame can share one piece assembly.
 
     Piece SHA-1 verification and disk writes run on a single serialized I/O
@@ -274,6 +282,11 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         known.add(address)
         untried.add(address)
         peer_sources.setdefault(address, source)
+
+    def family_allowed(address):
+        # ipv6=False drops discovered IPv6 peers; explicit --peer entries stay.
+        return ipv6 or address_family(address[0]) != "ipv6"
+
     pex_referrers = {}
     pex_sources, pex_hosts = {}, set()
     pex_task = None
@@ -310,7 +323,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             for address in addresses:
                 if len(peers) >= 500 or len(pex_hosts) >= 200 or len(source_hosts) >= 25:
                     break
-                if address[0] in pex_hosts or address in known:
+                if address[0] in pex_hosts or address in known or not family_allowed(address):
                     continue
                 source_hosts.add(address[0])
                 pex_hosts.add(address[0])
@@ -433,34 +446,50 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     transport_stats = {}
     transport_live = {}
 
-    def transport_entry(name):
-        return transport_stats.setdefault(
+    # The same connections and bytes split by address family ("ipv4"/"ipv6";
+    # "name" for a peer given as a host name).
+    family_stats = {}
+
+    def transport_entry(name, table=transport_stats):
+        return table.setdefault(
             name, dict(connections=0, wire_received_bytes=0, wire_sent_bytes=0))
 
     def close_transport(peer):
-        name = transport_live.pop(id(peer), None)
-        if name is not None:
-            entry = transport_entry(name)
-            entry["wire_received_bytes"] += peer.received_bytes
-            entry["wire_sent_bytes"] += peer.sent_bytes
+        names = transport_live.pop(id(peer), None)
+        if names is not None:
+            for entry in (transport_entry(names[0]), transport_entry(names[1], family_stats)):
+                entry["wire_received_bytes"] += peer.received_bytes
+                entry["wire_sent_bytes"] += peer.sent_bytes
 
-    def open_transport(peer, name):
+    def open_transport(peer, name, address):
+        family = address_family(address[0])
         transport_entry(name)["connections"] += 1
-        transport_live[id(peer)] = name
+        transport_entry(family, family_stats)["connections"] += 1
+        transport_live[id(peer)] = (name, family)
         peer.on_close = close_transport
 
     def transport_report():
         totals = {name: dict(entry) for name, entry in transport_stats.items()}
+        families = {name: dict(entry) for name, entry in family_stats.items()}
         for peer in sessions.values():
-            name = transport_live.get(id(peer))
-            if name is not None:
-                totals[name]["wire_received_bytes"] += peer.received_bytes
-                totals[name]["wire_sent_bytes"] += peer.sent_bytes
-        return totals
+            names = transport_live.get(id(peer))
+            if names is not None:
+                for entry in (totals[names[0]], families[names[1]]):
+                    entry["wire_received_bytes"] += peer.received_bytes
+                    entry["wire_sent_bytes"] += peer.sent_bytes
+        candidates = {}
+        for host, _ in peer_sources:
+            family = address_family(host)
+            candidates[family] = candidates.get(family, 0) + 1
+        for family, count in candidates.items():
+            transport_entry(family, families)["candidates"] = count
+        for entry in families.values():
+            entry.setdefault("candidates", 0)
+        return totals, families
 
     def report(complete=False):
         result = metrics.report(complete=complete)
-        result["transport_stats"] = transport_report()
+        result["transport_stats"], result["family_stats"] = transport_report()
         result["native_core"] = native.active()
         result["policy"] = type(policy).__name__
         result["peer_observations"] = {f"{host}:{peer_port}": asdict(value)
@@ -493,14 +522,14 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         metrics.tracker_requests += 1
         try:
             t_lim = announce_timeout if announce_timeout is not None else min(timeout, 10.0)
-            result = await announce(url, torrent.info_hash, peer_id, port=port,
+            result = await announce(url, torrent.info_hash, peer_id, port=port, ipv6=ipv6,
                                     downloaded=metrics.payload_received_bytes,
                                     uploaded=metrics.uploaded_bytes,
                                     left=torrent.length - metrics.verified_bytes - metrics.resumed_bytes,
                                     event=event, timeout=t_lim)
             metrics.tracker_response_bytes += result.response_bytes
             for address in result.peers:
-                if address not in known and len(peers) < 500:
+                if address not in known and len(peers) < 500 and family_allowed(address):
                     add_peer(address, "tracker")
                     schedule_changed.set()
             intervals[url] = perf_counter() + max(1, result.interval)
@@ -628,7 +657,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         peer = Peer(reader, writer, torrent, metrics, timeout, pex=make_pex(writer),
                     upload_source=storage, on_upload_interest=choke_wake.set)
         name = ("utp" if transport == "utp" or address in utp_peers else "tcp") + ("+mse" if use_mse else "")
-        open_transport(peer, name)
+        open_transport(peer, name, address)
         sessions[address] = peer
         step[0] = "handshake"
         try:
@@ -1141,12 +1170,13 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         server_enc = "auto" if encryption in ("auto", "prefer") else encryption
         server = SeedServer(torrent, storage, metrics=metrics, peer_id=peer_id,
                             timeout=timeout, max_clients=max_connections, pex_factory=make_pex,
-                            encryption=server_enc, enable_utp=(transport != "tcp"))
+                            encryption=server_enc, enable_utp=(transport != "tcp"), ipv6=ipv6)
         port = await server.start(listen_host, listen_port)
         local_port = port
         if transport in ("auto", "utp"):
             utp_endpoint = UtpEndpoint(max_connections=max_connections)
-            await utp_endpoint.start(listen_host or "0.0.0.0", 0)
+            # uTP is IPv4-only for now.
+            await utp_endpoint.start("0.0.0.0" if listen_host in ("", "::", None) else listen_host, 0)
         if port_mapping and not loopback_host(listen_host):
             def mapped(mapping):
                 nonlocal port
@@ -1161,17 +1191,18 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         if remaining and use_dht and not torrent.private:
             def found_peers(addresses):
                 for address in addresses:
-                    if address not in known and len(peers) < 500:
+                    if address not in known and len(peers) < 500 and family_allowed(address):
                         add_peer(address, "dht")
                         schedule_changed.set()
             discovery = DhtDiscovery(torrent, port, metrics, bootstrap=dht_bootstrap,
                                      timeout=min(timeout, 15.0), on_peers=found_peers,
-                                     bind_host=listen_host, cache=dht_cache)
+                                     bind_host=listen_host, cache=dht_cache,
+                                     families=None if ipv6 else (4,))
             discovery.start()
         if remaining and use_lsd and not torrent.private:
             def lsd_peers(addresses):
                 for address in addresses:
-                    if address not in known and len(peers) < 500:
+                    if address not in known and len(peers) < 500 and family_allowed(address):
                         add_peer(address, "lsd")
                         metrics.lsd_peers += 1
                         schedule_changed.set()

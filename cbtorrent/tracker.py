@@ -1,4 +1,10 @@
-"""Bounded HTTP(S) and IPv4 UDP tracker discovery (BEP 3/23/15)."""
+"""Bounded HTTP(S) and UDP tracker discovery (BEP 3/23/15/7).
+
+A tracker named by host name is announced to over IPv4 and IPv6 in parallel
+(BEP 7), because a tracker registers the source address of each announce: one
+announce per family puts this client in both peer lists. Results are merged.
+An IP-literal tracker URL is announced to once, over its own family.
+"""
 import asyncio
 import ipaddress
 import math
@@ -12,6 +18,9 @@ import ssl
 from .bencode import decode
 
 MAX_RESPONSE = 1024 * 1024
+# After one family answers, the other gets this long to finish before its
+# announce is abandoned; a dead IPv6 path must not delay usable IPv4 peers.
+FAMILY_GRACE = 2.0
 
 
 @dataclass(frozen=True)
@@ -64,7 +73,7 @@ def parse_response(raw):
     return Announce(tuple(dict.fromkeys(peers))[:200], max(1, interval), len(raw))
 
 
-async def _http(url, info_hash, peer_id, port, downloaded, uploaded, left, event, timeout):
+async def _http(url, info_hash, peer_id, port, downloaded, uploaded, left, event, timeout, family=0):
     params = dict(info_hash=info_hash, peer_id=peer_id, port=port, uploaded=uploaded,
                   downloaded=downloaded, left=left, compact=1, numwant=80)
     if event:
@@ -79,7 +88,7 @@ async def _http(url, info_hash, peer_id, port, downloaded, uploaded, left, event
                 raise ValueError("invalid HTTP tracker URL")
             secure = parsed.scheme == "https"
             reader, writer = await asyncio.open_connection(
-                parsed.hostname, parsed.port or (443 if secure else 80),
+                parsed.hostname, parsed.port or (443 if secure else 80), family=family,
                 ssl=ssl.create_default_context() if secure else None, limit=65536)
             try:
                 path = (parsed.path or "/") + ("?" + parsed.query if parsed.query else "")
@@ -155,14 +164,17 @@ async def _http(url, info_hash, peer_id, port, downloaded, uploaded, left, event
                     pass
 
 
-async def _udp(url, info_hash, peer_id, port, downloaded, uploaded, left, event, timeout):
+async def _udp(url, info_hash, peer_id, port, downloaded, uploaded, left, event, timeout,
+               family=socket.AF_INET):
     parsed = urlsplit(url)
     if not parsed.hostname or not parsed.port:
         raise ValueError("UDP tracker requires host and port")
     loop = asyncio.get_running_loop()
-    addresses = await loop.getaddrinfo(parsed.hostname, parsed.port, family=socket.AF_INET,
+    addresses = await loop.getaddrinfo(parsed.hostname, parsed.port, family=family,
                                        type=socket.SOCK_DGRAM)
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    if not addresses:
+        raise OSError(f"no {'IPv6' if family == socket.AF_INET6 else 'IPv4'} address for UDP tracker")
+    sock = socket.socket(family, socket.SOCK_DGRAM)
     sock.setblocking(False)
     received_bytes = 0
     try:
@@ -198,13 +210,15 @@ async def _udp(url, info_hash, peer_id, port, downloaded, uploaded, left, event,
         interval = int.from_bytes(response[:4], "big")
         if not interval:
             raise ValueError("invalid UDP tracker interval")
-        return Announce(tuple(compact_peers(response[12:]))[:200], interval, received_bytes)
+        # BEP 15: an announce over IPv6 is answered with 18-byte IPv6 peers.
+        peers = compact_peers(response[12:], ipv6=family == socket.AF_INET6)
+        return Announce(tuple(peers)[:200], interval, received_bytes)
     finally:
         sock.close()
 
 
 async def announce(url, info_hash, peer_id, *, port, downloaded=0, uploaded=0, left=0,
-                   event="started", timeout=10.0):
+                   event="started", timeout=10.0, ipv6=True):
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("tracker timeout must be positive and finite")
     if len(info_hash) != 20 or len(peer_id) != 20 or not 1 <= port <= 65535:
@@ -214,10 +228,57 @@ async def announce(url, info_hash, peer_id, *, port, downloaded=0, uploaded=0, l
     if min(downloaded, uploaded, left) < 0:
         raise ValueError("negative tracker counters")
     args = (url, info_hash, peer_id, port, downloaded, uploaded, left, event, timeout)
-    if urlsplit(url).scheme == "udp":
-        async with asyncio.timeout(timeout * 2):
-            return await _udp(*args)
+    udp = urlsplit(url).scheme == "udp"
+
+    async def one(family):
+        if udp:
+            async with asyncio.timeout(timeout * 2):
+                return await _udp(*args, family=family)
+        try:
+            return await _http(*args, family=family)
+        except asyncio.IncompleteReadError as error:
+            raise ValueError("truncated tracker HTTP response") from error
+
+    host = urlsplit(url).hostname or ""
     try:
-        return await _http(*args)
-    except asyncio.IncompleteReadError as error:
-        raise ValueError("truncated tracker HTTP response") from error
+        literal = ipaddress.ip_address(host.strip("[]")).version
+    except ValueError:
+        literal = None
+    if literal is not None:
+        return await one(socket.AF_INET6 if literal == 6 else socket.AF_INET)
+    if not ipv6:
+        return await one(socket.AF_INET)
+    return await _dual(one)
+
+
+async def _dual(one):
+    """Announce over IPv4 and IPv6 at once; merge whatever succeeds.
+
+    Once one family has answered, the other gets FAMILY_GRACE seconds. If both
+    fail, the IPv4 error is raised (the IPv6 one when IPv4 never ran).
+    """
+    tasks = {family: asyncio.create_task(one(family)) for family in (socket.AF_INET, socket.AF_INET6)}
+    try:
+        pending = set(tasks.values())
+        deadline = None
+        while pending:
+            wait = None if deadline is None else max(0.0, deadline - asyncio.get_running_loop().time())
+            done, pending = await asyncio.wait(pending, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                break  # grace expired
+            if deadline is None and any(not t.exception() for t in done):
+                deadline = asyncio.get_running_loop().time() + FAMILY_GRACE
+    finally:
+        for task in tasks.values():
+            task.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+    results = [t.result() for t in tasks.values()
+               if t.done() and not t.cancelled() and t.exception() is None]
+    if not results:
+        for task in tasks.values():
+            if task.done() and not task.cancelled() and task.exception() is not None:
+                raise task.exception()
+        raise TimeoutError("tracker announce did not finish")
+    # Each family's list is already capped at 200; keep both.
+    peers = tuple(dict.fromkeys(p for r in results for p in r.peers))[:400]
+    return Announce(peers, min(r.interval for r in results), sum(r.response_bytes for r in results))

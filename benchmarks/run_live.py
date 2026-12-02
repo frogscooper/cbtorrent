@@ -8,6 +8,10 @@ Run from the checkout:
 (variants such as `flownet@python` and `flownet@native`), paired against the
 first mode, to compare the pure-Python and Zig data planes on real swarms.
 
+`--arm NAME=ARGS` (repeatable) adds named argument sets, paired against the
+first arm: `--arm dual= --arm ipv4=--no-ipv6` compares dual-stack with
+IPv4-only (variants `flownet#dual`, `flownet#ipv4`).
+
 Each trial is a separate `python -m cbtorrent download` process with a hard
 wall-clock deadline, writing into a fresh temporary directory that is deleted
 afterwards. Within each round the policies run back to back in a seeded random
@@ -42,16 +46,19 @@ KEPT_METRICS = ("complete", "completion_seconds", "elapsed_seconds", "cpu_second
                 "hash_failures", "peers_banned", "endgame_duplicate_bytes",
                 "tracker_requests", "tracker_failures", "dht_requests", "dht_failures",
                 "dht_peers", "pex_peers", "policy_seconds", "peer_failure_phases",
-                "incoming_peers", "policy_diagnostics", "transport_stats", "native_core")
+                "incoming_peers", "policy_diagnostics", "transport_stats", "family_stats",
+                "native_core")
 NATIVE_MODES = ("off", "auto", "require")
 MODE_LABEL = {"off": "python", "auto": "auto", "require": "native"}
 
 
-def variant_name(policy, mode):
-    return policy if mode is None else f"{policy}@{MODE_LABEL[mode]}"
+def variant_name(policy, mode, arm=None):
+    name = policy if mode is None else f"{policy}@{MODE_LABEL[mode]}"
+    return name if arm is None else f"{name}#{arm}"
 
 
-ADDRESS = re.compile(r"\[[0-9A-Fa-f:.]+\](:\d+)?|\b(?:\d{1,3}\.){3}\d{1,3}(:\d+)?\b")
+ADDRESS = re.compile(r"\[[0-9A-Fa-f:.]+\](:\d+)?|\b(?:\d{1,3}\.){3}\d{1,3}(:\d+)?\b"
+                     r"|(?<![\w:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![\w:])")
 
 
 def redact(text):
@@ -65,19 +72,23 @@ def label(torrent):
     return text if text.startswith("magnet:") else Path(text).name
 
 
-def plan(torrents, policies, rounds, seed, native_modes=(None,)):
+def plan(torrents, policies, rounds, seed, native_modes=(None,), arms=None):
     """Return trials in run order: per round, per torrent, variants shuffled."""
     rng = random.Random(seed)
     trials = []
-    variants = [(policy, mode) for policy in policies for mode in native_modes]
+    arm_names = list(arms) if arms else [None]
+    variants = [(policy, mode, arm) for policy in policies for mode in native_modes for arm in arm_names]
     for round_index in range(rounds):
         for torrent in torrents:
             order = list(variants)
             rng.shuffle(order)
-            for position, (policy, mode) in enumerate(order):
-                trials.append(dict(round=round_index, torrent=torrent, policy=policy,
-                                   native_mode=mode, variant=variant_name(policy, mode),
-                                   position=position))
+            for position, (policy, mode, arm) in enumerate(order):
+                trial = dict(round=round_index, torrent=torrent, policy=policy,
+                             native_mode=mode, variant=variant_name(policy, mode, arm),
+                             position=position)
+                if arm is not None:
+                    trial.update(arm=arm, arm_args=list(arms[arm]))
+                trials.append(trial)
     return trials
 
 
@@ -91,7 +102,8 @@ def run_trial(trial, deadline, extra_args, command=download_command):
     """Run one download in a fresh directory; never raises for download failure."""
     work = Path(tempfile.mkdtemp(prefix="cbtorrent-live-"))
     report_path = work / "report.json"
-    argv = command(trial["torrent"], trial["policy"], work / "data", report_path, extra_args)
+    argv = command(trial["torrent"], trial["policy"], work / "data", report_path,
+                   [*extra_args, *trial.get("arm_args", ())])
     started = time.monotonic()
     outcome, stderr_tail, exit_code = "ok", "", None
     try:
@@ -134,14 +146,14 @@ def median(values):
     return statistics.median(values) if values else None
 
 
-def transport_totals(metrics_list):
-    """Sum per-transport connections and wire bytes over completed runs."""
+def transport_totals(metrics_list, field="transport_stats"):
+    """Sum per-transport (or per-family) connections and wire bytes over completed runs."""
     totals = {}
     for m in metrics_list:
-        for name, entry in (m.get("transport_stats") or {}).items():
+        for name, entry in (m.get(field) or {}).items():
             slot = totals.setdefault(name, dict(connections=0, wire_received_bytes=0, wire_sent_bytes=0))
-            for key in slot:
-                slot[key] += entry.get(key, 0)
+            for key, value in entry.items():
+                slot[key] = slot.get(key, 0) + value
     return totals
 
 
@@ -168,6 +180,7 @@ def summarize(rows, variants):
                 median_cpu_seconds=median(m.get("cpu_seconds") for m in done),
                 cpu_seconds=[round(m["cpu_seconds"], 2) for m in done if m.get("cpu_seconds") is not None],
                 transport_totals=transport_totals(done),
+                family_totals=transport_totals(done, "family_stats"),
                 peer_failure_phases_total=phases))
     return summary
 
@@ -209,6 +222,8 @@ def main(argv=None):
     parser.add_argument("--policies", default="flownet")
     parser.add_argument("--native-modes", default="",
                         help="comma-separated CBTORRENT_NATIVE modes (off,auto,require) to pair")
+    parser.add_argument("--arm", action="append", default=[], metavar="NAME=ARGS",
+                        help="named extra download arguments, paired against the first arm")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--deadline", type=float, default=1800.0,
                         help="wall-clock seconds before a trial is killed")
@@ -225,7 +240,13 @@ def main(argv=None):
     modes = tuple(m.strip() for m in args.native_modes.split(",") if m.strip()) or (None,)
     if any(m is not None and m not in NATIVE_MODES for m in modes) or len(set(modes)) != len(modes):
         parser.error(f"--native-modes must be distinct values from {NATIVE_MODES}")
-    variants = [variant_name(p, m) for p in policies for m in modes]
+    arms = {}
+    for spec in args.arm:
+        name, separator, rest = spec.partition("=")
+        if not separator or not re.fullmatch(r"[A-Za-z0-9_-]+", name) or name in arms:
+            parser.error(f"--arm must be NAME=ARGS with a distinct name: {spec!r}")
+        arms[name] = rest.split()
+    variants = [variant_name(p, m, a) for p in policies for m in modes for a in (arms or [None])]
     if args.rounds < 1 or args.deadline <= 0:
         parser.error("--rounds and --deadline must be positive")
     if args.report.exists():
@@ -234,7 +255,7 @@ def main(argv=None):
 
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     rows = []
-    trials = plan(args.torrent, policies, args.rounds, args.seed, modes)
+    trials = plan(args.torrent, policies, args.rounds, args.seed, modes, arms or None)
     for index, trial in enumerate(trials, 1):
         row = run_trial(trial, args.deadline, extra)
         rows.append(row)
@@ -250,6 +271,7 @@ def main(argv=None):
         platform=platform.platform(), policies=list(policies),
         native_modes=[m for m in modes if m is not None], variants=variants, rounds=args.rounds,
         deadline_seconds=args.deadline, seed=args.seed, extra_args=extra, note=args.note,
+        arms=arms,
         caveat=("Public swarms at one time from one network. Swarm state changes between "
                 "trials; interleaving reduces but does not remove that drift. Small samples."),
         summary=summarize(rows, variants),

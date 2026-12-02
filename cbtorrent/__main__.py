@@ -166,6 +166,8 @@ def build_parser():
     get.add_argument("--resume", action="store_true")
     get.add_argument("--no-trackers", action="store_true")
     get.add_argument("--listen-host", default="0.0.0.0")
+    get.add_argument("--no-ipv6", action="store_true",
+                     help="IPv4 only: no IPv6 listener, DHT, tracker announces, or discovered IPv6 peers")
     get.add_argument("--port", type=int, default=0)
     get.add_argument("--progress", action="store_true")
     get.add_argument("--report", type=Path)
@@ -312,7 +314,7 @@ def main(argv=None):
                 use_pex=not args.no_pex, use_lsd=not args.no_lsd, port_mapping=not args.no_port_mapping,
                 use_webseeds=not args.no_webseeds,
                 encryption=args.encryption, transport=args.transport,
-                listen_host=args.listen_host, listen_port=args.port,
+                listen_host=args.listen_host, listen_port=args.port, ipv6=not args.no_ipv6,
                 progress=progress if args.progress else None, **extra))
         elif args.command == "seed":
             asyncio.run(seed_file(args))
