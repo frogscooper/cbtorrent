@@ -352,6 +352,10 @@ fn errnoOf(rc: anytype) i64 {
 pub const Conn = struct {
     fd: posix.fd_t,
     closed: bool = false,
+    /// Guards the receive buffer and rx cipher: a reactor thread may pump
+    /// bytes in while Python parses them out. Everything else (write queue,
+    /// request table, slots, link stats) stays owned by the Python thread.
+    lock: std.Thread.Mutex = .{},
     rbuf: []u8,
     rstart: usize = 0,
     rend: usize = 0,
@@ -389,7 +393,13 @@ pub const Conn = struct {
         alloc.destroy(self);
     }
 
-    pub inline fn buffered(self: *const Conn) usize {
+    pub fn buffered(self: *Conn) usize {
+        self.lock.lock();
+        defer self.lock.unlock();
+        return self.bufferedLocked();
+    }
+
+    inline fn bufferedLocked(self: *const Conn) usize {
         return self.rend - self.rstart;
     }
 
@@ -397,10 +407,32 @@ pub const Conn = struct {
         return self.wend - self.wstart;
     }
 
-    fn makeRoom(self: *Conn, want: usize) bool {
+    pub fn markClosed(self: *Conn) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        self.closed = true;
+    }
+
+    pub fn setFrameLimit(self: *Conn, limit: u32) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        self.frame_limit = limit;
+    }
+
+    /// Bytes needed before the next frame can be parsed, read atomically
+    /// with respect to a reactor pump.
+    pub fn need(self: *Conn) u64 {
+        self.lock.lock();
+        defer self.lock.unlock();
+        const avail = self.bufferedLocked();
+        if (avail < 4) return 4;
+        return 4 + @as(u64, std.mem.readInt(u32, self.rbuf[self.rstart..][0..4], .big));
+    }
+
+    fn makeRoomLocked(self: *Conn, want: usize) bool {
         if (self.rbuf.len - self.rend >= want) return true;
         if (self.rstart > 0) {
-            const n = self.buffered();
+            const n = self.bufferedLocked();
             std.mem.copyForwards(u8, self.rbuf[0..n], self.rbuf[self.rstart..self.rend]);
             self.rstart = 0;
             self.rend = n;
@@ -417,26 +449,50 @@ pub const Conn = struct {
 
     /// Read until EAGAIN, a short read, EOF, or the high-water mark.
     /// Returns (bytes << 2) | eof_bit | full_bit, or a negative errno.
+    ///
+    /// Safe to call from the reactor thread while Python parses the buffer.
+    /// The lock is dropped between recv chunks so a waiting parser can consume
+    /// what is already buffered instead of starving behind a full read loop.
     pub fn pump(self: *Conn) i64 {
-        if (self.closed) return E_CLOSED;
         var total: usize = 0;
         var eof = false;
-        while (self.buffered() < READ_HIGH_WATER) {
-            if (!self.makeRoom(RECV_CHUNK)) break;
+        while (true) {
+            self.lock.lock();
+            if (self.closed) {
+                self.lock.unlock();
+                if (total > 0) break;
+                return E_CLOSED;
+            }
+            if (self.bufferedLocked() >= READ_HIGH_WATER) {
+                self.lock.unlock();
+                break;
+            }
+            if (!self.makeRoomLocked(RECV_CHUNK)) {
+                self.lock.unlock();
+                break;
+            }
             const room = self.rbuf[self.rend..];
             const want = @min(room.len, RECV_CHUNK);
             const rc = sys.recvfrom(self.fd, room.ptr, want, 0, null, null);
             switch (posix.errno(rc)) {
                 .SUCCESS => {},
-                .INTR => continue,
-                .AGAIN => break,
+                .INTR => {
+                    self.lock.unlock();
+                    continue;
+                },
+                .AGAIN => {
+                    self.lock.unlock();
+                    break;
+                },
                 else => |e| {
+                    self.lock.unlock();
                     if (total > 0) break; // report data first; the error recurs next pump
                     return -@as(i64, @intCast(@intFromEnum(e)));
                 },
             }
             const n: usize = @intCast(rc);
             if (n == 0) {
+                self.lock.unlock();
                 eof = true;
                 break;
             }
@@ -445,15 +501,19 @@ pub const Conn = struct {
             total += n;
             // A short read drained the socket; the (level-triggered) selector
             // reports any later data, so skip the recv that would hit EAGAIN.
-            if (n < want) break;
+            const short = n < want;
+            self.lock.unlock();
+            if (short) break;
         }
         const full = self.buffered() >= READ_HIGH_WATER;
         return (@as(i64, @intCast(total)) << 2) | @as(i64, @intFromBool(eof)) | (@as(i64, @intFromBool(full)) << 1);
     }
 
     /// Payload length of the next complete frame, -1 if incomplete.
-    pub fn frameLen(self: *const Conn) i64 {
-        const avail = self.buffered();
+    pub fn frameLen(self: *Conn) i64 {
+        self.lock.lock();
+        defer self.lock.unlock();
+        const avail = self.bufferedLocked();
         if (avail < 4) return -1;
         const size = std.mem.readInt(u32, self.rbuf[self.rstart..][0..4], .big);
         if (size > self.frame_limit) return E_OVERSIZED;
@@ -462,12 +522,28 @@ pub const Conn = struct {
     }
 
     pub fn consume(self: *Conn, n: usize) void {
-        const take = @min(n, self.buffered());
+        self.lock.lock();
+        defer self.lock.unlock();
+        self.consumeLocked(n);
+    }
+
+    fn consumeLocked(self: *Conn, n: usize) void {
+        const take = @min(n, self.bufferedLocked());
         self.rstart += take;
         if (self.rstart == self.rend) {
             self.rstart = 0;
             self.rend = 0;
         }
+    }
+
+    /// Copy up to out.len buffered bytes out and consume them, atomically.
+    pub fn takeOut(self: *Conn, out: []u8) usize {
+        self.lock.lock();
+        defer self.lock.unlock();
+        const take = @min(out.len, self.bufferedLocked());
+        @memcpy(out[0..take], self.rbuf[self.rstart..][0..take]);
+        self.consumeLocked(take);
+        return take;
     }
 
     fn reserveW(self: *Conn, n: usize) bool {
@@ -501,6 +577,8 @@ pub const Conn = struct {
     /// Bytes still buffered are the ciphertext that continues the rx stream
     /// and are decrypted now; nothing already queued for sending is touched.
     pub fn setCiphers(self: *Conn, rx: ?*const rc4.Rc4, tx: ?*const rc4.Rc4) i64 {
+        self.lock.lock();
+        defer self.lock.unlock();
         if ((rx != null and self.rx != null) or (tx != null and self.tx != null))
             return -@as(i64, @intFromEnum(posix.E.ALREADY));
         if (rx) |r| {
@@ -515,24 +593,26 @@ pub const Conn = struct {
     /// Put plaintext bytes back in front of the unread receive buffer (bytes
     /// a handshake read ahead). They are never passed through the rx cipher.
     pub fn unread(self: *Conn, data: []const u8) bool {
+        self.lock.lock();
+        defer self.lock.unlock();
         if (data.len == 0) return true;
         if (self.rstart >= data.len) {
             self.rstart -= data.len;
             @memcpy(self.rbuf[self.rstart..][0..data.len], data);
             return true;
         }
-        const have = self.buffered();
-        const need = have + data.len;
-        if (self.rbuf.len < need) {
+        const have = self.bufferedLocked();
+        const needed = have + data.len;
+        if (self.rbuf.len < needed) {
             var new_len = self.rbuf.len;
-            while (new_len < need) new_len *= 2;
+            while (new_len < needed) new_len *= 2;
             self.rbuf = alloc.realloc(self.rbuf, new_len) catch return false;
         }
         // The destination starts after the source (rstart < data.len).
         std.mem.copyBackwards(u8, self.rbuf[data.len..][0..have], self.rbuf[self.rstart..self.rend]);
         @memcpy(self.rbuf[0..data.len], data);
         self.rstart = 0;
-        self.rend = need;
+        self.rend = needed;
         return true;
     }
 
@@ -645,6 +725,8 @@ pub const Conn = struct {
     /// `write_limit` bytes are waiting (SERVE_FULL): unread requests then
     /// stay in the bounded receive buffer and TCP pushes back on the peer.
     pub fn serve(self: *Conn, st: *store_mod.Store, max_frames: u32, write_limit: u64, out: *ServeResult) i64 {
+        self.lock.lock();
+        defer self.lock.unlock();
         out.* = .{ .consumed = 0, .blocks = 0, .payload = 0, .queued = 0, .index = 0, ._pad = 0 };
         if (self.closed) return E_CLOSED;
         var status: i64 = SERVE_BUDGET;
@@ -654,7 +736,7 @@ pub const Conn = struct {
                 status = SERVE_FULL;
                 break;
             }
-            const avail = self.buffered();
+            const avail = self.bufferedLocked();
             if (avail < 4) {
                 status = SERVE_NEED_DATA;
                 break;
@@ -688,7 +770,7 @@ pub const Conn = struct {
             }
             const rc = self.queueBlock(st, index, offset, length, span.start + offset, true);
             if (rc < 0) return rc;
-            self.consume(17);
+            self.consumeLocked(17);
             out.consumed += 17;
             out.blocks += 1;
             out.payload += length;
@@ -814,6 +896,8 @@ pub const Conn = struct {
     /// batch for RTT and arrival-window updates.
     pub fn drain(self: *Conn, max_frames: u32, events: [*]Event, max_events: u32,
                  now: f64, stats: ?*LinkStats, summary: bool) i64 {
+        self.lock.lock();
+        defer self.lock.unlock();
         var n: u32 = 0;
         var parsed: u32 = 0;
         var consumed: usize = 0;
@@ -821,7 +905,7 @@ pub const Conn = struct {
         const budget = @min(max_frames, max_events);
         var status: i64 = DRAIN_BUDGET;
         while (parsed < budget) : (parsed += 1) {
-            const avail = self.buffered();
+            const avail = self.bufferedLocked();
             if (avail < 4) {
                 status = DRAIN_NEED_DATA;
                 break;
@@ -830,7 +914,7 @@ pub const Conn = struct {
             const size = std.mem.readInt(u32, head[0..4], .big);
             if (size > self.frame_limit) return E_OVERSIZED;
             if (size == 0) {
-                self.consume(4);
+                self.consumeLocked(4);
                 consumed += 4;
                 if (parsed > 0) break;
                 continue;
@@ -892,7 +976,7 @@ pub const Conn = struct {
                 events[n] = .{ .index = index, .offset = offset, .length = blen, .flags = flags, .sent = p.sent };
                 n += 1;
             }
-            self.consume(frame_len);
+            self.consumeLocked(frame_len);
             consumed += frame_len;
             if (n == max_events) break;
         }
@@ -954,14 +1038,7 @@ pub const Conn = struct {
         }
 
         const queued_bytes: i64 = if (sent > 0) self.flush() else @intCast(self.queued());
-        var need_bytes: u64 = 0;
-        if (drain_status == DRAIN_NEED_DATA) {
-            const avail = self.buffered();
-            need_bytes = if (avail < 4)
-                4
-            else
-                4 + @as(u64, std.mem.readInt(u32, self.rbuf[self.rstart..][0..4], .big));
-        }
+        const need_bytes: u64 = if (drain_status == DRAIN_NEED_DATA) self.need() else 0;
 
         out.consumed_bytes = consumed;
         out.sent_bytes = sent;

@@ -25,9 +25,10 @@ import struct
 import subprocess
 import sys
 import threading
+import weakref
 from pathlib import Path
 
-ABI_VERSION = 10
+ABI_VERSION = 11
 BLOCK = 16 * 1024
 READ_LOW_WATER = 1024 * 1024
 WRITE_HIGH_WATER = 1024 * 1024
@@ -69,6 +70,11 @@ class ServeResult(_c.Structure):
     """Mirror of conn.zig ServeResult."""
     _fields_ = [("consumed", _u64), ("blocks", _u64), ("payload", _u64), ("queued", _i64),
                 ("index", _u32), ("_pad", _u32)]
+
+
+class ReactorEvent(_c.Structure):
+    """Mirror of reactor.zig Event: a ready connection and its pump result."""
+    _fields_ = [("id", _u64), ("result", _i64)]
 
 
 class LinkStats(_c.Structure):
@@ -139,6 +145,7 @@ _SIGNATURES = {
     "cb_conn_frame_len": (_i64, [_vp]),
     "cb_conn_rptr": (_vp, [_vp]),
     "cb_conn_consume": (None, [_vp, _u64]),
+    "cb_conn_take": (_u64, [_vp, _vp, _sz]),
     "cb_conn_set_ciphers": (_i64, [_vp, _vp, _vp]),
     "cb_conn_unread": (_i32, [_vp, _vp, _sz]),
     "cb_conn_write": (_i64, [_vp, _vp, _sz]),
@@ -181,6 +188,13 @@ _SIGNATURES = {
     "cb_flownet_update_rate": (_f64, [_vp, _vp, _f64]),
     "cb_flownet_update_window": (_i32, [_vp, _vp, _f64, _f64, _f64]),
     "cb_flownet_update_hazard": (_f64, [_vp, _vp, _i32]),
+    "cb_reactor_new": (_vp, []),
+    "cb_reactor_free": (None, [_vp]),
+    "cb_reactor_fd": (_i32, [_vp]),
+    "cb_reactor_add": (_i64, [_vp, _vp, _u64]),
+    "cb_reactor_del": (None, [_vp, _vp]),
+    "cb_reactor_set_want": (None, [_vp, _vp, _u64]),
+    "cb_reactor_poll": (_u32, [_vp, _c.POINTER(ReactorEvent), _u32]),
 }
 
 
@@ -243,6 +257,11 @@ if _MODE not in ("0", "off", "false", "no"):
             raise ImportError(f"CBTORRENT_NATIVE={_MODE} but the native core is unavailable: {error}") from error
 
 _enabled = lib is not None
+# Dedicated Zig I/O reactor thread: CBTORRENT_REACTOR=off keeps the old
+# per-connection asyncio reader (useful for A/B measurements and fallback).
+_REACTOR_MODE = os.environ.get("CBTORRENT_REACTOR", "auto").strip().lower() not in (
+    "0", "off", "false", "no")
+_reactors = weakref.WeakKeyDictionary()  # event loop -> _Reactor
 
 
 def active() -> bool:
@@ -588,6 +607,109 @@ class NativeStore:
             lib.cb_store_free(handle)
 
 
+# ----------------------------------------------------------------- reactor
+
+class _Reactor:
+    """Python side of one Zig reactor thread, owned by an asyncio loop.
+
+    The reactor pumps sockets on its own thread. This object registers the
+    single self-pipe fd with the loop and wakes each connection's reader
+    future when its buffered bytes (or EOF/error) are ready.
+    """
+
+    def __init__(self, loop):
+        handle = lib.cb_reactor_new()
+        if not handle:
+            raise OSError("cannot start native I/O reactor")
+        self._h = handle
+        self._loop = loop
+        self._fd = lib.cb_reactor_fd(handle)
+        self._conns = {}
+        self._events = (ReactorEvent * MAX_EVENTS)()
+        self._in_callback = False
+        self._close_pending = False
+        self._closed = False
+        loop.add_reader(self._fd, self._on_readable)
+
+    def add(self, conn):
+        rid = lib.cb_reactor_add(self._h, conn._h, conn._read_want)
+        if rid < 0:
+            raise OSError("cannot register connection with native I/O reactor")
+        conn._reactor_id = rid
+        self._conns[rid] = conn
+
+    def remove(self, conn):
+        rid = conn._reactor_id
+        conn._reactor_id = None
+        if rid is None or self._conns.pop(rid, None) is None:
+            return
+        lib.cb_reactor_del(self._h, conn._h)
+        if not self._conns:
+            self.close()
+
+    def set_want(self, conn, want):
+        if not self._closed:
+            lib.cb_reactor_set_want(self._h, conn._h, want)
+
+    def _on_readable(self):
+        if self._closed:
+            return
+        try:
+            while os.read(self._fd, 4096):
+                pass
+        except (BlockingIOError, InterruptedError):
+            pass
+        except OSError:
+            return
+        self._in_callback = True
+        try:
+            while self._h is not None:
+                n = lib.cb_reactor_poll(self._h, self._events, MAX_EVENTS)
+                if not n:
+                    break
+                for i in range(n):
+                    event = self._events[i]
+                    conn = self._conns.get(event.id)
+                    if conn is not None:
+                        conn._on_reactor_event(event.result)
+                if self._closed:
+                    break
+        finally:
+            self._in_callback = False
+            if self._close_pending:
+                self._close_now()
+
+    def close(self):
+        if self._closed:
+            return
+        if self._in_callback:
+            self._close_pending = True
+            return
+        self._close_now()
+
+    def _close_now(self):
+        if self._closed:
+            return
+        self._closed = True
+        self._close_pending = False
+        try:
+            self._loop.remove_reader(self._fd)
+        except (ValueError, OSError, RuntimeError):
+            pass
+        handle, self._h = self._h, None
+        if handle:
+            lib.cb_reactor_free(handle)
+        _reactors.pop(self._loop, None)
+
+
+def _reactor_for(loop):
+    reactor = _reactors.get(loop)
+    if reactor is None or reactor._closed:
+        reactor = _Reactor(loop)
+        _reactors[loop] = reactor
+    return reactor
+
+
 # -------------------------------------------------------------- connection
 
 class NativeConnection:
@@ -611,6 +733,10 @@ class NativeConnection:
         self._finalized = False
         self._reading = False
         self._writing = False
+        self._reactor = None
+        self._reactor_id = None
+        self._reactor_ok = _REACTOR_MODE and lib is not None
+        self._take_buf = None
         self.write_paused = False
         self._read_waiter = None
         self._read_want = 1  # wake the reader only once this much is buffered
@@ -647,13 +773,30 @@ class NativeConnection:
 
     def _start_reading(self):
         if not self._reading and not self._closing and not self._eof:
+            if self._reactor_ok:
+                reactor = None
+                try:
+                    reactor = _reactor_for(self._loop)
+                    reactor.add(self)
+                except OSError:
+                    self._reactor_ok = False
+                    if reactor is not None and not reactor._conns:
+                        reactor.close()
+                else:
+                    self._reactor = reactor
+                    self._reading = True
+                    return
             self._loop.add_reader(self._fd, self._on_readable)
             self._reading = True
 
     def _stop_reading(self):
         if self._reading:
-            self._loop.remove_reader(self._fd)
+            reactor, self._reactor = self._reactor, None
             self._reading = False
+            if reactor is not None:
+                reactor.remove(self)
+            else:
+                self._loop.remove_reader(self._fd)
 
     def _wake_reader(self):
         waiter = self._read_waiter
@@ -691,6 +834,34 @@ class NativeConnection:
             self._wake_reader()
         elif result & 2:
             self._wake_reader()  # paused while full: let the consumer drain
+
+    def _on_reactor_event(self, result):
+        """The Zig reactor already pumped; act on its accumulated result."""
+        if result < 0:
+            self._abort(error_for(result))
+            return
+        if result >> 2 and self.on_data is not None:
+            try:
+                if self.on_data():
+                    self.served_epoch += 1
+                    if self._read_waiter is not None:
+                        # The head frame changed: wait for the new one instead.
+                        self._read_want = lib.cb_conn_need(self._h)
+                        if self._reactor is not None:
+                            self._reactor.set_want(self, self._read_want)
+            except Exception:
+                # Stop the shortcut; the woken reader hits the same error in
+                # its own task (receive()), where it is reported normally.
+                self.on_data = None
+        if result & 1:
+            self._eof = True
+            self._stop_reading()
+        elif result & 2:
+            self._stop_reading()  # back-pressure until the parser catches up
+        if (result & 1 or result & 2
+                or (self._read_waiter is not None
+                    and lib.cb_conn_buffered(self._h) >= self._read_want)):
+            self._wake_reader()
 
     def _maybe_resume_reading(self):
         if (not self._reading and not self._eof and not self._closing
@@ -761,6 +932,8 @@ class NativeConnection:
         waiter = self._loop.create_future()
         self._read_waiter = waiter
         self._read_want = max(1, want)
+        if self._reactor is not None:
+            self._reactor.set_want(self, self._read_want)
         try:
             await waiter
         finally:
@@ -778,11 +951,17 @@ class NativeConnection:
         """Bytes required before the next frame can be parsed."""
         return lib.cb_conn_need(self._h)
 
+    def _take(self, n: int) -> bytes:
+        buf = self._take_buf
+        if buf is None or len(buf) < n:
+            buf = self._take_buf = _c.create_string_buffer(max(n, 64 * 1024))
+        got = lib.cb_conn_take(self._h, buf, n)
+        return _c.string_at(buf, got)
+
     def take(self, n: int) -> bytes:
         if n <= 0:
             return b""
-        data = _c.string_at(lib.cb_conn_rptr(self._h), n)
-        lib.cb_conn_consume(self._h, n)
+        data = self._take(n)
         if not self._reading:
             self._maybe_resume_reading()
         return data
@@ -796,8 +975,8 @@ class NativeConnection:
 
     def take_frame(self, size: int) -> bytes:
         """Consume one complete frame and return its body (without the length)."""
-        data = _c.string_at(lib.cb_conn_rptr(self._h) + 4, size) if size else b""
-        lib.cb_conn_consume(self._h, 4 + size)
+        lib.cb_conn_consume(self._h, 4)
+        data = self._take(size) if size else b""
         if not self._reading:
             self._maybe_resume_reading()
         return data
@@ -1063,6 +1242,13 @@ class NativeConnection:
     def __del__(self):
         handle = getattr(self, "_h", None)
         if handle and lib is not None:
+            reactor = getattr(self, "_reactor", None)
+            if reactor is not None:
+                self._reactor = None
+                try:
+                    reactor.remove(self)
+                except Exception:
+                    pass
             self._h = None
             if not getattr(self, "_finalized", True):
                 try:

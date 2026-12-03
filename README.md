@@ -146,6 +146,16 @@ reported in summary JSON.
 reports. The pure-Python path still records every block, and FlowNet's dense
 layers now use `math.sumprod`.
 
+On `perf/zig-io-thread`, native TCP connections hand their sockets to one
+dedicated Zig reactor thread (`native/src/reactor.zig`, ABI 9). It waits with
+`epoll` on Linux or `poll` elsewhere, pumps bytes into each connection's receive
+buffer off the asyncio thread (including MSE/PE RC4), and wakes Python through a
+single coalesced self-pipe only when a reader's `read_want` is met or the peer
+reaches EOF/error. `Conn` guards its receive buffer with a mutex, and
+deregistration synchronizes with the reactor before a socket closes or a `Conn`
+is freed. `CBTORRENT_REACTOR=off` keeps the previous per-connection asyncio
+reader.
+
 Downloader CPU outside the data plane is measured with
 `benchmarks/profile_download.py` (`profile` for a cProfile of one download,
 `compare` for a paired A/B of two source trees). Its fixture is swarm-shaped:
