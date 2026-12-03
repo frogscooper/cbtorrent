@@ -25,6 +25,7 @@ from cbtorrent.storage import Storage
 from cbtorrent.wire import BLOCK_SIZE, NativePieceBuffer, Peer, PyPieceBuffer, message
 
 NEEDS_NATIVE = unittest.skipUnless(native.lib is not None, f"native core unavailable: {native.LOAD_ERROR}")
+NEEDS_REACTOR = unittest.skipUnless(native._REACTOR_MODE, "native I/O reactor disabled")
 
 
 def piece_frame(index, offset, block):
@@ -527,6 +528,111 @@ class NativeConnectionTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.001)
         await asyncio.wait_for(drained, 2)
         self.assertFalse(self.conn.write_paused)
+
+
+@NEEDS_NATIVE
+class NativeReactorTests(unittest.IsolatedAsyncioTestCase):
+    """The dedicated Zig I/O reactor thread: wakeups, EOF, and cleanup."""
+
+    async def asyncSetUp(self):
+        self.loop = asyncio.get_running_loop()
+        self.conns = []
+        self.remotes = []
+
+    async def asyncTearDown(self):
+        for conn in self.conns:
+            conn.close()
+            try:
+                await asyncio.wait_for(conn.wait_closed(), 2)
+            except (asyncio.TimeoutError, OSError):
+                pass
+        for sock in self.remotes:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _pair(self):
+        a, b = socket.socketpair()
+        a.setblocking(False)
+        b.setblocking(False)
+        conn = native.NativeConnection(self.loop, a)
+        self.conns.append(conn)
+        self.remotes.append(b)
+        return conn, b
+
+    @NEEDS_REACTOR
+    async def test_wakes_only_when_read_want_is_buffered(self):
+        conn, remote = self._pair()
+        self.assertIsNotNone(conn._reactor)
+        task = asyncio.create_task(conn.readexactly(10))
+        await asyncio.sleep(0)
+        await self.loop.sock_sendall(remote, b"abcd")
+        await asyncio.sleep(0.1)
+        self.assertFalse(task.done())  # below want: no Python wakeup
+        await self.loop.sock_sendall(remote, b"efghij")
+        self.assertEqual(await asyncio.wait_for(task, 2), b"abcdefghij")
+
+    @NEEDS_REACTOR
+    async def test_eof_wakes_a_waiting_reader(self):
+        conn, remote = self._pair()
+        task = asyncio.create_task(conn.read())
+        await asyncio.sleep(0)
+        remote.shutdown(socket.SHUT_WR)
+        self.assertEqual(await asyncio.wait_for(task, 2), b"")
+        self.assertTrue(conn.at_eof())
+
+    @NEEDS_REACTOR
+    async def test_high_water_pauses_then_resumes_reading(self):
+        conn, remote = self._pair()
+        payload = random.Random(17).randbytes(5 * 1024 * 1024)
+        writer = asyncio.create_task(self.loop.sock_sendall(remote, payload))
+        for _ in range(500):
+            await asyncio.sleep(0.01)
+            if not conn._reading:
+                break
+        self.assertFalse(conn._reading)  # reactor hit READ_HIGH_WATER
+        self.assertGreater(conn.buffered, native.READ_LOW_WATER)
+
+        got = bytearray()
+        while len(got) < len(payload):
+            n = conn.buffered
+            if n:
+                got += conn.take(n)
+            else:
+                await asyncio.sleep(0.005)
+        await asyncio.wait_for(writer, 5)
+        self.assertEqual(bytes(got), payload)
+        self.assertTrue(conn._reading)
+
+    @NEEDS_REACTOR
+    async def test_cancellation_and_close_release_reactor_fds(self):
+        before = open_fds()
+        conn, remote = self._pair()
+        self.assertIsNotNone(conn._reactor)
+        task = asyncio.create_task(conn.read())
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        conn.close()
+        await asyncio.wait_for(conn.wait_closed(), 2)
+        remote.close()
+        self.assertIsNone(conn._reactor)
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if before is None or open_fds() <= before:
+                break
+        if before is not None:
+            self.assertLessEqual(open_fds(), before)
+
+    async def test_direct_reader_still_works_when_reactor_disabled(self):
+        from unittest import mock
+        with mock.patch.object(native, "_REACTOR_MODE", False):
+            conn, remote = self._pair()
+        self.assertIsNone(conn._reactor)
+        await self.loop.sock_sendall(remote, b"hello")
+        self.assertEqual(await asyncio.wait_for(conn.readexactly(5), 2), b"hello")
 
 
 @NEEDS_NATIVE

@@ -7,13 +7,14 @@ const conn = @import("conn.zig");
 const rc4 = @import("rc4.zig");
 const create = @import("create.zig");
 const flownet = @import("flownet.zig");
+const reactor = @import("reactor.zig");
 
 const Store = store.Store;
 const Conn = conn.Conn;
 const PieceState = conn.PieceState;
 const Event = conn.Event;
 
-pub const ABI_VERSION: u32 = 10;
+pub const ABI_VERSION: u32 = 11;
 
 export fn cb_abi_version() u32 {
     return ABI_VERSION;
@@ -137,11 +138,11 @@ export fn cb_conn_free(c: *Conn) void {
 }
 
 export fn cb_conn_mark_closed(c: *Conn) void {
-    c.closed = true;
+    c.markClosed();
 }
 
 export fn cb_conn_set_frame_limit(c: *Conn, limit: u32) void {
-    c.frame_limit = limit;
+    c.setFrameLimit(limit);
 }
 
 export fn cb_conn_pump(c: *Conn) i64 {
@@ -154,21 +155,26 @@ export fn cb_conn_buffered(c: *Conn) u64 {
 
 /// Bytes that must be buffered before the next frame can be parsed.
 export fn cb_conn_need(c: *Conn) u64 {
-    const avail = c.buffered();
-    if (avail < 4) return 4;
-    return 4 + @as(u64, std.mem.readInt(u32, c.rbuf[c.rstart..][0..4], .big));
+    return c.need();
 }
 
 export fn cb_conn_frame_len(c: *Conn) i64 {
     return c.frameLen();
 }
 
+/// Legacy pointer access for the single-threaded (no reactor) mode.
 export fn cb_conn_rptr(c: *Conn) [*]u8 {
     return c.rbuf[c.rstart..].ptr;
 }
 
 export fn cb_conn_consume(c: *Conn, n: u64) void {
     c.consume(@intCast(n));
+}
+
+/// Copy up to `n` buffered bytes into `out` and consume them atomically,
+/// safe against a concurrent reactor pump that may grow the buffer.
+export fn cb_conn_take(c: *Conn, out: [*]u8, n: usize) u64 {
+    return c.takeOut(out[0..n]);
 }
 
 /// Copy MSE/PE RC4 states into the connection (null = leave unset).
@@ -395,6 +401,40 @@ export fn cb_flownet_update_hazard(f: *flownet.FlowNet, phi: *const [flownet.PHI
     return f.updateHazard(phi, stalled != 0);
 }
 
+// ---------------------------------------------------------------- reactor
+
+/// Start the I/O reactor thread (epoll on Linux, poll elsewhere).
+export fn cb_reactor_new() ?*reactor.Reactor {
+    return reactor.Reactor.create();
+}
+
+export fn cb_reactor_free(r: *reactor.Reactor) void {
+    r.destroy();
+}
+
+/// Read end of the self-pipe Python registers with its event loop.
+export fn cb_reactor_fd(r: *reactor.Reactor) i32 {
+    return r.wake[0];
+}
+
+export fn cb_reactor_add(r: *reactor.Reactor, c: *Conn, want: u64) i64 {
+    return r.add(c, @intCast(want));
+}
+
+/// Synchronous deregistration: returns only after no pump for `c` is running.
+export fn cb_reactor_del(r: *reactor.Reactor, c: *Conn) void {
+    r.remove(c);
+}
+
+export fn cb_reactor_set_want(r: *reactor.Reactor, c: *Conn, want: u64) void {
+    r.setWant(c, @intCast(want));
+}
+
+/// Drain ready connections into `out`; returns how many were written.
+export fn cb_reactor_poll(r: *reactor.Reactor, out: [*]reactor.Event, max: u32) u32 {
+    return @intCast(r.poll(out[0..max]));
+}
+
 test {
     _ = sha1;
     _ = store;
@@ -402,4 +442,5 @@ test {
     _ = rc4;
     _ = create;
     _ = flownet;
+    _ = reactor;
 }

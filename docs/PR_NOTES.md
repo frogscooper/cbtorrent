@@ -1113,3 +1113,29 @@ in `tests/test_native.py`.
 **Try yourself:** Run `test_native_flownet_matches_python_numerically` in
 `tests/test_native.py` and increase the loop from 50 to 500 steps to confirm
 numerical drift stays below `1e-10`.
+
+## [#48 — Dedicated Zig I/O reactor thread](https://github.com/frogscooper/cbtorrent/pull/48)
+
+**What changed:** Native TCP connections now register their socket with one
+dedicated Zig I/O reactor thread (`native/src/reactor.zig`, ABI 11) that pumps
+incoming bytes (including MSE/PE RC4 decryption) off Python's single-threaded
+`asyncio` loop and wakes Python via a coalesced self-pipe only when `read_want`
+bytes are buffered, high-water is reached, or EOF/error occurs.
+
+**How it works:** The reactor thread runs `epoll` on Linux (`poll` on other
+POSIX systems) and calls `Conn.pump()` under a per-connection receive-buffer
+mutex. Python registers a single pipe fd per event loop, reaps ready connection
+IDs in batches via `cb_reactor_poll`, and wakes their reader futures. Setting
+`CBTORRENT_REACTOR=off` falls back to the direct per-fd asyncio reader.
+
+**Rule:** Deregistration (`remove`) is a synchronous barrier (`in_flight` +
+condition variable) before closing a socket or freeing `Conn`, preventing
+use-after-free or stale-fd races.
+
+**Read first:** `native/src/reactor.zig`, `Conn.need()` / `Conn.pump()` in
+`native/src/conn.zig`, and `_Reactor` in `cbtorrent/native.py`. Tests live in
+`NativeReactorTests` in `tests/test_native.py`.
+
+**Try yourself:** Run `CBTORRENT_REACTOR=off CBTORRENT_NATIVE=require python3
+-m unittest tests.test_native.NativeReactorTests -v` to verify the direct
+per-fd fallback stays green.
