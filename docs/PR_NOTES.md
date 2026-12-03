@@ -1086,3 +1086,30 @@ then `_download_stream_native()` in `cbtorrent/wire.py`. Tests are in
 
 **Try yourself:** Run the throughput suite and compare `highspeed-wan` before
 and after; wasted payload should stay zero.
+
+## [#46 — Zig SIMD `OnlineFlowNet`](https://github.com/frogscooper/cbtorrent/pull/46)
+
+**What changed:** `OnlineFlowNet` (the 12→16→17 residual MLP, Sherman-Morrison
+RLS last layer, Huber-clipped Adam encoder update, and window/hazard heads) now
+runs in Zig with `@Vector(4, f64)` SIMD when the native core is active, speeding
+up `update_rate` by ~41× (159 ms → 3.9 ms per 1,000 updates) and
+`predict_rate_residual` by ~3.5× while matching pure Python to `1e-10`.
+
+**How it works:** `OnlineFlowNet.__init__` still generates the deterministic
+initial `w1` weights from Python's `random.Random(seed)` once and passes the 192
+floats to `cb_flownet_new` in `native/src/flownet.zig`. `NativeFlowNet` in
+`cbtorrent/native.py` keeps pre-allocated `ctypes` scratch arrays so inference
+and online updates avoid per-call allocations. ABI 10 exports the `cb_flownet_*`
+functions.
+
+**Rule:** Pure Python remains the fallback when `CBTORRENT_NATIVE=off` or for
+non-default layer widths, and diagnostic counters (`updates`, `window_updates`,
+`hazard_updates`, `ema_abs_error`) stay identical on both paths.
+
+**Read first:** `native/src/flownet.zig`, `NativeFlowNet` in
+`cbtorrent/native.py`, and `OnlineFlowNet` in `cbtorrent/neural.py`. Tests live
+in `tests/test_native.py`.
+
+**Try yourself:** Run `test_native_flownet_matches_python_numerically` in
+`tests/test_native.py` and increase the loop from 50 to 500 steps to confirm
+numerical drift stays below `1e-10`.

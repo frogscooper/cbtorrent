@@ -323,6 +323,46 @@ class NativeConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats.unchoke_events, 1)
         self.assertEqual(stats.blocks_seen, 3)
 
+    def test_native_flownet_matches_python_numerically(self):
+        from cbtorrent.neural import OnlineFlowNet
+        net_zig = OnlineFlowNet(seed=2026)
+        self.assertIsNotNone(net_zig._native)
+        with native.disabled():
+            net_py = OnlineFlowNet(seed=2026)
+        self.assertIsNone(net_py._native)
+
+        rng = random.Random(42)
+        for step in range(50):
+            x = [rng.uniform(-1.5, 1.5) for _ in range(12)]
+            df_z, phi_z = net_zig.predict_rate_fast(x)
+            df_p, phi_p = net_py.predict_rate_fast(x)
+            self.assertAlmostEqual(df_z, df_p, places=10)
+            for a, b in zip(phi_z, phi_p):
+                self.assertAlmostEqual(a, b, places=10)
+
+            dr_z, sig_z, _ = net_zig.predict_rate_residual(x)
+            dr_p, sig_p, _ = net_py.predict_rate_residual(x)
+            self.assertAlmostEqual(dr_z, dr_p, places=10)
+            self.assertAlmostEqual(sig_z, sig_p, places=10)
+
+            self.assertAlmostEqual(net_zig.predict_window_multiplier(phi_z),
+                                   net_py.predict_window_multiplier(phi_p), places=10)
+            self.assertAlmostEqual(net_zig.predict_hazard(phi_z),
+                                   net_py.predict_hazard(phi_p), places=10)
+
+            target = rng.uniform(-1.2, 1.2)
+            self.assertAlmostEqual(net_zig.update_rate(x, target),
+                                   net_py.update_rate(x, target), places=10)
+            qi, util, rg = rng.uniform(0.0, 1.0), rng.uniform(0.0, 1.0), rng.uniform(-0.2, 0.3)
+            net_zig.update_window(phi_z, qi, util, rg)
+            net_py.update_window(phi_p, qi, util, rg)
+            stalled = (step % 7 == 0)
+            self.assertAlmostEqual(net_zig.update_hazard(phi_z, stalled),
+                                   net_py.update_hazard(phi_p, stalled), places=10)
+        self.assertEqual(net_zig.updates, net_py.updates)
+        self.assertEqual(net_zig.hazard_updates, net_py.hazard_updates)
+        self.assertAlmostEqual(net_zig.ema_abs_error, net_py.ema_abs_error, places=10)
+
     async def test_drain_updates_piece_last_progress_even_when_not_raced(self):
         buf = NativePieceBuffer(2 * BLOCK_SIZE)
         buf.last_progress = 1.0

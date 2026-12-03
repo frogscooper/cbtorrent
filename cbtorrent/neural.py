@@ -24,6 +24,8 @@ import math
 import random
 from time import perf_counter
 
+from . import native
+
 BLOCK_SIZE = 16 * 1024
 FEATURE_DIM = 12
 HIDDEN_DIM = 16
@@ -108,9 +110,16 @@ class OnlineFlowNet:
         self.window_updates = 0
         self.hazard_updates = 0
         self.ema_abs_error = 0.0
+        self._native = None
+        if native.active() and input_dim == FEATURE_DIM and hidden_dim == HIDDEN_DIM:
+            w1_flat = [v for row in self.w1 for v in row]
+            self._native = native.NativeFlowNet(
+                w1_flat, prior_lambda, noise_var, forgetting, lr, weight_decay)
 
     def encode(self, x: list[float]) -> tuple[list[float], list[float]]:
         """Forward through hidden layer; returns (phi, h)."""
+        if self._native is not None:
+            return self._native.encode(x)
         h = [0.0] * self.hidden_dim
         for j in range(self.hidden_dim):
             h[j] = math.tanh(self.b1[j] + _dot(self.w1[j], x))
@@ -119,11 +128,15 @@ class OnlineFlowNet:
 
     def predict_rate_fast(self, x: list[float]) -> tuple[float, list[float]]:
         """Return (delta_log_rate, phi) without computing the covariance quadratic form."""
+        if self._native is not None:
+            return self._native.predict_rate_fast(x)
         phi, _ = self.encode(x)
         return _clamp(_dot(self.w_rate, phi), -1.5, 1.5), phi
 
     def predict_rate_residual(self, x: list[float]) -> tuple[float, float, list[float]]:
         """Return (delta_log_rate, epistemic_sigma, phi)."""
+        if self._native is not None:
+            return self._native.predict_rate_residual(x)
         delta, phi = self.predict_rate_fast(x)
 
         # Quadratic form phi^T P phi for epistemic uncertainty.
@@ -136,15 +149,23 @@ class OnlineFlowNet:
 
     def predict_window_multiplier(self, phi: list[float]) -> float:
         """Return multiplicative headroom over pure BDP."""
+        if self._native is not None:
+            return self._native.predict_window_multiplier(phi)
         return math.exp(_clamp(self.base_eta + _dot(self.w_win, phi), 0.15, 1.6))
 
     def predict_hazard(self, phi: list[float]) -> float:
         """Return predicted stall/choke/timeout hazard probability in (0, 1)."""
+        if self._native is not None:
+            return self._native.predict_hazard(phi)
         logit = _clamp(self.hazard_bias + _dot(self.w_hazard, phi), -6.0, 6.0)
         return 1.0 / (1.0 + math.exp(-logit))
 
     def update_hazard(self, phi: list[float], stalled: bool) -> float:
         """Online L2-regularized logistic SGD update for stall/choke hazard."""
+        if self._native is not None:
+            p = self._native.update_hazard(phi, stalled)
+            self.hazard_updates += 1
+            return p
         p = self.predict_hazard(phi)
         y = 1.0 if stalled else 0.0
         # Upweight rare stall positives slightly so hazard reacts promptly.
@@ -157,6 +178,11 @@ class OnlineFlowNet:
 
     def update_rate(self, x: list[float], residual_target: float) -> float:
         """Online Bayesian RLS update on rate head + Huber-Adam update on encoder."""
+        if self._native is not None:
+            abs_err = self._native.update_rate(x, residual_target)
+            self.updates += 1
+            self.ema_abs_error = abs_err if self.updates == 1 else 0.85 * self.ema_abs_error + 0.15 * abs_err
+            return abs_err
         target = _clamp(residual_target, -2.5, 2.5)
         phi, h = self.encode(x)
         pred = 0.0
@@ -232,6 +258,10 @@ class OnlineFlowNet:
     def update_window(self, phi: list[float], queue_inflation: float,
                       utilization: float, rate_gain: float):
         """Online Kleinrock-power gradient for pipeline headroom."""
+        if self._native is not None:
+            if self._native.update_window(phi, queue_inflation, utilization, rate_gain):
+                self.window_updates += 1
+            return
         signal = 0.0
         if queue_inflation > 0.45 and rate_gain <= 0.02:
             # Queuing delay grew without throughput gain: drain bufferbloat.
