@@ -399,7 +399,7 @@ class PeerTelemetry:
             if span >= 0.002:
                 self._last_rate_update = now
                 window_bytes = self.arrivals_bytes - b0
-                raw = min(200 * 1024 * 1024, window_bytes / span)
+                raw = min(2000 * 1024 * 1024, window_bytes / span)
                 if self.drain_rate is None:
                     self.drain_rate = raw
                 else:
@@ -412,26 +412,41 @@ class PeerTelemetry:
                     self.short_rate = math.exp(0.55 * math.log(self.short_rate) + 0.45 * math.log(raw))
 
     def record_batch(self, stats, now: float):
-        """Absorb one Zig drain aggregate: per-block work already happened there.
+        """Absorb one Zig drain aggregate directly from LinkStats.
 
-        The arrival window sees one entry per batch (total bytes at `now`), so
-        the drain-rate EWMAs keep their formulas with coarser samples. RTT uses
-        the batch's minimum sample; the request-table fields are exact.
+        Zig's LinkState already updates the rolling arrival window, RTT EWMAs,
+        drain/short rate EWMAs, and jitter per block, so Python copies those
+        exact estimators in O(1) instead of recomputing log/exp per drain.
         """
         blocks = int(stats.blocks)
         if blocks:
-            rtt = float(stats.rtt_min)
-            self.record_block(int(stats.bytes), rtt if math.isfinite(rtt) else None,
-                              int(stats.pending), now, blocks=blocks)
-            last = float(stats.rtt_last)
-            if math.isfinite(last) and last != rtt:
-                self._record_rtt(last)
+            self.blocks_seen += blocks
+            self.stream_bytes += int(stats.bytes)
+            self.last_inflight = int(stats.pending)
+            self.last_active_at = now
+            min_rtt = float(stats.min_rtt)
+            if math.isfinite(min_rtt) and min_rtt > 0.0:
+                self.min_rtt = min_rtt
+            ewma_rtt = float(stats.ewma_rtt)
+            if math.isfinite(ewma_rtt) and ewma_rtt > 0.0:
+                self.ewma_rtt = ewma_rtt
+            drain_rate = float(stats.drain_rate)
+            if math.isfinite(drain_rate) and drain_rate > 0.0:
+                self.drain_rate = drain_rate
+            short_rate = float(stats.short_rate)
+            if math.isfinite(short_rate) and short_rate > 0.0:
+                self.short_rate = short_rate
+            jitter = float(stats.jitter)
+            if math.isfinite(jitter) and jitter >= 0.0:
+                self.jitter = jitter
         self.pending_depth = int(stats.pending)
         self.snubbed = int(stats.snubbed)
         self.oldest_pending = max(0.0, float(stats.oldest_ms)) / 1000.0
         self.choke_events = int(stats.choke_events)
         if int(stats.max_pending) > self.max_pending:
             self.max_pending = int(stats.max_pending)
+        if self.snubbed > 0:
+            self.cached_window = None
 
     def record_verified(self, size: int, seconds: float, now: float) -> float:
         rate = max(1.0, size / max(seconds, 1e-5))
@@ -460,7 +475,8 @@ class PeerTelemetry:
                 alpha = 0.45
                 self.verified_rate = math.exp((1.0 - alpha) * math.log(self.verified_rate) + alpha * math.log(rate))
         self.verified_samples += 1
-        self.cached_window = None
+        if self.verified_samples <= 2 or self.change_dir != 0:
+            self.cached_window = None
         return rate
 
     def record_abandon(self, delivered_bytes: int, elapsed: float, now: float, *, stalled: bool = False):
@@ -1065,7 +1081,7 @@ class NeuralPolicy:
         if st is None:
             return self.initial_window
         cap = max(1, min(st.remote_reqq, 256)) if st.remote_reqq is not None else self.max_window
-        if st.cached_window is not None and st.blocks_seen - st.cached_window_blocks < 8:
+        if st.cached_window is not None and st.blocks_seen - st.cached_window_blocks < max(16, st.cached_window):
             return min(cap, st.cached_window)
         pred = self.predict_peer_fast(peer)
         if pred is None:
@@ -1076,7 +1092,11 @@ class NeuralPolicy:
             # Before first RTT sample arrives, stay conservative to avoid hoarding.
             win = max(1, min(cap, self.initial_window))
         else:
-            bdp = rate * min_rtt / BLOCK_SIZE
+            # Include a 4 ms scheduling/batching floor for healthy peers so fast
+            # low-RTT links (LAN/loopback/NVMe) keep enough blocks in flight to
+            # amortize syscalls without hoarding on slow or snubbed peers.
+            eff_rtt = max(min_rtt, 0.004) if st.snubbed == 0 else min_rtt
+            bdp = rate * eff_rtt / BLOCK_SIZE
             mult = self.net.predict_window_multiplier(phi) * self.congestion_scale
             win = max(1 if cap == 1 else 2, min(cap, math.ceil(bdp * mult) + 1))
         st.last_window = win
@@ -1234,6 +1254,9 @@ class NeuralPolicy:
         self._last_context_unexplored = context.unexplored_count
         self._last_max_connections = context.max_connections
         self._last_remaining_bytes = self._remaining_bytes(context)
+        if (context.unclaimed_count > max(4, 2 * context.concurrency)
+                and not idle and context.unexplored_count == 0):
+            return True
         now = context.now if context.now > 0 else self.clock()
 
         pred = self.predict_peer_fast(peer, now, context)

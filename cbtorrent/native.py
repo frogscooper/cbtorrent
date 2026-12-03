@@ -27,11 +27,11 @@ import sys
 import threading
 from pathlib import Path
 
-ABI_VERSION = 7
+ABI_VERSION = 8
 BLOCK = 16 * 1024
 READ_LOW_WATER = 1024 * 1024
-WRITE_HIGH_WATER = 256 * 1024
-WRITE_LOW_WATER = 64 * 1024
+WRITE_HIGH_WATER = 1024 * 1024
+WRITE_LOW_WATER = 256 * 1024
 MAX_EVENTS = 256
 DEFAULT_FRAME_LIMIT = 1 << 20
 MAX_OPEN_FILES = 64
@@ -56,7 +56,7 @@ class PieceState(_c.Structure):
     """Mirror of conn.zig PieceState; one per piece buffer, owned by Python."""
     _fields_ = [
         ("data", _vp), ("recv_bits", _vp), ("inflight_bits", _vp),
-        ("received_bytes", _u64), ("size", _u32), ("nblocks", _u32),
+        ("received_bytes", _u64), ("last_progress", _f64), ("size", _u32), ("nblocks", _u32),
         ("recv_count", _u32), ("inflight_count", _u32), ("raced", _u32), ("_pad", _u32),
     ]
 
@@ -147,6 +147,7 @@ _SIGNATURES = {
     "cb_conn_drain": (_i64, [_vp, _u32, _vp, _u32, _f64, _c.POINTER(LinkStats), _i32]),
     "cb_conn_link_start": (None, [_vp]),
     "cb_link_stats_size": (_u32, []),
+    "cb_piece_state_size": (_u32, []),
     "cb_piece_accept": (_i32, [_vp, _u32, _vp, _u32]),
 }
 
@@ -184,6 +185,9 @@ def _load():
         if lib.cb_link_stats_size() != _c.sizeof(LinkStats):
             raise OSError(f"{path} has LinkStats size {lib.cb_link_stats_size()}, "
                           f"expected {_c.sizeof(LinkStats)}; rebuild it")
+        if lib.cb_piece_state_size() != _c.sizeof(PieceState):
+            raise OSError(f"{path} has PieceState size {lib.cb_piece_state_size()}, "
+                          f"expected {_c.sizeof(PieceState)}; rebuild it")
         return lib, path
     raise OSError("libcbcore not found (tried " + ", ".join(tried) + ")")
 

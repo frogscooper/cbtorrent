@@ -147,7 +147,8 @@ class Storage:
 
     def _hash_pool(self):
         if self._hash_executor is None:
-            self._hash_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="cbtorrent-sha1")
+            workers = min(4, max(2, os.cpu_count() or 2))
+            self._hash_executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="cbtorrent-sha1")
         return self._hash_executor
 
     def _verify_hash(self, index, data):

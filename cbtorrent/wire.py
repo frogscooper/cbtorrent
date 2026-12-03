@@ -337,7 +337,7 @@ class NativePieceBuffer:
     connection has it registered in its hand.
     """
     __slots__ = ("data", "blocks", "received", "in_flight", "owners", "invalid",
-                 "last_progress", "state", "state_address", "_rbits", "_fbits", "_pins")
+                 "state", "state_address", "_rbits", "_fbits", "_pins")
 
     def __init__(self, size):
         self.data = bytearray(size)
@@ -350,12 +350,32 @@ class NativePieceBuffer:
         state = self.state = native.PieceState()
         state.data, state.recv_bits, state.inflight_bits = (ctypes.addressof(p) for p in pins)
         state.size, state.nblocks = size, nblocks
+        state.last_progress = perf_counter()
         self.state_address = ctypes.addressof(state)
         self.received = _BlockSet(self._rbits, state, "recv_count", nblocks)
         self.in_flight = _BlockSet(self._fbits, state, "inflight_count", nblocks)
         self.owners = set()
         self.invalid = False
-        self.last_progress = perf_counter()
+
+    def reset(self):
+        self._rbits[:] = bytes(len(self._rbits))
+        self._fbits[:] = bytes(len(self._fbits))
+        state = self.state
+        state.received_bytes = 0
+        state.recv_count = 0
+        state.inflight_count = 0
+        state.raced = 0
+        state.last_progress = perf_counter()
+        self.owners.clear()
+        self.invalid = False
+
+    @property
+    def last_progress(self):
+        return self.state.last_progress
+
+    @last_progress.setter
+    def last_progress(self, value):
+        self.state.last_progress = float(value)
 
     @property
     def raced(self):
@@ -392,9 +412,41 @@ class NativePieceBuffer:
         return True
 
 
+_NATIVE_POOL: dict[int, list[NativePieceBuffer]] = {}
+_NATIVE_POOL_BYTES = 0
+_NATIVE_POOL_MAX_BYTES = 32 * 1024 * 1024
+_NATIVE_POOL_MAX_PER_SIZE = 16
+
+
 def PieceBuffer(size):
     """A piece assembly: native-capable when the Zig core is active."""
-    return NativePieceBuffer(size) if native.active() else PyPieceBuffer(size)
+    global _NATIVE_POOL_BYTES
+    if not native.active():
+        return PyPieceBuffer(size)
+    bucket = _NATIVE_POOL.get(size)
+    if bucket:
+        buf = bucket.pop()
+        _NATIVE_POOL_BYTES -= size
+        buf.reset()
+        return buf
+    return NativePieceBuffer(size)
+
+
+def recycle_piece_buffer(buf) -> None:
+    """Return an unreferenced NativePieceBuffer to the bounded free list."""
+    global _NATIVE_POOL_BYTES
+    if not isinstance(buf, NativePieceBuffer) or buf.owners:
+        return
+    size = buf.state.size
+    if size <= 0 or size > 4 * 1024 * 1024:
+        return
+    if _NATIVE_POOL_BYTES + size > _NATIVE_POOL_MAX_BYTES:
+        return
+    bucket = _NATIVE_POOL.setdefault(size, [])
+    if len(bucket) >= _NATIVE_POOL_MAX_PER_SIZE:
+        return
+    bucket.append(buf)
+    _NATIVE_POOL_BYTES += size
 
 
 _PIECE_HEADER = struct.Struct("!IBII")
@@ -1434,7 +1486,7 @@ class Peer:
                         break
                     if callable(max_pieces):
                         now_cap = perf_counter()
-                        if cached_cap is None or now_cap - cap_checked_at >= 0.5:
+                        if cached_cap is None or now_cap - cap_checked_at >= 0.15:
                             cached_cap = max_pieces()
                             cap_checked_at = now_cap
                         piece_cap = cached_cap
@@ -1475,7 +1527,7 @@ class Peer:
                 if not hand:
                     return
 
-                drain_budget = max(1, limit // 2)
+                drain_budget = max(32, limit)
                 consumed = 0
                 while True:
                     events, status, nbytes, stats = nc.drain_pieces(
@@ -1501,12 +1553,10 @@ class Peer:
                                 continue
                             buffer = entry[1]
                             if (flags & native.EV_ACCEPTED) and buffer.raced and on_data is not None:
-                                buffer.last_progress = perf_counter()
                                 on_data(piece, offset)
                             if flags & native.EV_COMPLETE:
                                 hand.remove(entry)
                                 hand_by_index.pop(piece, None)
-                                cached_cap = None
                                 cbytes, ccount = nc.cancel_piece(piece)
                                 nc.slot_remove(entry[2])
                                 if ccount:

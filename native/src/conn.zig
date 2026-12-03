@@ -23,8 +23,8 @@ const alloc = std.heap.c_allocator;
 
 pub const BLOCK: u32 = 16 * 1024;
 pub const MAX_SLOTS = 32;
-const MIN_RBUF: usize = 256 * 1024;
-const RECV_CHUNK: usize = 256 * 1024;
+const MIN_RBUF: usize = 512 * 1024;
+const RECV_CHUNK: usize = 512 * 1024;
 /// Stop reading (and let TCP push back) once this much is unparsed.
 pub const READ_HIGH_WATER: usize = 4 * 1024 * 1024;
 /// Hard bound on queued outbound bytes before writes fail with ENOBUFS.
@@ -72,6 +72,7 @@ pub const PieceState = extern struct {
     recv_bits: [*]u8,
     inflight_bits: [*]u8,
     received_bytes: u64,
+    last_progress: f64,
     size: u32,
     nblocks: u32,
     recv_count: u32,
@@ -250,7 +251,7 @@ const LinkState = struct {
             if (span >= 0.002) {
                 self.last_rate_update = now;
                 const window_bytes = self.arrivals_bytes - @as(u64, b0);
-                const raw = @min(200.0 * 1024 * 1024, @as(f64, @floatFromInt(window_bytes)) / span);
+                const raw = @min(2000.0 * 1024 * 1024, @as(f64, @floatFromInt(window_bytes)) / span);
                 if (std.math.isNan(self.drain_rate)) {
                     self.drain_rate = raw;
                 } else {
@@ -803,6 +804,7 @@ pub const Conn = struct {
         var n: u32 = 0;
         var parsed: u32 = 0;
         var consumed: usize = 0;
+        var any_complete = false;
         const budget = @min(max_frames, max_events);
         var status: i64 = DRAIN_BUDGET;
         while (parsed < budget) : (parsed += 1) {
@@ -847,6 +849,7 @@ pub const Conn = struct {
                 if (@as(u64, offset) + blen > st.size or offset % BLOCK != 0) return E_UNSOLICITED;
                 if (st.accept(offset, head[13..frame_len])) {
                     flags |= EV_ACCEPTED;
+                    if (std.math.isFinite(now) and now > 0.0) st.last_progress = now;
                     const rtt: ?f64 = if (std.math.isFinite(p.sent))
                         @max(1e-5, now - p.sent) else null;
                     self.link.recordBlock(blen, rtt, inflight, now);
@@ -858,13 +861,14 @@ pub const Conn = struct {
                             self.link.batch_rtt_min = r;
                         self.link.batch_rtt_last = r;
                     }
+                    if (st.received_bytes == st.size) {
+                        flags |= EV_COMPLETE;
+                        complete = true;
+                        any_complete = true;
+                    }
                 } else if (raced_piece) {
                     flags |= EV_RACED;
                     self.link.batch_raced += @as(u64, blen);
-                }
-                if (st.received_bytes == st.size) {
-                    flags |= EV_COMPLETE;
-                    complete = true;
                 }
             } else {
                 flags |= EV_NO_ENTRY;
@@ -877,11 +881,9 @@ pub const Conn = struct {
             }
             self.consume(frame_len);
             consumed += frame_len;
-            if (complete) {
-                status = DRAIN_COMPLETE;
-                break;
-            }
+            if (n == max_events) break;
         }
+        if (any_complete and status != DRAIN_NON_PIECE) status = DRAIN_COMPLETE;
         var oldest: f64 = 0;
         var snubbed: u32 = 0;
         const threshold: f64 = if (std.math.isNan(self.link.ewma_rtt))
@@ -911,7 +913,7 @@ fn testPiece(size: u32, data: []u8, rb: []u8, fb: []u8) PieceState {
     @memset(rb, 0);
     @memset(fb, 0);
     const nb = (size + BLOCK - 1) / BLOCK;
-    return .{ .data = data.ptr, .recv_bits = rb.ptr, .inflight_bits = fb.ptr, .received_bytes = 0, .size = size, .nblocks = nb, .recv_count = 0, .inflight_count = 0, .raced = 0, ._pad = 0 };
+    return .{ .data = data.ptr, .recv_bits = rb.ptr, .inflight_bits = fb.ptr, .received_bytes = 0, .last_progress = 0, .size = size, .nblocks = nb, .recv_count = 0, .inflight_count = 0, .raced = 0, ._pad = 0 };
 }
 
 test "refill, drain, complete over a socketpair" {

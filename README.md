@@ -131,9 +131,12 @@ request, and choke/unchoke transitions. `drain` folds every accepted block into
 one `LinkStats` struct and, in summary mode, emits events only for piece
 completion or raced pieces, so Python updates FlowNet once per drain batch
 instead of once per block; the hazard feature now includes the measured snub
-fraction. This is a measurement change: the native arrival window holds one entry
-per drain batch (total bytes at the batch timestamp), not one per block, so its
-drain-rate EWMAs are smoother and not directly comparable with older native
+fraction. `PeerTelemetry.record_batch` copies Zig's per-block RTT, rate, and
+jitter estimators directly in O(1), and `PieceState.last_progress` is updated in
+Zig on every accepted block (ABI 8). The `benchmark` CLI also includes a
+`--suite throughput` suite (unlimited-rate 64 KiB, 256 KiB, and 1 MiB scenarios
+plus a 12 ms propagation-delay WAN scenario) with `median_throughput_mib_s`
+reported in summary JSON.
 reports. The pure-Python path still records every block, and FlowNet's dense
 layers now use `math.sumprod`.
 

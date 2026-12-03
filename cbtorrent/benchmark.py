@@ -30,8 +30,8 @@ class UnreliableSource:
 
 def scenarios_for(suite, size):
     kib = 1024
-    def case(rates, delay=0.002, changes=(), corrupt=None, piece_length=32768, concurrency=2):
-        return dict(peers=[dict(rate=r * kib, latency=delay, corrupt=i == corrupt)
+    def case(rates, delay=0.002, changes=(), corrupt=None, piece_length=32768, concurrency=2, prop_delay=0.0):
+        return dict(peers=[dict(rate=r * kib, latency=delay, delay=prop_delay, corrupt=i == corrupt)
                            for i, r in enumerate(rates)],
                     changes=list(changes), size=size, piece_length=piece_length, concurrency=concurrency)
     def change(after, peer, rate):
@@ -105,6 +105,13 @@ def scenarios_for(suite, size):
             "three-slots": case([256, 896, 1280, 1728, 384], concurrency=3),
             "serial-slow-peer": case([384, 1792, 896], piece_length=65536, concurrency=1),
         }
+    if suite == "throughput":
+        return {
+            "unlimited-64k": case([0, 0, 0, 0], delay=0.0, piece_length=65536, concurrency=4),
+            "unlimited-256k": case([0, 0, 0, 0], delay=0.0, piece_length=262144, concurrency=4),
+            "unlimited-1m": case([0, 0, 0, 0], delay=0.0, piece_length=1048576, concurrency=4),
+            "highspeed-wan": case([0, 0, 0, 0], delay=0.0, prop_delay=0.012, piece_length=262144, concurrency=4),
+        }
     raise ValueError("unknown benchmark suite")
 
 
@@ -157,8 +164,8 @@ def paired_comparisons(rows, names, *, baseline="flownet", bootstrap_seed=90210)
 
 async def run_benchmark(*, trials=3, size=1024 * 1024, seed=2026, progress=None,
                         suite="baseline", policies=("flownet",)):
-    if not 1 <= trials <= 100 or not 16384 <= size <= 64 * 1024 * 1024:
-        raise ValueError("benchmark requires 1..100 trials and 16 KiB..64 MiB")
+    if not 1 <= trials <= 100 or not 16384 <= size <= 256 * 1024 * 1024:
+        raise ValueError("benchmark requires 1..100 trials and 16 KiB..256 MiB")
     if not policies or len(set(policies)) != len(policies) or any(p not in POLICIES for p in policies):
         raise ValueError("unknown or duplicate benchmark policy")
     rng = random.Random(seed)
@@ -188,7 +195,8 @@ async def run_benchmark(*, trials=3, size=1024 * 1024, seed=2026, progress=None,
                             for index in order:
                                 spec = config["peers"][index]
                                 server = SeedServer(torrent, UnreliableSource(source) if spec["corrupt"] else source,
-                                                    rate=spec["rate"], latency=spec["latency"])
+                                                    rate=spec["rate"], latency=spec["latency"],
+                                                    delay=spec.get("delay", 0.0))
                                 port = await server.start()
                                 servers.append(server)
                                 peers.append(("127.0.0.1", port))
@@ -230,6 +238,11 @@ async def run_benchmark(*, trials=3, size=1024 * 1024, seed=2026, progress=None,
                 item[f"median_{key}"] = statistics.median(values) if values else None
                 item[f"stdev_{key}"] = statistics.stdev(values) if len(values) > 1 else None
                 item[f"max_{key}"] = max(values) if values else None
+            med_time = item["median_completion_seconds"]
+            item["median_throughput_mib_s"] = (
+                (scenarios[scenario]["size"] / (1024 * 1024)) / med_time
+                if med_time and med_time > 0 else None
+            )
             summary.append(item)
     return dict(
         schema_version=4, suite=suite, seed=seed, trials=trials, size_bytes=size,

@@ -323,6 +323,49 @@ class NativeConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats.unchoke_events, 1)
         self.assertEqual(stats.blocks_seen, 3)
 
+    async def test_drain_updates_piece_last_progress_even_when_not_raced(self):
+        buf = NativePieceBuffer(2 * BLOCK_SIZE)
+        buf.last_progress = 1.0
+        self.assertFalse(buf.raced)
+        slot = self.conn.slot_add(0, buf, False)
+        self.conn.refill(4, False, 5.0, True)
+        self.conn.kick()
+        await self._requests(2)
+        await self.loop.sock_sendall(self.remote, piece_frame(0, 0, b"a" * BLOCK_SIZE))
+        while self.conn.buffered < 4 + 9 + BLOCK_SIZE:
+            await asyncio.sleep(0.005)
+        events, status, _nbytes, stats = self.conn.drain_pieces(8, 12.5)
+        self.assertEqual(stats.blocks, 1)
+        self.assertEqual(len(events), 0)
+        self.assertAlmostEqual(buf.last_progress, 12.5, places=6)
+        self.conn.slot_remove(slot)
+
+    async def test_fast_low_rtt_peer_scales_pipeline_window_while_slow_stays_tight(self):
+        from cbtorrent.neural import FlowNetPolicy
+        policy = FlowNetPolicy()
+        fast_peer = ("127.0.0.1", 6881)
+        slow_peer = ("127.0.0.1", 6882)
+        st_fast = policy._state(fast_peer)
+        st_fast.min_rtt = 0.0005
+        st_fast.ewma_rtt = 0.0005
+        st_fast.drain_rate = 80 * 1024 * 1024
+        st_fast.verified_rate = 80 * 1024 * 1024
+        st_fast.verified_samples = 4
+        st_fast.blocks_seen = 64
+        st_slow = policy._state(slow_peer)
+        st_slow.min_rtt = 0.002
+        st_slow.ewma_rtt = 0.002
+        st_slow.drain_rate = 512 * 1024
+        st_slow.verified_rate = 512 * 1024
+        st_slow.verified_samples = 4
+        st_slow.blocks_seen = 64
+        self.assertGreaterEqual(policy.pipeline_for(fast_peer), 16)
+        self.assertLessEqual(policy.pipeline_for(slow_peer), 6)
+        # Snubbed fast peer drops back to bare min_rtt immediately.
+        st_fast.snubbed = 2
+        st_fast.cached_window = None
+        self.assertLess(policy.pipeline_for(fast_peer), 16)
+
     async def test_unsolicited_block_is_a_protocol_error(self):
         done = {}
         task = self._stream([0], done)

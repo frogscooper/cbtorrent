@@ -12,7 +12,7 @@ const Conn = conn.Conn;
 const PieceState = conn.PieceState;
 const Event = conn.Event;
 
-pub const ABI_VERSION: u32 = 7;
+pub const ABI_VERSION: u32 = 8;
 
 export fn cb_abi_version() u32 {
     return ABI_VERSION;
@@ -287,6 +287,11 @@ export fn cb_conn_link_start(c: *Conn) void {
 /// sizeof(conn.LinkStats) so Python can check its ctypes mirror at load time.
 export fn cb_link_stats_size() u32 {
     return @sizeOf(conn.LinkStats);
+}
+
+/// sizeof(conn.PieceState) so Python can check its ctypes mirror at load time.
+export fn cb_piece_state_size() u32 {
+    return @sizeOf(conn.PieceState);
 }
 
 export fn cb_piece_accept(st: *PieceState, offset: u32, data: [*]const u8, len: u32) i32 {

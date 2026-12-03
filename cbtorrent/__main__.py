@@ -206,7 +206,7 @@ def build_parser():
     bench.add_argument("--trials", type=int, default=3)
     bench.add_argument("--size-mib", type=float, default=1)
     bench.add_argument("--seed", type=int, default=2026)
-    bench.add_argument("--suite", choices=("baseline", "development", "validation",
+    bench.add_argument("--suite", choices=("baseline", "development", "validation", "throughput",
                                          "recovery-development", "recovery-validation", "time-validation"), default="baseline")
     bench.add_argument("--policies", default="flownet")
     bench.add_argument("--report", type=Path)
