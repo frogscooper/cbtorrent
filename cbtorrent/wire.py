@@ -1450,139 +1450,150 @@ class Peer:
                 self.sent_bytes += nbytes
 
         try:
+            need_claim = True
+            piece_cap = max_pieces if not callable(max_pieces) else 1
             while True:
-                for e in tuple(hand):
-                    e_idx, e_buf, e_slot, _ = e
-                    if nc.slot_pos(e_slot) >= len(e_buf.blocks) and not nc.pending_count_for(e_idx):
-                        if not e_buf.missing_bytes:
-                            drop(e)
-                        elif len(e_buf.owners) <= 1 or e_buf.unrequested_count > 0:
-                            nc.slot_set_pos(e_slot, 0)
-                        else:
-                            drop(e)
+                choked = self.choked
+                if choked:
+                    fast = self.allowed_fast_mask
+                    for e in hand:
+                        nc.slot_set_allowed(e[2], bool(fast & (1 << e[0])))
+                    allowed_synced = True
+                elif allowed_synced:
+                    for e in hand:
+                        nc.slot_set_allowed(e[2], True)
+                    allowed_synced = False
 
                 limit = window()
-                outstanding = nc.pending_len()
-                need_refill = (not outstanding or limit < 4
-                               or outstanding <= limit - max(2, limit // 4))
-                now_req = perf_counter() if (need_refill and telemetry) else 0.0
-                queued = 0
-                while need_refill and nc.pending_len() < limit:
-                    choked = self.choked
-                    if choked:
-                        fast = self.allowed_fast_mask
-                        for e in hand:
-                            nc.slot_set_allowed(e[2], bool(fast & (1 << e[0])))
-                        allowed_synced = True
-                    elif allowed_synced:
-                        for e in hand:
-                            nc.slot_set_allowed(e[2], True)
-                        allowed_synced = False
-                    added, status = nc.refill(limit, choked, now_req, telemetry)
-                    queued += added
-                    if status == 0:
-                        break
-                    if exhausted or (self.choked and not self.allowed_fast_mask):
-                        break
-                    if callable(max_pieces):
-                        now_cap = perf_counter()
-                        if cached_cap is None or now_cap - cap_checked_at >= 0.15:
-                            cached_cap = max_pieces()
-                            cap_checked_at = now_cap
-                        piece_cap = cached_cap
-                    else:
-                        piece_cap = max_pieces
-                    if len(hand) >= piece_cap:
-                        break
-                    claimed = claim()
-                    if claimed is None:
-                        exhausted = True
-                        break
-                    steal = bool(claimed[2]) if len(claimed) > 2 else False
-                    if not isinstance(claimed[1], NativePieceBuffer):
-                        raise TypeError("native connections need NativePieceBuffer pieces")
-                    slot = nc.slot_add(claimed[0], claimed[1], steal)
-                    if allowed_synced:
-                        nc.slot_set_allowed(slot, bool(self.allowed_fast_mask & (1 << claimed[0])))
-                    entry = [claimed[0], claimed[1], slot, steal]
-                    hand.append(entry)
-                    hand_by_index[claimed[0]] = entry
-                if queued:
-                    account_sent(queued)
-                    nc.kick()
+                if need_claim or not hand:
+                    need_claim = False
+                    for e in tuple(hand):
+                        e_idx, e_buf, e_slot, _ = e
+                        if nc.slot_pos(e_slot) >= len(e_buf.blocks) and not nc.pending_count_for(e_idx):
+                            if not e_buf.missing_bytes:
+                                drop(e)
+                            elif len(e_buf.owners) <= 1 or e_buf.unrequested_count > 0:
+                                nc.slot_set_pos(e_slot, 0)
+                            else:
+                                drop(e)
+                    now_req = perf_counter() if telemetry else 0.0
+                    queued = 0
+                    while nc.pending_len() < limit:
+                        added, status = nc.refill(limit, choked, now_req, telemetry)
+                        queued += added
+                        if status == 0:
+                            break
+                        if exhausted or (choked and not self.allowed_fast_mask):
+                            break
+                        if callable(max_pieces):
+                            now_cap = perf_counter()
+                            if cached_cap is None or now_cap - cap_checked_at >= 0.15:
+                                cached_cap = max_pieces()
+                                cap_checked_at = now_cap
+                            piece_cap = cached_cap
+                        else:
+                            piece_cap = max_pieces
+                        if len(hand) >= piece_cap:
+                            break
+                        claimed = claim()
+                        if claimed is None:
+                            exhausted = True
+                            break
+                        steal = bool(claimed[2]) if len(claimed) > 2 else False
+                        if not isinstance(claimed[1], NativePieceBuffer):
+                            raise TypeError("native connections need NativePieceBuffer pieces")
+                        slot = nc.slot_add(claimed[0], claimed[1], steal)
+                        if allowed_synced:
+                            nc.slot_set_allowed(slot, bool(self.allowed_fast_mask & (1 << claimed[0])))
+                        entry = [claimed[0], claimed[1], slot, steal]
+                        hand.append(entry)
+                        hand_by_index[claimed[0]] = entry
+                    if queued:
+                        account_sent(queued)
+                        nc.kick()
+                        if nc.write_paused:
+                            async with asyncio.timeout(self.timeout):
+                                await nc.drain()
+                    if not nc.pending_len() and hand:
+                        progressed = False
+                        for e in tuple(hand):
+                            if nc.slot_pos(e[2]) >= len(e[1].blocks):
+                                if e[1].missing_bytes and (len(e[1].owners) <= 1 or e[1].unrequested_count > 0):
+                                    nc.slot_set_pos(e[2], 0)
+                                else:
+                                    drop(e)
+                                progressed = True
+                        if progressed:
+                            need_claim = True
+                            continue
+                    if not hand:
+                        return
+
+                drain_budget = max(32, limit)
+                events, res = nc.step(limit, choked, perf_counter(), telemetry, drain_budget)
+                if res.consumed_bytes:
+                    metrics.wire_received_bytes += res.consumed_bytes
+                    self.received_bytes += res.consumed_bytes
+                if res.sent_bytes:
+                    account_sent(res.sent_bytes)
                     if nc.write_paused:
                         async with asyncio.timeout(self.timeout):
                             await nc.drain()
-                if not nc.pending_len() and hand:
-                    progressed = False
-                    for e in tuple(hand):
-                        if nc.slot_pos(e[2]) >= len(e[1].blocks):
-                            if e[1].missing_bytes and (len(e[1].owners) <= 1 or e[1].unrequested_count > 0):
-                                nc.slot_set_pos(e[2], 0)
-                            else:
-                                drop(e)
-                            progressed = True
-                    if progressed:
-                        continue
+                if res.refill_status == 1:
+                    need_claim = True
+                stats = res.stats
+                n = len(events)
+                if n or stats.blocks or stats.raced_bytes or stats.no_entry_bytes:
+                    self.seen_message = True
+                    metrics.payload_received_bytes += stats.bytes + stats.raced_bytes + stats.no_entry_bytes
+                    metrics.endgame_duplicate_bytes += stats.raced_bytes + stats.no_entry_bytes
+                    if stats.blocks:
+                        now = perf_counter()
+                        if on_link_stats is not None:
+                            on_link_stats(stats, now)
+                        if on_block is not None:
+                            on_block(-1, stats.bytes)
+                        if window() > limit:
+                            need_claim = True
+                    for piece, offset, blen, flags, _sent in events:
+                        entry = hand_by_index.get(piece)
+                        if entry is None:
+                            continue
+                        buffer = entry[1]
+                        if (flags & native.EV_ACCEPTED) and buffer.raced and on_data is not None:
+                            on_data(piece, offset)
+                        if flags & native.EV_COMPLETE:
+                            hand.remove(entry)
+                            hand_by_index.pop(piece, None)
+                            cbytes, ccount = nc.cancel_piece(piece)
+                            nc.slot_remove(entry[2])
+                            if ccount:
+                                account_sent(cbytes)
+                                metrics.cancel_requests += ccount
+                                nc.kick()
+                            await on_piece(piece, bytes(buffer.data) if buffer.raced else buffer.data)
+                            if not exhausted:
+                                need_claim = True
                 if not hand:
-                    return
-
-                drain_budget = max(32, limit)
-                consumed = 0
-                while True:
-                    events, status, nbytes, stats = nc.drain_pieces(
-                        max(1, drain_budget - consumed), perf_counter())
-                    if nbytes:
-                        metrics.wire_received_bytes += nbytes
-                        self.received_bytes += nbytes
-                    n = len(events)
-                    if n or stats.blocks or stats.raced_bytes or stats.no_entry_bytes:
-                        self.seen_message = True
-                        consumed += n + stats.blocks
-                        metrics.payload_received_bytes += stats.bytes + stats.raced_bytes + stats.no_entry_bytes
-                        metrics.endgame_duplicate_bytes += stats.raced_bytes + stats.no_entry_bytes
-                        if stats.blocks:
-                            now = perf_counter()
-                            if on_link_stats is not None:
-                                on_link_stats(stats, now)
-                            if on_block is not None:
-                                on_block(-1, stats.bytes)
-                        for piece, offset, blen, flags, _sent in events:
-                            entry = hand_by_index.get(piece)
-                            if entry is None:
-                                continue
-                            buffer = entry[1]
-                            if (flags & native.EV_ACCEPTED) and buffer.raced and on_data is not None:
-                                on_data(piece, offset)
-                            if flags & native.EV_COMPLETE:
-                                hand.remove(entry)
-                                hand_by_index.pop(piece, None)
-                                cbytes, ccount = nc.cancel_piece(piece)
-                                nc.slot_remove(entry[2])
-                                if ccount:
-                                    account_sent(cbytes)
-                                    metrics.cancel_requests += ccount
-                                    nc.kick()
-                                await on_piece(piece, bytes(buffer.data) if buffer.raced else buffer.data)
-                    if status == native.DRAIN_COMPLETE:
-                        if not hand or consumed >= drain_budget:
-                            break
+                    if exhausted:
+                        return
+                    need_claim = True
+                    continue
+                if stats.pending == 0:
+                    need_claim = True
+                if res.drain_status == native.DRAIN_NEED_DATA:
+                    if need_claim and (window() > limit or (not exhausted and len(hand) < piece_cap)):
                         continue
-                    if consumed >= drain_budget or (consumed and status != native.DRAIN_BUDGET):
-                        break
-                    if status == native.DRAIN_BUDGET:
-                        if consumed:
-                            break
-                        continue
-                    if status == native.DRAIN_NEED_DATA:
-                        await self._ensure_buf(nc.need())
-                        continue
+                    await self._ensure_buf(res.need_bytes)
+                    continue
+                if res.drain_status == native.DRAIN_NON_PIECE:
                     kind, payload = await self.receive()
                     if kind == 0:
                         if any(not (self.allowed_fast_mask & (1 << e[0])) for e in hand):
                             raise ConnectionError("peer choked during piece transfer")
                     elif kind == 1:
                         exhausted = False
+                        need_claim = True
                     elif kind == 16:
                         r_piece, r_offset, r_len = struct.unpack("!III", payload)
                         if self.pending.get((r_piece, r_offset)) == r_len:
@@ -1592,7 +1603,7 @@ class Peer:
                                 e_rej[1].in_flight.discard(r_offset)
                                 if r_offset not in e_rej[1].received:
                                     raise ConnectionError("peer rejected block request")
-                    break
+                    continue
         finally:
             try:
                 had_pending = nc.pending_len() > 0

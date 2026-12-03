@@ -27,7 +27,7 @@ import sys
 import threading
 from pathlib import Path
 
-ABI_VERSION = 8
+ABI_VERSION = 9
 BLOCK = 16 * 1024
 READ_LOW_WATER = 1024 * 1024
 WRITE_HIGH_WATER = 1024 * 1024
@@ -88,6 +88,22 @@ class LinkStats(_c.Structure):
     ]
 
 
+class StepResult(_c.Structure):
+    """Mirror of conn.zig StepResult: fused drain -> refill -> flush outcome."""
+    _fields_ = [
+        ("stats", LinkStats),
+        ("consumed_bytes", _u64), ("sent_bytes", _u64),
+        ("queued_bytes", _i64), ("need_bytes", _u64),
+        ("drain_status", _i32), ("refill_status", _i32),
+        ("n_events", _u32), ("_pad", _u32),
+    ]
+
+
+class WriteCompletion(_c.Structure):
+    """Mirror of store.zig WriteCompletion: one async verify-and-write result."""
+    _fields_ = [("tag", _u64), ("index", _u32), ("rc", _i32)]
+
+
 _EVENT = struct.Struct("=IIIId")
 
 _SIGNATURES = {
@@ -109,6 +125,10 @@ _SIGNATURES = {
     "cb_store_read": (_i32, [_vp, _u64, _vp, _sz]),
     "cb_store_rehash": (_i64, [_vp, _u32, _vp, _i32, _c.POINTER(_u32)]),
     "cb_store_close": (_i32, [_vp, _i32]),
+    "cb_store_async_start": (_i32, [_vp, _u32]),
+    "cb_store_submit_write": (_i32, [_vp, _u32, _vp, _sz, _u64]),
+    "cb_store_poll_writes": (_u32, [_vp, _c.POINTER(WriteCompletion), _u32]),
+    "cb_write_completion_size": (_u32, []),
     "cb_conn_new": (_vp, [_i32, _u32]),
     "cb_conn_free": (None, [_vp]),
     "cb_conn_mark_closed": (None, [_vp]),
@@ -145,9 +165,11 @@ _SIGNATURES = {
     "cb_conn_slot_set_allowed": (None, [_vp, _u32, _i32]),
     "cb_conn_refill": (_i64, [_vp, _u32, _i32, _f64, _i32]),
     "cb_conn_drain": (_i64, [_vp, _u32, _vp, _u32, _f64, _c.POINTER(LinkStats), _i32]),
+    "cb_conn_step": (_i64, [_vp, _u32, _i32, _f64, _i32, _u32, _vp, _u32, _c.POINTER(StepResult)]),
     "cb_conn_link_start": (None, [_vp]),
     "cb_link_stats_size": (_u32, []),
     "cb_piece_state_size": (_u32, []),
+    "cb_step_result_size": (_u32, []),
     "cb_piece_accept": (_i32, [_vp, _u32, _vp, _u32]),
 }
 
@@ -188,6 +210,12 @@ def _load():
         if lib.cb_piece_state_size() != _c.sizeof(PieceState):
             raise OSError(f"{path} has PieceState size {lib.cb_piece_state_size()}, "
                           f"expected {_c.sizeof(PieceState)}; rebuild it")
+        if lib.cb_step_result_size() != _c.sizeof(StepResult):
+            raise OSError(f"{path} has StepResult size {lib.cb_step_result_size()}, "
+                          f"expected {_c.sizeof(StepResult)}; rebuild it")
+        if lib.cb_write_completion_size() != _c.sizeof(WriteCompletion):
+            raise OSError(f"{path} has WriteCompletion size {lib.cb_write_completion_size()}, "
+                          f"expected {_c.sizeof(WriteCompletion)}; rebuild it")
         return lib, path
     raise OSError("libcbcore not found (tried " + ", ".join(tried) + ")")
 
@@ -381,6 +409,55 @@ class NativeStore:
         self.npieces = len(hashes)
         self.piece_length = piece_length
         self.total = sum(lengths)
+        self._async_loop = None
+        self._async_fd = -1
+        self._async_tag = 0
+        self._async_inflight = {}
+        self._async_buf = (WriteCompletion * 64)()
+
+    def _start_async(self, loop):
+        if self._async_fd >= 0:
+            return
+        if not self._h:
+            raise OSError("storage is closed")
+        threads = min(4, max(2, os.cpu_count() or 2))
+        fd = lib.cb_store_async_start(self._h, threads)
+        if fd < 0:
+            raise error_for(fd)
+        self._async_fd = fd
+        self._async_loop = loop
+        loop.add_reader(fd, self._on_async_ready)
+
+    def _on_async_ready(self):
+        handle = self._h
+        if not handle:
+            return
+        buf = self._async_buf
+        inflight = self._async_inflight
+        while True:
+            n = lib.cb_store_poll_writes(handle, buf, 64)
+            if not n:
+                break
+            for i in range(n):
+                c = buf[i]
+                entry = inflight.pop(c.tag, None)
+                if entry is not None:
+                    entry[2](c.index, c.rc)
+
+    def submit_write(self, index, data, callback):
+        """Queue a GIL-free SHA-1 verify + positional write on the Zig worker pool."""
+        if not self._h:
+            raise OSError("storage is closed")
+        if self._async_fd < 0:
+            self._start_async(asyncio.get_running_loop())
+        arg, keep = _address(data)
+        self._async_tag += 1
+        tag = self._async_tag
+        self._async_inflight[tag] = (data, keep, callback)
+        rc = lib.cb_store_submit_write(self._h, index, arg, len(data), tag)
+        if rc < 0:
+            self._async_inflight.pop(tag, None)
+            raise error_for(rc)
 
     def verify(self, index, data) -> bool:
         arg, _keep = _address(data)
@@ -420,10 +497,18 @@ class NativeStore:
         return self._h
 
     def close(self, *, sync=False):
+        if self._async_fd >= 0 and self._async_loop is not None:
+            try:
+                self._async_loop.remove_reader(self._async_fd)
+            except Exception:
+                pass
+            self._async_fd = -1
+            self._async_loop = None
         handle, self._h = self._h, None
         if handle:
             rc = lib.cb_store_close(handle, int(sync))
             lib.cb_store_free(handle)
+            self._async_inflight.clear()
             if rc < 0:
                 raise error_for(rc)
 
@@ -485,6 +570,8 @@ class NativeConnection:
         self._serve_ref = _c.byref(self._serve)
         self._stats = LinkStats()
         self._stats_ref = _c.byref(self._stats)
+        self._step = StepResult()
+        self._step_ref = _c.byref(self._step)
         self._start_reading()
 
     # -- event-loop plumbing ------------------------------------------------
@@ -851,6 +938,23 @@ class NativeConnection:
         events = list(_EVENT.iter_unpack(self._event_view[:n * _EVENT.size])) if n else ()
         self.consumed()
         return events, (r >> 16) & 0xFF, r >> 24, self._stats
+
+    def step(self, limit, choked, now, telemetry, budget):
+        """Fused drain -> refill -> flush in one FFI call."""
+        r = lib.cb_conn_step(self._h, limit, int(choked), now, int(telemetry),
+                             budget, self._events, MAX_EVENTS, self._step_ref)
+        if r < 0:
+            raise self._exc or error_for(r)
+        res = self._step
+        if res.sent_bytes:
+            self._after_queue(res.queued_bytes)
+            if self._exc is not None:
+                raise self._exc
+        if res.consumed_bytes:
+            self.consumed()
+        n = res.n_events
+        events = list(_EVENT.iter_unpack(self._event_view[:n * _EVENT.size])) if n else ()
+        return events, res
 
     def link_start(self):
         """Restart the arrival window for a new stream on this connection."""

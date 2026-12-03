@@ -165,6 +165,19 @@ pub const LinkStats = extern struct {
     arrivals: u32,
 };
 
+/// Shared with Python (ctypes) — layout must match native.py StepResult.
+pub const StepResult = extern struct {
+    stats: LinkStats,
+    consumed_bytes: u64,
+    sent_bytes: u64,
+    queued_bytes: i64,
+    need_bytes: u64,
+    drain_status: i32,
+    refill_status: i32,
+    n_events: u32,
+    _pad: u32,
+};
+
 const LINK_WINDOW = 16;
 const Arrival = struct { t: f64, size: u32 };
 
@@ -902,6 +915,63 @@ pub const Conn = struct {
     /// Restart the arrival window for a new stream on this connection.
     pub fn linkStart(self: *Conn) void {
         self.link.startStream();
+    }
+
+    /// Fused drain -> refill -> flush in a single FFI call.
+    /// Returns 0 on success or a negative protocol/allocation error.
+    pub fn step(
+        self: *Conn,
+        limit: u32,
+        choked: bool,
+        now: f64,
+        telemetry: bool,
+        max_frames: u32,
+        events: [*]Event,
+        max_events: u32,
+        out: *StepResult,
+    ) i64 {
+        if (self.closed) return E_CLOSED;
+        const dr = self.drain(max_frames, events, max_events, now, &out.stats, true);
+        if (dr < 0) return dr;
+        const n_events: u32 = @intCast(dr & 0xFFFF);
+        const drain_status: i32 = @intCast((dr >> 16) & 0xFF);
+        const consumed: u64 = @intCast(dr >> 24);
+
+        var sent: u64 = 0;
+        var refill_status: i32 = 0;
+        if (drain_status != DRAIN_NON_PIECE) {
+            const outstanding: u32 = @intCast(self.pending.count());
+            const need_refill = (outstanding == 0 or limit < 4 or
+                outstanding <= limit -| @max(@as(u32, 2), limit / 4));
+            if (need_refill and outstanding < limit) {
+                const rr = self.refill(limit, choked, now, telemetry);
+                if (rr < 0) return rr;
+                sent = @intCast(rr >> 8);
+                refill_status = @intCast(rr & 0xFF);
+                out.stats.pending = @intCast(self.pending.count());
+                out.stats.max_pending = self.link.max_pending;
+            }
+        }
+
+        const queued_bytes: i64 = if (sent > 0) self.flush() else @intCast(self.queued());
+        var need_bytes: u64 = 0;
+        if (drain_status == DRAIN_NEED_DATA) {
+            const avail = self.buffered();
+            need_bytes = if (avail < 4)
+                4
+            else
+                4 + @as(u64, std.mem.readInt(u32, self.rbuf[self.rstart..][0..4], .big));
+        }
+
+        out.consumed_bytes = consumed;
+        out.sent_bytes = sent;
+        out.queued_bytes = queued_bytes;
+        out.need_bytes = need_bytes;
+        out.drain_status = drain_status;
+        out.refill_status = refill_status;
+        out.n_events = n_events;
+        out._pad = 0;
+        return 0;
     }
 };
 

@@ -133,7 +133,10 @@ completion or raced pieces, so Python updates FlowNet once per drain batch
 instead of once per block; the hazard feature now includes the measured snub
 fraction. `PeerTelemetry.record_batch` copies Zig's per-block RTT, rate, and
 jitter estimators directly in O(1), and `PieceState.last_progress` is updated in
-Zig on every accepted block (ABI 8). The `benchmark` CLI also includes a
+Zig on every accepted block. At ABI 9, `Conn.step` fuses `drain` → `refill` →
+`flush` into one FFI call per wakeup, and `Store`'s `AsyncWriter` verifies and
+writes completed pieces on a Zig worker pool with batched self-pipe completions.
+The `benchmark` CLI also includes a
 `--suite throughput` suite (unlimited-rate 64 KiB, 256 KiB, and 1 MiB scenarios
 plus a 12 ms propagation-delay WAN scenario) with `median_throughput_mib_s`
 reported in summary JSON.

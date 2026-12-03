@@ -366,6 +366,60 @@ class NativeConnectionTests(unittest.IsolatedAsyncioTestCase):
         st_fast.cached_window = None
         self.assertLess(policy.pipeline_for(fast_peer), 16)
 
+    async def test_fused_step_drains_refills_and_flushes_in_one_call(self):
+        b0 = NativePieceBuffer(2 * BLOCK_SIZE)
+        b1 = NativePieceBuffer(2 * BLOCK_SIZE)
+        s0 = self.conn.slot_add(0, b0, False)
+        s1 = self.conn.slot_add(1, b1, False)
+        # First step refills b0 + b1 (4 blocks) and flushes.
+        events, res = self.conn.step(4, False, 1.0, True, 32)
+        self.assertEqual(len(events), 0)
+        self.assertEqual(res.sent_bytes, 4 * 17)
+        self.assertEqual(res.drain_status, native.DRAIN_NEED_DATA)
+        self.assertEqual(res.need_bytes, 4)
+        await self._requests(4)
+        # Deliver both blocks of piece 0.
+        await self.loop.sock_sendall(self.remote, piece_frame(0, 0, b"a" * BLOCK_SIZE))
+        await self.loop.sock_sendall(self.remote, piece_frame(0, BLOCK_SIZE, b"b" * BLOCK_SIZE))
+        while self.conn.buffered < 2 * (4 + 9 + BLOCK_SIZE):
+            await asyncio.sleep(0.005)
+        events, res = self.conn.step(4, False, 2.0, True, 32)
+        self.assertEqual(res.drain_status, native.DRAIN_COMPLETE)
+        self.assertEqual(res.stats.blocks, 2)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0][0], 0)
+        self.assertTrue(events[0][3] & native.EV_COMPLETE)
+        self.conn.slot_remove(s0)
+        self.conn.slot_remove(s1)
+
+    async def test_async_store_submit_write_verifies_and_rejects_corrupt(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            src = root / "src.bin"
+            payload = b"A" * 32768 + b"B" * 32768
+            src.write_bytes(payload)
+            torrent = create(src, root / "t.torrent", piece_length=32768)
+            out = root / "out.bin"
+            storage = Storage(torrent, out)
+            try:
+                results = {}
+                done = asyncio.Event()
+
+                def on_done(idx, rc):
+                    results[idx] = rc
+                    if len(results) == 2:
+                        done.set()
+
+                storage.submit_native_write(0, payload[:32768], on_done)
+                storage.submit_native_write(1, b"X" * 32768, on_done)
+                await asyncio.wait_for(done.wait(), 5)
+                self.assertEqual(results[0], 0)
+                self.assertEqual(results[1], 1)
+                self.assertIn(0, storage.verified)
+                self.assertNotIn(1, storage.verified)
+            finally:
+                storage.close()
+
     async def test_unsolicited_block_is_a_protocol_error(self):
         done = {}
         task = self._stream([0], done)
