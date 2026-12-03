@@ -29,6 +29,12 @@ FEATURE_DIM = 12
 HIDDEN_DIM = 16
 PHI_DIM = HIDDEN_DIM + 1  # bias + hidden activations
 
+try:  # Python >= 3.12: C-speed dot product for the tiny dense layers.
+    from math import sumprod as _dot
+except ImportError:  # pragma: no cover - 3.11 fallback
+    def _dot(a, b):
+        return sum(x * y for x, y in zip(a, b))
+
 
 def _clamp(value: float, lo: float, hi: float) -> float:
     return lo if value < lo else (hi if value > hi else value)
@@ -107,21 +113,14 @@ class OnlineFlowNet:
         """Forward through hidden layer; returns (phi, h)."""
         h = [0.0] * self.hidden_dim
         for j in range(self.hidden_dim):
-            row = self.w1[j]
-            acc = self.b1[j]
-            for k in range(self.input_dim):
-                acc += row[k] * x[k]
-            h[j] = math.tanh(acc)
+            h[j] = math.tanh(self.b1[j] + _dot(self.w1[j], x))
         phi = [1.0] + h
         return phi, h
 
     def predict_rate_fast(self, x: list[float]) -> tuple[float, list[float]]:
         """Return (delta_log_rate, phi) without computing the covariance quadratic form."""
         phi, _ = self.encode(x)
-        delta = 0.0
-        for i in range(self.phi_dim):
-            delta += self.w_rate[i] * phi[i]
-        return _clamp(delta, -1.5, 1.5), phi
+        return _clamp(_dot(self.w_rate, phi), -1.5, 1.5), phi
 
     def predict_rate_residual(self, x: list[float]) -> tuple[float, float, list[float]]:
         """Return (delta_log_rate, epistemic_sigma, phi)."""
@@ -131,27 +130,17 @@ class OnlineFlowNet:
         quad = 0.0
         cov = self.cov
         for i in range(self.phi_dim):
-            row = cov[i]
-            s = 0.0
-            for j in range(self.phi_dim):
-                s += row[j] * phi[j]
-            quad += phi[i] * s
+            quad += phi[i] * _dot(cov[i], phi)
         sigma = math.sqrt(max(0.0, quad))
         return delta, sigma, phi
 
     def predict_window_multiplier(self, phi: list[float]) -> float:
         """Return multiplicative headroom over pure BDP."""
-        dot = 0.0
-        for i in range(self.phi_dim):
-            dot += self.w_win[i] * phi[i]
-        return math.exp(_clamp(self.base_eta + dot, 0.15, 1.6))
+        return math.exp(_clamp(self.base_eta + _dot(self.w_win, phi), 0.15, 1.6))
 
     def predict_hazard(self, phi: list[float]) -> float:
         """Return predicted stall/choke/timeout hazard probability in (0, 1)."""
-        logit = self.hazard_bias
-        for i in range(self.phi_dim):
-            logit += self.w_hazard[i] * phi[i]
-        logit = _clamp(logit, -6.0, 6.0)
+        logit = _clamp(self.hazard_bias + _dot(self.w_hazard, phi), -6.0, 6.0)
         return 1.0 / (1.0 + math.exp(-logit))
 
     def update_hazard(self, phi: list[float], stalled: bool) -> float:
@@ -185,15 +174,9 @@ class OnlineFlowNet:
                 for j in range(self.phi_dim):
                     row[j] *= inv_gamma
 
-        p_phi = [0.0] * self.phi_dim
-        for i in range(self.phi_dim):
-            row = cov[i]
-            s = 0.0
-            for j in range(self.phi_dim):
-                s += row[j] * phi[j]
-            p_phi[i] = s
+        p_phi = [_dot(cov[i], phi) for i in range(self.phi_dim)]
 
-        denom = self.noise_var + sum(phi[i] * p_phi[i] for i in range(self.phi_dim))
+        denom = self.noise_var + _dot(phi, p_phi)
         inv_denom = 1.0 / max(denom, 1e-9)
         gain = [v * inv_denom for v in p_phi]
 
@@ -340,6 +323,12 @@ class PeerTelemetry:
     cached_window_blocks: int = -1
     remote_reqq: int | None = None
     _last_rate_update: float = 0.0
+    # Real request-table signals from the Zig data plane (native path only).
+    pending_depth: int = 0
+    snubbed: int = 0
+    oldest_pending: float = 0.0
+    choke_events: int = 0
+    max_pending: int = 0
     # Verified piece accumulator to average out overlapping out-of-order completions.
     accum_verified_bytes: int = 0
     accum_verified_seconds: float = 0.0
@@ -353,24 +342,34 @@ class PeerTelemetry:
         self._last_rate_update = 0.0
         self.accum_verified_bytes = 0
         self.accum_verified_seconds = 0.0
+        self.pending_depth = 0
+        self.snubbed = 0
+        self.oldest_pending = 0.0
+        self.choke_events = 0
+        self.max_pending = 0
 
-    def record_block(self, size: int, rtt: float | None, inflight: int, now: float):
-        self.blocks_seen += 1
+    def _record_rtt(self, rtt: float):
+        if self.min_rtt is None:
+            self.min_rtt = rtt
+            self.ewma_rtt = rtt
+        else:
+            # Track propagation floor with very slow relaxation for route changes.
+            if rtt < self.min_rtt:
+                self.min_rtt = rtt
+            else:
+                self.min_rtt += 0.002 * (rtt - self.min_rtt)
+            self.ewma_rtt = 0.75 * self.ewma_rtt + 0.25 * rtt
+
+    def record_block(self, size: int, rtt: float | None, inflight: int, now: float,
+                     *, blocks: int = 1):
+        self.blocks_seen += blocks
         self.stream_bytes += size
         self.last_inflight = inflight
+        self.pending_depth = inflight
         self.last_active_at = now
 
         if rtt is not None and math.isfinite(rtt) and rtt > 0.0:
-            if self.min_rtt is None:
-                self.min_rtt = rtt
-                self.ewma_rtt = rtt
-            else:
-                # Track propagation floor with very slow relaxation for route changes.
-                if rtt < self.min_rtt:
-                    self.min_rtt = rtt
-                else:
-                    self.min_rtt += 0.002 * (rtt - self.min_rtt)
-                self.ewma_rtt = 0.75 * self.ewma_rtt + 0.25 * rtt
+            self._record_rtt(rtt)
 
         if self.arrivals:
             prev_t, _ = self.arrivals[-1]
@@ -393,7 +392,7 @@ class PeerTelemetry:
         # After the first 4 blocks, update log-space EWMAs every 4 blocks or >= 15 ms
         # to eliminate hot-loop math.log/exp overhead without losing rate tracking.
         if (len(self.arrivals) >= 2
-                and (self.blocks_seen <= 4 or (self.blocks_seen & 3) == 0
+                and (blocks > 1 or self.blocks_seen <= 4 or (self.blocks_seen & 3) == 0
                      or now - self._last_rate_update >= 0.015)):
             t0, b0 = self.arrivals[0]
             span = now - t0
@@ -411,6 +410,28 @@ class PeerTelemetry:
                     self.short_rate = raw
                 else:
                     self.short_rate = math.exp(0.55 * math.log(self.short_rate) + 0.45 * math.log(raw))
+
+    def record_batch(self, stats, now: float):
+        """Absorb one Zig drain aggregate: per-block work already happened there.
+
+        The arrival window sees one entry per batch (total bytes at `now`), so
+        the drain-rate EWMAs keep their formulas with coarser samples. RTT uses
+        the batch's minimum sample; the request-table fields are exact.
+        """
+        blocks = int(stats.blocks)
+        if blocks:
+            rtt = float(stats.rtt_min)
+            self.record_block(int(stats.bytes), rtt if math.isfinite(rtt) else None,
+                              int(stats.pending), now, blocks=blocks)
+            last = float(stats.rtt_last)
+            if math.isfinite(last) and last != rtt:
+                self._record_rtt(last)
+        self.pending_depth = int(stats.pending)
+        self.snubbed = int(stats.snubbed)
+        self.oldest_pending = max(0.0, float(stats.oldest_ms)) / 1000.0
+        self.choke_events = int(stats.choke_events)
+        if int(stats.max_pending) > self.max_pending:
+            self.max_pending = int(stats.max_pending)
 
     def record_verified(self, size: int, seconds: float, now: float) -> float:
         rate = max(1.0, size / max(seconds, 1e-5))
@@ -666,6 +687,7 @@ class NeuralPolicy:
                 rem_frac = _clamp(context.unclaimed_count / context.total_pieces, 0.0, 1.0)
 
         staleness = max(0.0, now - st.last_active_at) if st.last_active_at > 0 else 0.0
+        snub_frac = _clamp(st.snubbed / max(1, st.pending_depth), 0.0, 1.0)
         x = [
             math.tanh(0.5 * (math.log(max(short_r, 1.0)) - mu_log)),
             math.tanh(0.5 * (math.log(max(ver_r, 1.0)) - mu_log)),
@@ -675,7 +697,7 @@ class NeuralPolicy:
             math.tanh(0.5 * math.log(max(st.last_window, 1.0) / bdp_blocks)),
             math.tanh(st.jitter),
             2.0 * avail_frac - 1.0,
-            math.tanh(0.5 * st.failures),
+            math.tanh(0.5 * st.failures + 2.0 * snub_frac),
             math.tanh(0.5 * math.log(1.0 + staleness)),
             2.0 * active_ratio - 1.0,
             2.0 * rem_frac - 1.0,
@@ -772,6 +794,17 @@ class NeuralPolicy:
         self.live_peers_seen.add(peer)
         prev_drain = st.drain_rate
         st.record_block(size, rtt, inflight, now)
+        if st.drain_rate is not prev_drain:
+            self._stats_dirty = True
+
+    def record_telemetry_stats(self, peer, stats, now):
+        """Absorb one native drain aggregate (real request-table + link data)."""
+        st = self._state(peer)
+        if st.stream_started == 0.0:
+            st.start_stream(now)
+        self.live_peers_seen.add(peer)
+        prev_drain = st.drain_rate
+        st.record_batch(stats, now)
         if st.drain_rate is not prev_drain:
             self._stats_dirty = True
 

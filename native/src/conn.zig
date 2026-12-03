@@ -129,6 +129,192 @@ pub const Event = extern struct {
     sent: f64,
 };
 
+/// Set on every event emitted in drain-summary mode: the block's bytes and
+/// RTT are already folded into LinkStats, so Python must not replay them.
+pub const EV_SUMMARIZED: u32 = 16;
+
+/// Shared with Python (ctypes) — layout must match native.py LinkStats.
+/// All multi-byte fields are 8 bytes, so the struct has no hidden padding.
+/// Unknown rates and RTTs are NaN.
+pub const LinkStats = extern struct {
+    // This drain's accepted blocks.
+    blocks: u64,
+    bytes: u64,
+    rtt_min: f64,
+    rtt_last: f64,
+    raced_bytes: u64,
+    no_entry_bytes: u64,
+    // Lifetime request-table counters.
+    requests: u64,
+    payload: u64,
+    // Arrival-window estimators (PeerTelemetry.record_block in Python).
+    min_rtt: f64,
+    ewma_rtt: f64,
+    drain_rate: f64,
+    short_rate: f64,
+    jitter: f64,
+    oldest_ms: f64,
+    blocks_seen: u64,
+    // Instantaneous request-table state.
+    pending: u32,
+    snubbed: u32,
+    choke_events: u32,
+    unchoke_events: u32,
+    max_pending: u32,
+    arrivals: u32,
+};
+
+const LINK_WINDOW = 16;
+const Arrival = struct { t: f64, size: u32 };
+
+/// Per-connection link estimator: the same rolling arrival window and
+/// RTT/rate EWMAs as PeerTelemetry.record_block, updated per block in Zig so
+/// Python only absorbs one aggregate per drain.
+const LinkState = struct {
+    arrivals: [LINK_WINDOW]Arrival = undefined,
+    first: u8 = 0,
+    len: u8 = 0,
+    arrivals_bytes: u64 = 0,
+    blocks_seen: u64 = 0,
+    stream_bytes: u64 = 0,
+    last_rate_update: f64 = 0,
+    min_rtt: f64 = std.math.nan(f64),
+    ewma_rtt: f64 = std.math.nan(f64),
+    drain_rate: f64 = std.math.nan(f64),
+    short_rate: f64 = std.math.nan(f64),
+    jitter: f64 = 0,
+    ewma_dt: f64 = std.math.nan(f64),
+    // Aggregates since Python last took the stats.
+    batch_blocks: u64 = 0,
+    batch_bytes: u64 = 0,
+    batch_rtt_min: f64 = std.math.nan(f64),
+    batch_rtt_last: f64 = std.math.nan(f64),
+    batch_raced: u64 = 0,
+    batch_no_entry: u64 = 0,
+    // Lifetime counters.
+    requests: u64 = 0,
+    payload: u64 = 0,
+    choke_events: u32 = 0,
+    unchoke_events: u32 = 0,
+    max_pending: u32 = 0,
+    was_choked: bool = false,
+
+    fn arrivalAt(self: *const LinkState, i: u8) Arrival {
+        return self.arrivals[(@as(usize, self.first) + @as(usize, i)) % LINK_WINDOW];
+    }
+
+    fn pushArrival(self: *LinkState, t: f64, size: u32) void {
+        if (self.len == LINK_WINDOW) {
+            self.arrivals_bytes -= @as(u64, self.arrivalAt(0).size);
+            self.first = (self.first + 1) % LINK_WINDOW;
+            self.len -= 1;
+        }
+        self.arrivals[(@as(usize, self.first) + @as(usize, self.len)) % LINK_WINDOW] = .{ .t = t, .size = size };
+        self.len += 1;
+        self.arrivals_bytes += @as(u64, size);
+    }
+
+    fn recordBlock(self: *LinkState, size: u32, rtt: ?f64, inflight: u32, now: f64) void {
+        self.blocks_seen += 1;
+        self.stream_bytes += @as(u64, size);
+        if (rtt) |r| {
+            if (std.math.isFinite(r) and r > 0.0) {
+                if (std.math.isNan(self.min_rtt)) {
+                    self.min_rtt = r;
+                    self.ewma_rtt = r;
+                } else {
+                    if (r < self.min_rtt) self.min_rtt = r else self.min_rtt += 0.002 * (r - self.min_rtt);
+                    self.ewma_rtt = 0.75 * self.ewma_rtt + 0.25 * r;
+                }
+            }
+        }
+        if (self.len > 0) {
+            const prev_t = self.arrivalAt(self.len - 1).t;
+            const dt = now - prev_t;
+            if (dt > 1e-5) {
+                if (std.math.isNan(self.ewma_dt)) {
+                    self.ewma_dt = dt;
+                } else {
+                    const ratio = @abs(@log(@max(dt, 1e-5) / @max(self.ewma_dt, 1e-5)));
+                    self.jitter = 0.8 * self.jitter + 0.2 * @min(ratio, 3.0);
+                    self.ewma_dt = 0.75 * self.ewma_dt + 0.25 * dt;
+                }
+            }
+        }
+        self.pushArrival(now, size);
+        if (self.len >= 2 and (self.blocks_seen <= 4 or (self.blocks_seen & 3) == 0
+                or now - self.last_rate_update >= 0.015)) {
+            const t0 = self.arrivalAt(0).t;
+            const b0 = self.arrivalAt(0).size;
+            const span = now - t0;
+            if (span >= 0.002) {
+                self.last_rate_update = now;
+                const window_bytes = self.arrivals_bytes - @as(u64, b0);
+                const raw = @min(200.0 * 1024 * 1024, @as(f64, @floatFromInt(window_bytes)) / span);
+                if (std.math.isNan(self.drain_rate)) {
+                    self.drain_rate = raw;
+                } else {
+                    const alpha: f64 = if (inflight >= 1) 0.35 else 0.15;
+                    self.drain_rate = @exp((1.0 - alpha) * @log(self.drain_rate) + alpha * @log(raw));
+                }
+                if (std.math.isNan(self.short_rate)) {
+                    self.short_rate = raw;
+                } else {
+                    self.short_rate = @exp(0.55 * @log(self.short_rate) + 0.45 * @log(raw));
+                }
+            }
+        }
+    }
+
+    /// Per-stream reset, matching PeerTelemetry.start_stream: the arrival
+    /// window restarts but the RTT/rate estimators survive a reconnect.
+    fn startStream(self: *LinkState) void {
+        self.first = 0;
+        self.len = 0;
+        self.arrivals_bytes = 0;
+        self.stream_bytes = 0;
+        self.last_rate_update = 0;
+        self.batch_blocks = 0;
+        self.batch_bytes = 0;
+        self.batch_rtt_min = std.math.nan(f64);
+        self.batch_rtt_last = std.math.nan(f64);
+        self.batch_raced = 0;
+        self.batch_no_entry = 0;
+    }
+
+    fn takeStats(self: *LinkState, out: *LinkStats, pending: u32, snubbed: u32, oldest: f64) void {
+        out.* = .{
+            .blocks = self.batch_blocks,
+            .bytes = self.batch_bytes,
+            .rtt_min = self.batch_rtt_min,
+            .rtt_last = self.batch_rtt_last,
+            .raced_bytes = self.batch_raced,
+            .no_entry_bytes = self.batch_no_entry,
+            .requests = self.requests,
+            .payload = self.payload,
+            .min_rtt = self.min_rtt,
+            .ewma_rtt = self.ewma_rtt,
+            .drain_rate = self.drain_rate,
+            .short_rate = self.short_rate,
+            .jitter = self.jitter,
+            .oldest_ms = oldest,
+            .blocks_seen = self.blocks_seen,
+            .pending = pending,
+            .snubbed = snubbed,
+            .choke_events = self.choke_events,
+            .unchoke_events = self.unchoke_events,
+            .max_pending = self.max_pending,
+            .arrivals = self.len,
+        };
+        self.batch_blocks = 0;
+        self.batch_bytes = 0;
+        self.batch_rtt_min = std.math.nan(f64);
+        self.batch_rtt_last = std.math.nan(f64);
+        self.batch_raced = 0;
+        self.batch_no_entry = 0;
+    }
+};
+
 const Pending = struct { len: u32, sent: f64 };
 
 const Slot = struct {
@@ -168,6 +354,8 @@ pub const Conn = struct {
     /// Pieces Python has confirmed are verified, so serve() may upload them.
     /// Bits are only ever set: verified pieces are never un-verified.
     serve_bits: []u8 = &.{},
+    /// Per-block link telemetry and request-table counters for FlowNet.
+    link: LinkState = .{},
 
     pub fn create(fd: posix.fd_t, frame_limit: u32) ?*Conn {
         const self = alloc.create(Conn) catch return null;
@@ -571,6 +759,10 @@ pub const Conn = struct {
     /// can supply another block (Python decides whether to claim).
     pub fn refill(self: *Conn, limit: u32, choked: bool, now: f64, telemetry: bool) i64 {
         if (self.closed) return E_CLOSED;
+        if (choked != self.link.was_choked) {
+            if (choked) self.link.choke_events += 1 else self.link.unchoke_events += 1;
+            self.link.was_choked = choked;
+        }
         var bytes: i64 = 0;
         const sent = if (telemetry) now else std.math.nan(f64);
         while (self.pending.count() < limit) {
@@ -590,6 +782,9 @@ pub const Conn = struct {
             self.pending.put(alloc, key(slot.index, offset), .{ .len = len, .sent = sent }) catch
                 return -@as(i64, @intFromEnum(posix.E.NOMEM));
             st.addInflight(bi);
+            self.link.requests += 1;
+            const depth: u32 = @intCast(self.pending.count());
+            if (depth > self.link.max_pending) self.link.max_pending = depth;
             if (!self.appendReq(6, slot.index, offset, len)) return -@as(i64, @intFromEnum(posix.E.NOBUFS));
             bytes += 17;
         }
@@ -598,12 +793,19 @@ pub const Conn = struct {
 
     /// Parse buffered PIECE frames into the registered pieces.
     /// Returns (consumed_bytes << 24) | (status << 16) | n_events, or an error.
-    pub fn drain(self: *Conn, max_frames: u32, events: [*]Event, max_events: u32) i64 {
+    ///
+    /// With `summary`, accepted blocks are folded into `stats` and only
+    /// completion or raced-piece events are emitted (flagged EV_SUMMARIZED),
+    /// so Python is woken per batch instead of per block. `now` timestamps the
+    /// batch for RTT and arrival-window updates.
+    pub fn drain(self: *Conn, max_frames: u32, events: [*]Event, max_events: u32,
+                 now: f64, stats: ?*LinkStats, summary: bool) i64 {
         var n: u32 = 0;
+        var parsed: u32 = 0;
         var consumed: usize = 0;
         const budget = @min(max_frames, max_events);
         var status: i64 = DRAIN_BUDGET;
-        while (n < budget) {
+        while (parsed < budget) : (parsed += 1) {
             const avail = self.buffered();
             if (avail < 4) {
                 status = DRAIN_NEED_DATA;
@@ -615,7 +817,7 @@ pub const Conn = struct {
             if (size == 0) {
                 self.consume(4);
                 consumed += 4;
-                if (n > 0) break;
+                if (parsed > 0) break;
                 continue;
             }
             const frame_len = 4 + @as(usize, size);
@@ -635,15 +837,30 @@ pub const Conn = struct {
             const p = self.pending.get(k) orelse return E_UNSOLICITED;
             if (p.len != blen) return E_UNSOLICITED;
             _ = self.pending.remove(k);
+            const inflight: u32 = @intCast(self.pending.count());
             var flags: u32 = 0;
             var complete = false;
+            var raced_piece = false;
             if (self.slotFor(index)) |slot| {
                 const st = slot.st.?;
+                raced_piece = st.raced != 0;
                 if (@as(u64, offset) + blen > st.size or offset % BLOCK != 0) return E_UNSOLICITED;
                 if (st.accept(offset, head[13..frame_len])) {
                     flags |= EV_ACCEPTED;
-                } else if (st.raced != 0) {
+                    const rtt: ?f64 = if (std.math.isFinite(p.sent))
+                        @max(1e-5, now - p.sent) else null;
+                    self.link.recordBlock(blen, rtt, inflight, now);
+                    self.link.batch_blocks += 1;
+                    self.link.batch_bytes += @as(u64, blen);
+                    self.link.payload += @as(u64, blen);
+                    if (rtt) |r| {
+                        if (std.math.isNan(self.link.batch_rtt_min) or r < self.link.batch_rtt_min)
+                            self.link.batch_rtt_min = r;
+                        self.link.batch_rtt_last = r;
+                    }
+                } else if (raced_piece) {
                     flags |= EV_RACED;
+                    self.link.batch_raced += @as(u64, blen);
                 }
                 if (st.received_bytes == st.size) {
                     flags |= EV_COMPLETE;
@@ -651,9 +868,13 @@ pub const Conn = struct {
                 }
             } else {
                 flags |= EV_NO_ENTRY;
+                self.link.batch_no_entry += @as(u64, blen);
             }
-            events[n] = .{ .index = index, .offset = offset, .length = blen, .flags = flags, .sent = p.sent };
-            n += 1;
+            if (!summary or complete or raced_piece) {
+                if (summary) flags |= EV_SUMMARIZED;
+                events[n] = .{ .index = index, .offset = offset, .length = blen, .flags = flags, .sent = p.sent };
+                n += 1;
+            }
             self.consume(frame_len);
             consumed += frame_len;
             if (complete) {
@@ -661,7 +882,24 @@ pub const Conn = struct {
                 break;
             }
         }
+        var oldest: f64 = 0;
+        var snubbed: u32 = 0;
+        const threshold: f64 = if (std.math.isNan(self.link.ewma_rtt))
+            0.5 else @max(0.25, 4.0 * self.link.ewma_rtt);
+        var it = self.pending.valueIterator();
+        while (it.next()) |p| {
+            if (!std.math.isFinite(p.sent)) continue;
+            const age = now - p.sent;
+            if (age > oldest) oldest = age;
+            if (age > threshold) snubbed += 1;
+        }
+        if (stats) |s| self.link.takeStats(s, @intCast(self.pending.count()), snubbed, oldest * 1000.0);
         return (@as(i64, @intCast(consumed)) << 24) | (status << 16) | n;
+    }
+
+    /// Restart the arrival window for a new stream on this connection.
+    pub fn linkStart(self: *Conn) void {
+        self.link.startStream();
     }
 };
 
@@ -725,12 +963,12 @@ test "refill, drain, complete over a socketpair" {
 
     // A keep-alive after a consumed block ends the batch, as in wire.py.
     var evs: [8]Event = undefined;
-    const d1 = c.drain(8, &evs, 8);
+    const d1 = c.drain(8, &evs, 8, 1.5, null, false);
     try testing.expectEqual(@as(i64, 1), d1 & 0xffff);
     try testing.expectEqual(DRAIN_BUDGET, (d1 >> 16) & 0xff);
     try testing.expectEqual(EV_ACCEPTED, evs[0].flags);
     try testing.expectEqual(@as(f64, 1.5), evs[0].sent);
-    const d = c.drain(8, &evs, 8);
+    const d = c.drain(8, &evs, 8, 1.5, null, false);
     try testing.expectEqual(@as(i64, 1), d & 0xffff);
     try testing.expectEqual(DRAIN_NEED_DATA, (d >> 16) & 0xff);
     try testing.expectEqual(@as(i64, @intCast(w)), (d >> 24) + (d1 >> 24));
@@ -754,7 +992,81 @@ test "refill, drain, complete over a socketpair" {
     @memset(bad[13..], 0);
     _ = sys.write(fds[1], &bad, bad.len);
     _ = c.pump();
-    try testing.expectEqual(E_UNSOLICITED, c.drain(8, &evs, 8));
+    try testing.expectEqual(E_UNSOLICITED, c.drain(8, &evs, 8, 1.5, null, false));
+}
+
+test "drain summary folds accepted blocks into LinkStats" {
+    var fds: [2]i32 = undefined;
+    try testing.expect(posix.errno(sys.socketpair(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0, &fds)) == .SUCCESS);
+    defer _ = sys.close(fds[0]);
+    defer _ = sys.close(fds[1]);
+    const c = Conn.create(fds[0], 1 << 20).?;
+    defer c.destroy();
+
+    const size: u32 = 2 * BLOCK + 7232;
+    var data: [size]u8 = undefined;
+    var rb: [1]u8 = undefined;
+    var fb: [1]u8 = undefined;
+    var st = testPiece(size, &data, &rb, &fb);
+    try testing.expectEqual(@as(i64, 0), c.slotAdd(9, &st, false));
+    c.linkStart();
+    // Choke transitions are sampled at refill; repeats do not double count.
+    _ = c.refill(8, true, 1.0, true);
+    _ = c.refill(8, true, 1.0, true);
+    _ = c.refill(8, false, 1.0, true);
+    try testing.expectEqual(@as(u32, 1), c.link.choke_events);
+    try testing.expectEqual(@as(u32, 1), c.link.unchoke_events);
+    try testing.expectEqual(@as(u64, 3), c.link.requests);
+    try testing.expectEqual(@as(u32, 3), c.link.max_pending);
+    try testing.expectEqual(@as(i64, 0), c.flush());
+
+    // Answer the first two blocks: summary mode emits no per-block events.
+    var frames: [2 * (13 + BLOCK)]u8 = undefined;
+    var w: usize = 0;
+    for ([_]u32{ 0, 1 }) |bi| {
+        const len = st.blockLen(bi);
+        std.mem.writeInt(u32, frames[w..][0..4], 9 + len, .big);
+        frames[w + 4] = 7;
+        std.mem.writeInt(u32, frames[w + 5 ..][0..4], 9, .big);
+        std.mem.writeInt(u32, frames[w + 9 ..][0..4], bi * BLOCK, .big);
+        @memset(frames[w + 13 ..][0..len], @intCast(bi + 1));
+        w += 13 + len;
+    }
+    try testing.expectEqual(@as(isize, @intCast(w)), sys.write(fds[1], &frames, w));
+    _ = c.pump();
+    var evs: [8]Event = undefined;
+    var stats: LinkStats = undefined;
+    const d1 = c.drain(8, &evs, 8, 1.5, &stats, true);
+    try testing.expectEqual(@as(i64, 0), d1 & 0xffff);
+    try testing.expectEqual(@as(u64, 2), stats.blocks);
+    try testing.expectEqual(@as(u64, 2 * BLOCK), stats.bytes);
+    try testing.expectEqual(@as(u32, 1), stats.pending);
+    try testing.expectEqual(@as(f64, 0.5), stats.rtt_min);
+    try testing.expectEqual(@as(f64, 0.5), stats.rtt_last);
+    try testing.expectEqual(@as(u32, 2), stats.arrivals);
+
+    // The last block completes the piece: exactly one summarized event.
+    const len = st.blockLen(2);
+    std.mem.writeInt(u32, frames[0..4], 9 + len, .big);
+    frames[4] = 7;
+    std.mem.writeInt(u32, frames[5..9], 9, .big);
+    std.mem.writeInt(u32, frames[9..13], 2 * BLOCK, .big);
+    @memset(frames[13..][0..len], 3);
+    try testing.expectEqual(@as(isize, @intCast(13 + len)), sys.write(fds[1], &frames, 13 + len));
+    _ = c.pump();
+    const d2 = c.drain(8, &evs, 8, 2.0, &stats, true);
+    try testing.expectEqual(@as(i64, 1), d2 & 0xffff);
+    try testing.expectEqual(DRAIN_COMPLETE, (d2 >> 16) & 0xff);
+    try testing.expectEqual(EV_COMPLETE | EV_ACCEPTED | EV_SUMMARIZED, evs[0].flags);
+    try testing.expectEqual(@as(u64, 1), stats.blocks);
+    try testing.expectEqual(@as(u32, 0), stats.pending);
+    try testing.expectEqual(@as(u64, 3), stats.blocks_seen);
+    try testing.expect(!std.math.isNan(stats.drain_rate));
+
+    // A new stream restarts the arrival window but keeps the RTT estimate.
+    c.linkStart();
+    try testing.expectEqual(@as(u32, 0), c.link.len);
+    try testing.expectEqual(@as(f64, 0.501), c.link.min_rtt);
 }
 
 fn pattern(buf: []u8, seed: u8) void {

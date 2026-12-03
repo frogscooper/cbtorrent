@@ -255,18 +255,20 @@ class NativeConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(f[0] == 13 and f[1] == 6 for f in frames))
         return [f[2:] for f in frames]
 
-    def _stream(self, indices, done, telemetry=None, window=8):
+    def _stream(self, indices, done, telemetry=None, window=8, link_stats=None):
         claims = iter([(i, NativePieceBuffer(self.torrent.piece_size(i))) for i in indices])
 
         async def on_piece(index, data):
             done[index] = bytes(data)
 
         return asyncio.create_task(self.peer.download_stream(
-            lambda: next(claims, None), lambda: window, on_piece, on_telemetry=telemetry, max_pieces=2))
+            lambda: next(claims, None), lambda: window, on_piece, on_telemetry=telemetry,
+            on_link_stats=link_stats, max_pieces=2))
 
     async def test_pipeline_assembles_pieces_and_replays_telemetry(self):
         done, seen = {}, []
-        task = self._stream([0, 1], done, telemetry=lambda *a: seen.append(a))
+        task = self._stream([0, 1], done,
+                            link_stats=lambda stats, now: seen.append((stats.blocks, stats.bytes)))
         requested = await self._requests(6)
         self.assertEqual([(r[0], r[1]) for r in requested[:3]], [(0, 0), (0, 16384), (0, 32768)])
         # Answer out of order, all in one burst, with a keep-alive in between.
@@ -276,10 +278,50 @@ class NativeConnectionTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(task, 3)
         self.assertEqual(done[0], self.payload[:40_000])
         self.assertEqual(done[1], self.payload[40_000:80_000])
-        self.assertEqual(len(seen), 6)
-        self.assertTrue(all(rtt is not None and rtt > 0 for _, _, rtt, _, _ in seen))
+        # Native telemetry arrives as drain aggregates, not one event per block.
+        self.assertTrue(seen)
+        self.assertEqual(sum(blocks for blocks, _ in seen), 6)
+        self.assertEqual(sum(size for _, size in seen), 80_000)
         self.assertEqual(self.peer.metrics.payload_received_bytes, 80_000)
         self.assertEqual(len(self.peer.pending), 0)
+
+    async def test_drain_summary_matches_python_telemetry_and_real_counters(self):
+        from cbtorrent.neural import PeerTelemetry
+        buf = NativePieceBuffer(self.torrent.piece_size(0))
+        self.conn.slot_add(0, buf, False)
+        self.conn.link_start()
+        self.conn.refill(8, True, 0.0, True)   # choked: one choke event
+        self.conn.kick()
+        requested = await self._requests(3)
+        self.conn.refill(8, True, 0.0, True)   # still choked: no new event
+        self.conn.refill(8, False, 0.0, True)  # unchoked: one unchoke event
+        ref = PeerTelemetry()
+        ref.start_stream(0.0)
+        for i, ((piece, offset, length), now) in enumerate(zip(requested, (0.11, 0.27, 0.40))):
+            block = self.payload[offset:offset + length]
+            await self.loop.sock_sendall(self.remote, piece_frame(piece, offset, block))
+            await asyncio.sleep(0.01)
+            events, _status, nbytes, stats = self.conn.drain_pieces(8, now)
+            self.assertGreater(nbytes, 0)
+            ref.record_block(length, max(1e-5, now), 3 - i - 1, now)
+            self.assertEqual(stats.blocks, 1)
+            self.assertEqual(stats.pending, 3 - i - 1)
+            self.assertAlmostEqual(stats.min_rtt, ref.min_rtt, places=9)
+            self.assertAlmostEqual(stats.ewma_rtt, ref.ewma_rtt, places=9)
+            self.assertAlmostEqual(stats.jitter, ref.jitter, places=9)
+            if ref.drain_rate is not None:
+                self.assertAlmostEqual(stats.drain_rate, ref.drain_rate, places=9)
+                self.assertAlmostEqual(stats.short_rate, ref.short_rate, places=9)
+            # Only the final block completes the piece, so only it emits an event.
+            self.assertEqual(len(events), 1 if i == 2 else 0)
+            if events:
+                self.assertEqual(events[0][3] & native.EV_SUMMARIZED, native.EV_SUMMARIZED)
+                self.assertEqual(events[0][3] & native.EV_COMPLETE, native.EV_COMPLETE)
+        self.assertEqual(stats.requests, 3)
+        self.assertEqual(stats.max_pending, 3)
+        self.assertEqual(stats.choke_events, 1)
+        self.assertEqual(stats.unchoke_events, 1)
+        self.assertEqual(stats.blocks_seen, 3)
 
     async def test_unsolicited_block_is_a_protocol_error(self):
         done = {}

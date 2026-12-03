@@ -1130,7 +1130,7 @@ class Peer:
             self.pending.clear()
 
     async def download_stream(self, claim, window, on_piece, *, on_block=None, on_data=None,
-                              on_telemetry=None, on_release=None, max_pieces=3):
+                              on_telemetry=None, on_link_stats=None, on_release=None, max_pieces=3):
         """Fetch pieces back to back on one connection without draining its queue.
 
         claim() returns (index, PieceBuffer) or (index, PieceBuffer, steal_from_back)
@@ -1143,7 +1143,8 @@ class Peer:
         if self._nc is not None:
             return await self._download_stream_native(
                 claim, window, on_piece, on_block=on_block, on_data=on_data,
-                on_telemetry=on_telemetry, on_release=on_release, max_pieces=max_pieces)
+                on_telemetry=on_telemetry, on_link_stats=on_link_stats,
+                on_release=on_release, max_pieces=max_pieces)
         hand = []  # [index, buffer, next block cursor, steal_from_back], in claim order
         hand_by_index = {}  # index -> entry for O(1) piece lookup
         sent_at = {}  # (index, offset) -> perf_counter() when request was queued
@@ -1364,7 +1365,7 @@ class Peer:
             sent_at.clear()
 
     async def _download_stream_native(self, claim, window, on_piece, *, on_block, on_data,
-                                      on_telemetry, on_release, max_pieces):
+                                      on_telemetry, on_link_stats, on_release, max_pieces):
         """download_stream() over the native pipeline; same decisions, same callbacks.
 
         Zig queues REQUESTs from the hand, validates PIECE frames against the
@@ -1380,8 +1381,9 @@ class Peer:
         exhausted = False
         cached_cap = None
         cap_checked_at = 0.0
-        telemetry = on_telemetry is not None
+        telemetry = on_link_stats is not None or on_telemetry is not None
         allowed_synced = False
+        nc.link_start()
 
         def drop(entry):
             hand.remove(entry)
@@ -1476,33 +1478,31 @@ class Peer:
                 drain_budget = max(1, limit // 2)
                 consumed = 0
                 while True:
-                    events, status, nbytes = nc.drain_pieces(drain_budget - consumed)
+                    events, status, nbytes, stats = nc.drain_pieces(
+                        max(1, drain_budget - consumed), perf_counter())
                     if nbytes:
                         metrics.wire_received_bytes += nbytes
                         self.received_bytes += nbytes
                     n = len(events)
-                    if n:
+                    if n or stats.blocks or stats.raced_bytes or stats.no_entry_bytes:
                         self.seen_message = True
-                        consumed += n
-                        metrics.payload_received_bytes += sum(ev[2] for ev in events)
-                        after = nc.pending_len()
-                        for i, (piece, offset, blen, flags, sent) in enumerate(events):
-                            if flags & native.EV_NO_ENTRY:  # another endgame owner finished it
-                                metrics.endgame_duplicate_bytes += blen
+                        consumed += n + stats.blocks
+                        metrics.payload_received_bytes += stats.bytes + stats.raced_bytes + stats.no_entry_bytes
+                        metrics.endgame_duplicate_bytes += stats.raced_bytes + stats.no_entry_bytes
+                        if stats.blocks:
+                            now = perf_counter()
+                            if on_link_stats is not None:
+                                on_link_stats(stats, now)
+                            if on_block is not None:
+                                on_block(-1, stats.bytes)
+                        for piece, offset, blen, flags, _sent in events:
+                            entry = hand_by_index.get(piece)
+                            if entry is None:
                                 continue
-                            entry = hand_by_index[piece]
                             buffer = entry[1]
-                            if flags & native.EV_ACCEPTED:
-                                now = buffer.last_progress = perf_counter()
-                                if telemetry:
-                                    rtt = max(1e-5, now - sent) if sent == sent else None
-                                    on_telemetry(piece, blen, rtt, after + (n - 1 - i), now)
-                                if on_block is not None:
-                                    on_block(piece, blen)
-                                if on_data is not None:
-                                    on_data(piece, offset)
-                            elif flags & native.EV_RACED:
-                                metrics.endgame_duplicate_bytes += blen
+                            if (flags & native.EV_ACCEPTED) and buffer.raced and on_data is not None:
+                                buffer.last_progress = perf_counter()
+                                on_data(piece, offset)
                             if flags & native.EV_COMPLETE:
                                 hand.remove(entry)
                                 hand_by_index.pop(piece, None)

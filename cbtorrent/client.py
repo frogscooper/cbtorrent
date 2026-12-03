@@ -1019,8 +1019,10 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 def on_block(index, size):
                     if hasattr(policy, "record_bytes"):
                         policy.record_bytes(size)
-                    if index == state.index:
+                    if index < 0 or index == state.index:
                         state.received += size
+                        if state.size:
+                            state.received = min(state.size, state.received)
                     now = state.last_progress = perf_counter()
                     delivered[0] += size
                     if endgame and len(remaining) <= slots[0]:
@@ -1030,6 +1032,9 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         delivered[1] = now
                         if policy.abandon(address, delivered[0] / elapsed, make_context(), idle_ready_peers()):
                             raise StreamAbandoned()
+
+                def on_link_stats(stats, now):
+                    policy.record_telemetry_stats(address, stats, now)
 
                 def on_data(index, offset):
                     work = owned.get(index)
@@ -1106,6 +1111,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     claim, lambda: depth_for(address), on_piece,
                     on_block=on_block, on_data=on_data,
                     on_telemetry=on_telemetry if hasattr(policy, "record_telemetry") else None,
+                    on_link_stats=on_link_stats if hasattr(policy, "record_telemetry_stats") else None,
                     on_release=release,
                     max_pieces=(lambda: max_pieces_for(address)) if hasattr(policy, "max_pieces_for") else 3)
         except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
