@@ -943,7 +943,7 @@ no faster (median ratio 1.00 over 8 pairs) though IPv6 carried 24% of bytes.
 **Try yourself:** Run a download with `--report r.json` and compare
 `family_stats` with and without `--no-ipv6`.
 
-## GUI redesign and preferences (PR number pending)
+## [#43](https://github.com/frogscooper/cbtorrent/pull/43) — GUI redesign and preferences
 
 **What changed:** The desktop window now exposes what the engine can do without
 showing it all at once. Everyday actions are one contextual button; network
