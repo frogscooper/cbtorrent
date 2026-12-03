@@ -1089,6 +1089,11 @@ def create_window(torrent: Path | str | None = None, output: Path | None = None,
                 delattr(root, attribute)
         root.destroy()
         theme.fonts.clear()
+        # The window's closures hold its Tk variables in reference cycles. Collect
+        # them now: a later GC pass on a download or hashing thread would stall
+        # that thread inside tkinter.
+        import gc
+        gc.collect()
 
     root.protocol("WM_DELETE_WINDOW", on_close)
 

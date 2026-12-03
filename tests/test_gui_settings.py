@@ -133,7 +133,8 @@ class ControllerTests(unittest.TestCase):
             controller.start(torrent, [("127.0.0.1", 1)], root / "out.bin",
                              encryption="require", transport="tcp", use_webseeds=True,
                              max_connections=12, ipv6=False, item_id="x")
-            controller.join(timeout=5)
+            controller.join(timeout=30)
+        self.assertFalse(controller.busy)
         self.assertEqual(seen["encryption"], "require")
         self.assertEqual(seen["transport"], "tcp")
         self.assertTrue(seen["use_webseeds"])
@@ -151,7 +152,8 @@ class ControllerTests(unittest.TestCase):
         torrent = create(root / "a.bin", root / "a.torrent", piece_length=16384)
         controller = DownloadController()
         controller.start(torrent, [], root / "out.bin", encryption="sometimes", use_trackers=False)
-        controller.join(timeout=5)
+        controller.join(timeout=30)
+        self.assertFalse(controller.busy)
         self.assertEqual(controller.snapshot.status, "error")
         self.assertIn("encryption", controller.snapshot.error)
 
