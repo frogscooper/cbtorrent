@@ -12,7 +12,7 @@ const Conn = conn.Conn;
 const PieceState = conn.PieceState;
 const Event = conn.Event;
 
-pub const ABI_VERSION: u32 = 6;
+pub const ABI_VERSION: u32 = 8;
 
 export fn cb_abi_version() u32 {
     return ABI_VERSION;
@@ -275,8 +275,23 @@ export fn cb_conn_refill(c: *Conn, limit: u32, choked: i32, now: f64, telemetry:
     return c.refill(limit, choked != 0, now, telemetry != 0);
 }
 
-export fn cb_conn_drain(c: *Conn, max_frames: u32, events: [*]Event, max_events: u32) i64 {
-    return c.drain(max_frames, events, max_events);
+export fn cb_conn_drain(c: *Conn, max_frames: u32, events: [*]Event, max_events: u32,
+                        now: f64, stats: ?*conn.LinkStats, summary: i32) i64 {
+    return c.drain(max_frames, events, max_events, now, stats, summary != 0);
+}
+
+export fn cb_conn_link_start(c: *Conn) void {
+    c.linkStart();
+}
+
+/// sizeof(conn.LinkStats) so Python can check its ctypes mirror at load time.
+export fn cb_link_stats_size() u32 {
+    return @sizeOf(conn.LinkStats);
+}
+
+/// sizeof(conn.PieceState) so Python can check its ctypes mirror at load time.
+export fn cb_piece_state_size() u32 {
+    return @sizeOf(conn.PieceState);
 }
 
 export fn cb_piece_accept(st: *PieceState, offset: u32, data: [*]const u8, len: u32) i32 {

@@ -25,7 +25,7 @@ from .titfortat import ChokeController
 from .tracker import announce
 from .utp import UtpEndpoint
 from .webseed import WebSeedClient, WebSeedError
-from .wire import Peer, PieceBuffer, iter_mask_indices, message, open_fast_connection
+from .wire import Peer, PieceBuffer, iter_mask_indices, message, open_fast_connection, recycle_piece_buffer
 
 
 MAX_PARKED_PIECES = 64
@@ -246,7 +246,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     parked = {}
 
     def park(index, work):
-        if work.invalid or not work.received_bytes or index not in remaining or MAX_PARKED_PIECES <= 0:
+        if work.invalid or not work.received_bytes or not work.missing_bytes or index not in remaining or MAX_PARKED_PIECES <= 0:
             return
         while len(parked) >= MAX_PARKED_PIECES:
             parked.pop(next(iter(parked)))
@@ -972,7 +972,22 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 if hasattr(policy, "stream_started"):
                     policy.stream_started(address, make_context())
 
+                pending_commits: list[asyncio.Task] = []
+                commit_error: list[BaseException | None] = [None]
+
+                def _reap_done_commits():
+                    if commit_error[0] is not None:
+                        err = commit_error[0]
+                        commit_error[0] = None
+                        raise err
+                    while pending_commits and pending_commits[0].done():
+                        task = pending_commits.pop(0)
+                        exc = task.exception()
+                        if exc is not None:
+                            raise exc
+
                 def claim():
+                    _reap_done_commits()
                     # The scheduler chose this peer for the first piece; later
                     # pieces need the policy's consent.
                     ctx = make_context()
@@ -1017,10 +1032,17 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                                             torrent.piece_size(index))
 
                 def on_block(index, size):
+                    _reap_done_commits()
                     if hasattr(policy, "record_bytes"):
                         policy.record_bytes(size)
-                    if index == state.index:
+                    if index < 0:
+                        work = owned.get(state.index)
+                        if work is not None:
+                            state.received = work.received_bytes
+                    elif index == state.index:
                         state.received += size
+                        if state.size:
+                            state.received = min(state.size, state.received)
                     now = state.last_progress = perf_counter()
                     delivered[0] += size
                     if endgame and len(remaining) <= slots[0]:
@@ -1031,6 +1053,9 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         if policy.abandon(address, delivered[0] / elapsed, make_context(), idle_ready_peers()):
                             raise StreamAbandoned()
 
+                def on_link_stats(stats, now):
+                    policy.record_telemetry_stats(address, stats, now)
+
                 def on_data(index, offset):
                     work = owned.get(index)
                     if work is not None and work.raced:
@@ -1039,29 +1064,40 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                             if owner != address and other is not None:
                                 other.cancel_block(index, offset)
 
-                async def on_piece(index, data):
+                async def _commit_piece(index, work, data):
                     nonlocal raced
-                    work = owned[index]
-                    if work.invalid or index not in remaining or index in committing:
-                        release(index)
-                        return
-                    step[0] = "verify"
-                    committing.add(index)
                     try:
                         await storage.write_async(index, data)
-                    except ValueError:
+                    except ValueError as err:
                         metrics.hash_failures += 1
                         work.invalid = True
                         for other_task, owner in tuple(tasks.items()):
                             if owner in work.owners and other_task is not asyncio.current_task():
                                 other_task.cancel()
+                        pieces.pop(index, None)
+                        committing.discard(index)
+                        unmark_claimed(index)
+                        schedule_changed.set()
                         if work.raced:
                             raced = True
                             isolated.add(index)
-                            raise MixedPieceError("mixed-source piece hash mismatch; retrying without endgame")
-                        raise ValueError("piece hash mismatch")
+                            wrapped = MixedPieceError("mixed-source piece hash mismatch; retrying without endgame")
+                            if commit_error[0] is None:
+                                commit_error[0] = wrapped
+                            raise wrapped from err
+                        wrapped = ValueError("piece hash mismatch")
+                        if commit_error[0] is None:
+                            commit_error[0] = wrapped
+                        raise wrapped from err
                     except OSError as error:
-                        raise DownloadError(str(error), report()) from error
+                        pieces.pop(index, None)
+                        committing.discard(index)
+                        unmark_claimed(index)
+                        schedule_changed.set()
+                        wrapped = DownloadError(str(error), report())
+                        if commit_error[0] is None:
+                            commit_error[0] = wrapped
+                        raise wrapped from error
                     finally:
                         committing.discard(index)
                     mark_done(index)
@@ -1072,7 +1108,10 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     for other_task, owner in tuple(tasks.items()):
                         if owner in work.owners and other_task is not asyncio.current_task():
                             other_task.cancel()
-                    release(index)
+                    pieces.pop(index, None)
+                    unmark_claimed(index)
+                    if not work.raced:
+                        recycle_piece_buffer(work)
                     now = perf_counter()
                     wire = peer.sent_bytes + peer.received_bytes
                     if not work.raced:
@@ -1085,29 +1124,62 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                             metrics.policy_update_seconds += perf_counter() - update_started
                     mark[0], mark[1] = now, wire
                     deadline.reschedule(asyncio.get_running_loop().time() + piece_timeout)
+                    await server.have(index)
+                    if not peer.writer.is_closing():
+                        try:
+                            if peer.advertise_have_nowait(index):
+                                await peer.drain()
+                        except Exception:
+                            pass
+                    await notify_have(index, exclude=peer)
+                    if progress is not None:
+                        progress(metrics.resumed_bytes + metrics.verified_bytes, torrent.length)
+                    emit()
+                    schedule_changed.set()
+
+                async def on_piece(index, data):
+                    _reap_done_commits()
+                    work = owned.get(index)
+                    if work is None or work.invalid or index not in remaining or index in committing:
+                        release(index)
+                        return
+                    owned.pop(index, None)
+                    work.owners.discard(address)
+                    committing.add(index)
                     if owned:
                         head = next(iter(owned))
                         state.index, state.size = head, torrent.piece_size(head)
                         state.received = owned[head].received_bytes
                     else:
                         state.index = -1
-                    step[0] = "have"
-                    await server.have(index)
-                    await peer.send(message(4, index.to_bytes(4, "big")))
-                    await notify_have(index, exclude=peer)
-                    if progress is not None:
-                        progress(metrics.resumed_bytes + metrics.verified_bytes, torrent.length)
-                    emit()
-                    schedule_changed.set()
-                    step[0] = "piece"
+                    if work.raced:
+                        step[0] = "verify"
+                        await _commit_piece(index, work, data)
+                        step[0] = "piece"
+                        return
+                    while len(pending_commits) >= 4:
+                        await pending_commits.pop(0)
+                    pending_commits.append(asyncio.create_task(_commit_piece(index, work, data)))
 
                 step[0] = "piece"
-                await peer.download_stream(
-                    claim, lambda: depth_for(address), on_piece,
-                    on_block=on_block, on_data=on_data,
-                    on_telemetry=on_telemetry if hasattr(policy, "record_telemetry") else None,
-                    on_release=release,
-                    max_pieces=(lambda: max_pieces_for(address)) if hasattr(policy, "max_pieces_for") else 3)
+                try:
+                    await peer.download_stream(
+                        claim, lambda: depth_for(address), on_piece,
+                        on_block=on_block, on_data=on_data,
+                        on_telemetry=on_telemetry if hasattr(policy, "record_telemetry") else None,
+                        on_link_stats=on_link_stats if hasattr(policy, "record_telemetry_stats") else None,
+                        on_release=release,
+                        max_pieces=(lambda: max_pieces_for(address)) if hasattr(policy, "max_pieces_for") else 3)
+                    while pending_commits:
+                        await pending_commits.pop(0)
+                    if commit_error[0] is not None:
+                        err = commit_error[0]
+                        commit_error[0] = None
+                        raise err
+                finally:
+                    if pending_commits:
+                        await asyncio.gather(*pending_commits, return_exceptions=True)
+                        pending_commits.clear()
         except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
             failed = True
             peer = peer or sessions.get(address)

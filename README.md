@@ -123,6 +123,23 @@ network is usually the bottleneck, so expect lower CPU and faster resume rather
 than faster downloads. What remains per block is the Python stream loop and the
 policy's own telemetry work.
 
+On the `experiment/zig-flownet-speed` branch, native connections aggregate that
+telemetry in Zig. `LinkState` in `native/src/conn.zig` keeps the same rolling
+arrival window and RTT/rate EWMAs as `PeerTelemetry.record_block`, plus real
+request-table counters: pending depth, snubbed requests, oldest outstanding
+request, and choke/unchoke transitions. `drain` folds every accepted block into
+one `LinkStats` struct and, in summary mode, emits events only for piece
+completion or raced pieces, so Python updates FlowNet once per drain batch
+instead of once per block; the hazard feature now includes the measured snub
+fraction. `PeerTelemetry.record_batch` copies Zig's per-block RTT, rate, and
+jitter estimators directly in O(1), and `PieceState.last_progress` is updated in
+Zig on every accepted block (ABI 8). The `benchmark` CLI also includes a
+`--suite throughput` suite (unlimited-rate 64 KiB, 256 KiB, and 1 MiB scenarios
+plus a 12 ms propagation-delay WAN scenario) with `median_throughput_mib_s`
+reported in summary JSON.
+reports. The pure-Python path still records every block, and FlowNet's dense
+layers now use `math.sumprod`.
+
 Downloader CPU outside the data plane is measured with
 `benchmarks/profile_download.py` (`profile` for a cProfile of one download,
 `compare` for a paired A/B of two source trees). Its fixture is swarm-shaped:

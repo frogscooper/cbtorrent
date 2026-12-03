@@ -1,0 +1,2173 @@
+{
+  "schema_version": 4,
+  "suite": "baseline",
+  "seed": 2026,
+  "trials": 5,
+  "size_bytes": 1048576,
+  "code_sha256": "11058b0571dc0691d17b981e128afc5f4a0ecfa508ce9779cb66dec42c1725b3",
+  "policies": [
+    "flownet"
+  ],
+  "python": "3.14.8",
+  "platform": "Linux-7.2.15-4-omarchy-x86_64-with-glibc2.44",
+  "native_core": {
+    "active": true,
+    "sha1_accelerated": true
+  },
+  "concurrency": 2,
+  "pipeline": 8,
+  "scenarios": {
+    "mixed": {
+      "peers": [
+        {
+          "rate": 262144,
+          "latency": 0.002,
+          "delay": 0.0,
+          "corrupt": false
+        },
+        {
+          "rate": 2097152,
+          "latency": 0.002,
+          "delay": 0.0,
+          "corrupt": false
+        },
+        {
+          "rate": 786432,
+          "latency": 0.002,
+          "delay": 0.0,
+          "corrupt": false
+        }
+      ],
+      "changes": [],
+      "size": 1048576,
+      "piece_length": 32768,
+      "concurrency": 2
+    },
+    "uniform": {
+      "peers": [
+        {
+          "rate": 1048576,
+          "latency": 0.002,
+          "delay": 0.0,
+          "corrupt": false
+        },
+        {
+          "rate": 1048576,
+          "latency": 0.002,
+          "delay": 0.0,
+          "corrupt": false
+        },
+        {
+          "rate": 1048576,
+          "latency": 0.002,
+          "delay": 0.0,
+          "corrupt": false
+        }
+      ],
+      "changes": [],
+      "size": 1048576,
+      "piece_length": 32768,
+      "concurrency": 2
+    },
+    "corrupt-peer": {
+      "peers": [
+        {
+          "rate": 2097152,
+          "latency": 0.002,
+          "delay": 0.0,
+          "corrupt": true
+        },
+        {
+          "rate": 524288,
+          "latency": 0.002,
+          "delay": 0.0,
+          "corrupt": false
+        },
+        {
+          "rate": 1048576,
+          "latency": 0.002,
+          "delay": 0.0,
+          "corrupt": false
+        }
+      ],
+      "changes": [],
+      "size": 1048576,
+      "piece_length": 32768,
+      "concurrency": 2
+    }
+  },
+  "note": "Local loopback with application-level rate/delay injection. Not public-swarm evidence. Bootstrap intervals are descriptive, per-scenario, not multiple-comparison corrected.",
+  "summary": [
+    {
+      "scenario": "mixed",
+      "policy": "flownet",
+      "successes": 5,
+      "trials": 5,
+      "median_completion_seconds": 0.4504045569919981,
+      "stdev_completion_seconds": 0.0028222386319496336,
+      "max_completion_seconds": 0.4552519909921102,
+      "median_cpu_seconds": 0.05422886699999996,
+      "stdev_cpu_seconds": 0.001316398722176601,
+      "max_cpu_seconds": 0.05505242599999999,
+      "median_protocol_overhead_bytes": 2745,
+      "stdev_protocol_overhead_bytes": 0.0,
+      "max_protocol_overhead_bytes": 2745,
+      "median_wasted_payload_bytes": 0,
+      "stdev_wasted_payload_bytes": 0.0,
+      "max_wasted_payload_bytes": 0,
+      "median_connections": 3,
+      "stdev_connections": 0.0,
+      "max_connections": 3,
+      "median_policy_seconds": 0.000573266064748168,
+      "stdev_policy_seconds": 7.829579550637871e-05,
+      "max_policy_seconds": 0.000663916056510061,
+      "median_policy_update_seconds": 0.0014402029919438064,
+      "stdev_policy_update_seconds": 6.654164919830584e-05,
+      "max_policy_update_seconds": 0.0014909919118508697,
+      "median_policy_deferrals": 3,
+      "stdev_policy_deferrals": 0.4472135954999579,
+      "max_policy_deferrals": 3,
+      "median_throughput_mib_s": 2.220226204367124
+    },
+    {
+      "scenario": "uniform",
+      "policy": "flownet",
+      "successes": 5,
+      "trials": 5,
+      "median_completion_seconds": 0.4461738520185463,
+      "stdev_completion_seconds": 0.0035284304436966085,
+      "max_completion_seconds": 0.44984311499865726,
+      "median_cpu_seconds": 0.04254170599999996,
+      "stdev_cpu_seconds": 0.000888124962703264,
+      "max_cpu_seconds": 0.043575446999999934,
+      "median_protocol_overhead_bytes": 2745,
+      "stdev_protocol_overhead_bytes": 0.0,
+      "max_protocol_overhead_bytes": 2745,
+      "median_wasted_payload_bytes": 0,
+      "stdev_wasted_payload_bytes": 0.0,
+      "max_wasted_payload_bytes": 0,
+      "median_connections": 3,
+      "stdev_connections": 0.0,
+      "max_connections": 3,
+      "median_policy_seconds": 0.00013023498468101025,
+      "stdev_policy_seconds": 6.7927442212933466e-06,
+      "max_policy_seconds": 0.0001333699910901487,
+      "median_policy_update_seconds": 0.001450532057788223,
+      "stdev_policy_update_seconds": 8.657406403348635e-05,
+      "max_policy_update_seconds": 0.0016095723258331418,
+      "median_policy_deferrals": 0,
+      "stdev_policy_deferrals": 0.0,
+      "max_policy_deferrals": 0,
+      "median_throughput_mib_s": 2.2412788097641196
+    },
+    {
+      "scenario": "corrupt-peer",
+      "policy": "flownet",
+      "successes": 5,
+      "trials": 5,
+      "median_completion_seconds": 1.0306644649826922,
+      "stdev_completion_seconds": 0.0025586320481115936,
+      "max_completion_seconds": 1.0308615799876861,
+      "median_cpu_seconds": 0.06881573000000007,
+      "stdev_cpu_seconds": 0.0028544077139938677,
+      "max_cpu_seconds": 0.071355332,
+      "median_protocol_overhead_bytes": 3174,
+      "stdev_protocol_overhead_bytes": 0.0,
+      "max_protocol_overhead_bytes": 3174,
+      "median_wasted_payload_bytes": 65536,
+      "stdev_wasted_payload_bytes": 0.0,
+      "max_wasted_payload_bytes": 65536,
+      "median_connections": 4,
+      "stdev_connections": 0.0,
+      "max_connections": 4,
+      "median_policy_seconds": 0.0002822089591063559,
+      "stdev_policy_seconds": 6.272727559430473e-05,
+      "max_policy_seconds": 0.0004110010922886431,
+      "median_policy_update_seconds": 0.002231889113318175,
+      "stdev_policy_update_seconds": 0.00019795477578561345,
+      "max_policy_update_seconds": 0.0024345561396330595,
+      "median_policy_deferrals": 0,
+      "stdev_policy_deferrals": 0.4472135954999579,
+      "max_policy_deferrals": 1,
+      "median_throughput_mib_s": 0.9702478682204231
+    }
+  ],
+  "comparisons": [],
+  "runs": [
+    {
+      "scenario": "mixed",
+      "trial": 0,
+      "policy": "flownet",
+      "peer_order": [
+        1,
+        2,
+        0
+      ],
+      "metrics": {
+        "wire_sent_bytes": 1493,
+        "wire_received_bytes": 1049828,
+        "payload_received_bytes": 1048576,
+        "verified_bytes": 1048576,
+        "resumed_bytes": 0,
+        "uploaded_bytes": 0,
+        "tracker_response_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_sent_bytes": 0,
+        "dht_received_bytes": 0,
+        "dht_requests": 0,
+        "dht_failures": 0,
+        "dht_peers": 0,
+        "connections": 3,
+        "incoming_peers": 0,
+        "peer_failures": 0,
+        "hash_failures": 0,
+        "peer_retries": 0,
+        "peers_banned": 0,
+        "endgame_transfers": 0,
+        "endgame_requested_bytes": 0,
+        "endgame_duplicate_bytes": 0,
+        "endgame_verified_bytes": 0,
+        "cancel_requests": 0,
+        "pex_messages_sent": 0,
+        "pex_messages_received": 0,
+        "pex_sent_bytes": 0,
+        "pex_received_bytes": 0,
+        "pex_peers": 0,
+        "lsd_announces": 0,
+        "lsd_sent_bytes": 0,
+        "lsd_received_bytes": 0,
+        "lsd_rejected": 0,
+        "lsd_failures": 0,
+        "lsd_peers": 0,
+        "policy_seconds": 0.0005624741315841675,
+        "policy_update_seconds": 0.0014573769294656813,
+        "policy_deferrals": 3,
+        "complete": true,
+        "elapsed_seconds": 0.4504045569919981,
+        "cpu_seconds": 0.053512391000000006,
+        "protocol_overhead_bytes": 2745,
+        "wasted_payload_bytes": 0,
+        "completion_seconds": 0.4504045569919981,
+        "transport_stats": {
+          "tcp": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493
+          }
+        },
+        "family_stats": {
+          "ipv4": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493,
+            "candidates": 3
+          }
+        },
+        "native_core": true,
+        "policy": "NeuralPolicy",
+        "peer_observations": {
+          "127.0.0.1:33955": {
+            "verified_bytes": 294912,
+            "seconds": 0.43108539597596973,
+            "failures": 0,
+            "samples": 9,
+            "reward_sum": 3.5504899252019446,
+            "wire_bytes": 295452
+          },
+          "127.0.0.1:43369": {
+            "verified_bytes": 655360,
+            "seconds": 0.4417933929944411,
+            "failures": 0,
+            "samples": 20,
+            "reward_sum": 11.710938776248305,
+            "wire_bytes": 656560
+          },
+          "127.0.0.1:45143": {
+            "verified_bytes": 98304,
+            "seconds": 0.3975019979989156,
+            "failures": 0,
+            "samples": 3,
+            "reward_sum": 0.5714333000089096,
+            "wire_bytes": 98484
+          }
+        },
+        "peer_errors": [],
+        "peer_failure_phases": {},
+        "tracker_errors": [],
+        "dht_errors": [],
+        "lsd_errors": [],
+        "port_mapping": null,
+        "policy_diagnostics": {
+          "slots": 32,
+          "accepted_slots": 32,
+          "deferrals": 3,
+          "abandons": 0,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "bufferbloat_events": 0,
+          "congestion_scale": 1.0,
+          "evictions": 0,
+          "active_evictions": 0,
+          "tail_stops": 3,
+          "rotations": 0,
+          "learned_peers": 3,
+          "net_updates": 5,
+          "window_updates": 3,
+          "hazard_updates": 5,
+          "net_ema_log_error": 0.0072,
+          "connect_timeout_s": 1.8,
+          "epochs": [],
+          "median_window": 3
+        }
+      }
+    },
+    {
+      "scenario": "mixed",
+      "trial": 1,
+      "policy": "flownet",
+      "peer_order": [
+        2,
+        1,
+        0
+      ],
+      "metrics": {
+        "wire_sent_bytes": 1493,
+        "wire_received_bytes": 1049828,
+        "payload_received_bytes": 1048576,
+        "verified_bytes": 1048576,
+        "resumed_bytes": 0,
+        "uploaded_bytes": 0,
+        "tracker_response_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_sent_bytes": 0,
+        "dht_received_bytes": 0,
+        "dht_requests": 0,
+        "dht_failures": 0,
+        "dht_peers": 0,
+        "connections": 3,
+        "incoming_peers": 0,
+        "peer_failures": 0,
+        "hash_failures": 0,
+        "peer_retries": 0,
+        "peers_banned": 0,
+        "endgame_transfers": 0,
+        "endgame_requested_bytes": 0,
+        "endgame_duplicate_bytes": 0,
+        "endgame_verified_bytes": 0,
+        "cancel_requests": 0,
+        "pex_messages_sent": 0,
+        "pex_messages_received": 0,
+        "pex_sent_bytes": 0,
+        "pex_received_bytes": 0,
+        "pex_peers": 0,
+        "lsd_announces": 0,
+        "lsd_sent_bytes": 0,
+        "lsd_received_bytes": 0,
+        "lsd_rejected": 0,
+        "lsd_failures": 0,
+        "lsd_peers": 0,
+        "policy_seconds": 0.000573266064748168,
+        "policy_update_seconds": 0.0014370570424944162,
+        "policy_deferrals": 3,
+        "complete": true,
+        "elapsed_seconds": 0.4488837150274776,
+        "cpu_seconds": 0.054347329,
+        "protocol_overhead_bytes": 2745,
+        "wasted_payload_bytes": 0,
+        "completion_seconds": 0.4488837150274776,
+        "transport_stats": {
+          "tcp": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493
+          }
+        },
+        "family_stats": {
+          "ipv4": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493,
+            "candidates": 3
+          }
+        },
+        "native_core": true,
+        "policy": "NeuralPolicy",
+        "peer_observations": {
+          "127.0.0.1:41145": {
+            "verified_bytes": 98304,
+            "seconds": 0.3984971839818172,
+            "failures": 0,
+            "samples": 3,
+            "reward_sum": 0.5702726244794101,
+            "wire_bytes": 98484
+          },
+          "127.0.0.1:38947": {
+            "verified_bytes": 294912,
+            "seconds": 0.43115102004958317,
+            "failures": 0,
+            "samples": 9,
+            "reward_sum": 3.5500590642881855,
+            "wire_bytes": 295452
+          },
+          "127.0.0.1:39847": {
+            "verified_bytes": 655360,
+            "seconds": 0.44249708397546783,
+            "failures": 0,
+            "samples": 20,
+            "reward_sum": 11.703408473226226,
+            "wire_bytes": 656560
+          }
+        },
+        "peer_errors": [],
+        "peer_failure_phases": {},
+        "tracker_errors": [],
+        "dht_errors": [],
+        "lsd_errors": [],
+        "port_mapping": null,
+        "policy_diagnostics": {
+          "slots": 32,
+          "accepted_slots": 32,
+          "deferrals": 3,
+          "abandons": 0,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "bufferbloat_events": 0,
+          "congestion_scale": 1.0,
+          "evictions": 0,
+          "active_evictions": 0,
+          "tail_stops": 3,
+          "rotations": 0,
+          "learned_peers": 3,
+          "net_updates": 5,
+          "window_updates": 3,
+          "hazard_updates": 5,
+          "net_ema_log_error": 0.0101,
+          "connect_timeout_s": 1.8,
+          "epochs": [],
+          "median_window": 3
+        }
+      }
+    },
+    {
+      "scenario": "mixed",
+      "trial": 2,
+      "policy": "flownet",
+      "peer_order": [
+        1,
+        0,
+        2
+      ],
+      "metrics": {
+        "wire_sent_bytes": 1493,
+        "wire_received_bytes": 1049828,
+        "payload_received_bytes": 1048576,
+        "verified_bytes": 1048576,
+        "resumed_bytes": 0,
+        "uploaded_bytes": 0,
+        "tracker_response_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_sent_bytes": 0,
+        "dht_received_bytes": 0,
+        "dht_requests": 0,
+        "dht_failures": 0,
+        "dht_peers": 0,
+        "connections": 3,
+        "incoming_peers": 0,
+        "peer_failures": 0,
+        "hash_failures": 0,
+        "peer_retries": 0,
+        "peers_banned": 0,
+        "endgame_transfers": 0,
+        "endgame_requested_bytes": 0,
+        "endgame_duplicate_bytes": 0,
+        "endgame_verified_bytes": 0,
+        "cancel_requests": 0,
+        "pex_messages_sent": 0,
+        "pex_messages_received": 0,
+        "pex_sent_bytes": 0,
+        "pex_received_bytes": 0,
+        "pex_peers": 0,
+        "lsd_announces": 0,
+        "lsd_sent_bytes": 0,
+        "lsd_received_bytes": 0,
+        "lsd_rejected": 0,
+        "lsd_failures": 0,
+        "lsd_peers": 0,
+        "policy_seconds": 0.0004647900350391865,
+        "policy_update_seconds": 0.0014909919118508697,
+        "policy_deferrals": 2,
+        "complete": true,
+        "elapsed_seconds": 0.452942839008756,
+        "cpu_seconds": 0.051606932999999994,
+        "protocol_overhead_bytes": 2745,
+        "wasted_payload_bytes": 0,
+        "completion_seconds": 0.452942839008756,
+        "transport_stats": {
+          "tcp": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493
+          }
+        },
+        "family_stats": {
+          "ipv4": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493,
+            "candidates": 3
+          }
+        },
+        "native_core": true,
+        "policy": "NeuralPolicy",
+        "peer_observations": {
+          "127.0.0.1:37241": {
+            "verified_bytes": 655360,
+            "seconds": 0.4413247149786912,
+            "failures": 0,
+            "samples": 20,
+            "reward_sum": 11.716692380354145,
+            "wire_bytes": 656560
+          },
+          "127.0.0.1:34733": {
+            "verified_bytes": 294912,
+            "seconds": 0.4319926479947753,
+            "failures": 0,
+            "samples": 9,
+            "reward_sum": 3.5460103678393384,
+            "wire_bytes": 295452
+          },
+          "127.0.0.1:35999": {
+            "verified_bytes": 98304,
+            "seconds": 0.39629628701368347,
+            "failures": 0,
+            "samples": 3,
+            "reward_sum": 0.5728416817107269,
+            "wire_bytes": 98484
+          }
+        },
+        "peer_errors": [],
+        "peer_failure_phases": {},
+        "tracker_errors": [],
+        "dht_errors": [],
+        "lsd_errors": [],
+        "port_mapping": null,
+        "policy_diagnostics": {
+          "slots": 32,
+          "accepted_slots": 32,
+          "deferrals": 2,
+          "abandons": 0,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "bufferbloat_events": 0,
+          "congestion_scale": 1.0,
+          "evictions": 0,
+          "active_evictions": 0,
+          "tail_stops": 3,
+          "rotations": 0,
+          "learned_peers": 3,
+          "net_updates": 5,
+          "window_updates": 2,
+          "hazard_updates": 5,
+          "net_ema_log_error": 0.0182,
+          "connect_timeout_s": 1.8,
+          "epochs": [],
+          "median_window": 3
+        }
+      }
+    },
+    {
+      "scenario": "mixed",
+      "trial": 3,
+      "policy": "flownet",
+      "peer_order": [
+        1,
+        2,
+        0
+      ],
+      "metrics": {
+        "wire_sent_bytes": 1493,
+        "wire_received_bytes": 1049828,
+        "payload_received_bytes": 1048576,
+        "verified_bytes": 1048576,
+        "resumed_bytes": 0,
+        "uploaded_bytes": 0,
+        "tracker_response_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_sent_bytes": 0,
+        "dht_received_bytes": 0,
+        "dht_requests": 0,
+        "dht_failures": 0,
+        "dht_peers": 0,
+        "connections": 3,
+        "incoming_peers": 0,
+        "peer_failures": 0,
+        "hash_failures": 0,
+        "peer_retries": 0,
+        "peers_banned": 0,
+        "endgame_transfers": 0,
+        "endgame_requested_bytes": 0,
+        "endgame_duplicate_bytes": 0,
+        "endgame_verified_bytes": 0,
+        "cancel_requests": 0,
+        "pex_messages_sent": 0,
+        "pex_messages_received": 0,
+        "pex_sent_bytes": 0,
+        "pex_received_bytes": 0,
+        "pex_peers": 0,
+        "lsd_announces": 0,
+        "lsd_sent_bytes": 0,
+        "lsd_received_bytes": 0,
+        "lsd_rejected": 0,
+        "lsd_failures": 0,
+        "lsd_peers": 0,
+        "policy_seconds": 0.000663916056510061,
+        "policy_update_seconds": 0.0013155299820937216,
+        "policy_deferrals": 3,
+        "complete": true,
+        "elapsed_seconds": 0.4552519909921102,
+        "cpu_seconds": 0.05505242599999999,
+        "protocol_overhead_bytes": 2745,
+        "wasted_payload_bytes": 0,
+        "completion_seconds": 0.4552519909921102,
+        "transport_stats": {
+          "tcp": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493
+          }
+        },
+        "family_stats": {
+          "ipv4": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493,
+            "candidates": 3
+          }
+        },
+        "native_core": true,
+        "policy": "NeuralPolicy",
+        "peer_observations": {
+          "127.0.0.1:34713": {
+            "verified_bytes": 655360,
+            "seconds": 0.44368137599667534,
+            "failures": 0,
+            "samples": 20,
+            "reward_sum": 11.690671564784491,
+            "wire_bytes": 656560
+          },
+          "127.0.0.1:42711": {
+            "verified_bytes": 294912,
+            "seconds": 0.42975969100371003,
+            "failures": 0,
+            "samples": 9,
+            "reward_sum": 3.556977377911454,
+            "wire_bytes": 295452
+          },
+          "127.0.0.1:40215": {
+            "verified_bytes": 98304,
+            "seconds": 0.3995848060003482,
+            "failures": 0,
+            "samples": 3,
+            "reward_sum": 0.5690389353969855,
+            "wire_bytes": 98484
+          }
+        },
+        "peer_errors": [],
+        "peer_failure_phases": {},
+        "tracker_errors": [],
+        "dht_errors": [],
+        "lsd_errors": [],
+        "port_mapping": null,
+        "policy_diagnostics": {
+          "slots": 32,
+          "accepted_slots": 32,
+          "deferrals": 3,
+          "abandons": 0,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "bufferbloat_events": 0,
+          "congestion_scale": 1.0,
+          "evictions": 0,
+          "active_evictions": 0,
+          "tail_stops": 3,
+          "rotations": 0,
+          "learned_peers": 3,
+          "net_updates": 5,
+          "window_updates": 1,
+          "hazard_updates": 5,
+          "net_ema_log_error": 0.014,
+          "connect_timeout_s": 1.8,
+          "epochs": [],
+          "median_window": 3
+        }
+      }
+    },
+    {
+      "scenario": "mixed",
+      "trial": 4,
+      "policy": "flownet",
+      "peer_order": [
+        0,
+        1,
+        2
+      ],
+      "metrics": {
+        "wire_sent_bytes": 1493,
+        "wire_received_bytes": 1049828,
+        "payload_received_bytes": 1048576,
+        "verified_bytes": 1048576,
+        "resumed_bytes": 0,
+        "uploaded_bytes": 0,
+        "tracker_response_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_sent_bytes": 0,
+        "dht_received_bytes": 0,
+        "dht_requests": 0,
+        "dht_failures": 0,
+        "dht_peers": 0,
+        "connections": 3,
+        "incoming_peers": 0,
+        "peer_failures": 0,
+        "hash_failures": 0,
+        "peer_retries": 0,
+        "peers_banned": 0,
+        "endgame_transfers": 0,
+        "endgame_requested_bytes": 0,
+        "endgame_duplicate_bytes": 0,
+        "endgame_verified_bytes": 0,
+        "cancel_requests": 0,
+        "pex_messages_sent": 0,
+        "pex_messages_received": 0,
+        "pex_sent_bytes": 0,
+        "pex_received_bytes": 0,
+        "pex_peers": 0,
+        "lsd_announces": 0,
+        "lsd_sent_bytes": 0,
+        "lsd_received_bytes": 0,
+        "lsd_rejected": 0,
+        "lsd_failures": 0,
+        "lsd_peers": 0,
+        "policy_seconds": 0.0006421439466066658,
+        "policy_update_seconds": 0.0014402029919438064,
+        "policy_deferrals": 3,
+        "complete": true,
+        "elapsed_seconds": 0.4486680699628778,
+        "cpu_seconds": 0.05422886699999996,
+        "protocol_overhead_bytes": 2745,
+        "wasted_payload_bytes": 0,
+        "completion_seconds": 0.4486680699628778,
+        "transport_stats": {
+          "tcp": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493
+          }
+        },
+        "family_stats": {
+          "ipv4": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493,
+            "candidates": 3
+          }
+        },
+        "native_core": true,
+        "policy": "NeuralPolicy",
+        "peer_observations": {
+          "127.0.0.1:42259": {
+            "verified_bytes": 98304,
+            "seconds": 0.399045083031524,
+            "failures": 0,
+            "samples": 3,
+            "reward_sum": 0.5696283323810803,
+            "wire_bytes": 98484
+          },
+          "127.0.0.1:36895": {
+            "verified_bytes": 294912,
+            "seconds": 0.42904728499706835,
+            "failures": 0,
+            "samples": 9,
+            "reward_sum": 3.5606265602400606,
+            "wire_bytes": 295452
+          },
+          "127.0.0.1:43977": {
+            "verified_bytes": 655360,
+            "seconds": 0.4423191800015047,
+            "failures": 0,
+            "samples": 20,
+            "reward_sum": 11.705542492105199,
+            "wire_bytes": 656560
+          }
+        },
+        "peer_errors": [],
+        "peer_failure_phases": {},
+        "tracker_errors": [],
+        "dht_errors": [],
+        "lsd_errors": [],
+        "port_mapping": null,
+        "policy_diagnostics": {
+          "slots": 32,
+          "accepted_slots": 32,
+          "deferrals": 3,
+          "abandons": 0,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "bufferbloat_events": 0,
+          "congestion_scale": 1.0,
+          "evictions": 0,
+          "active_evictions": 0,
+          "tail_stops": 3,
+          "rotations": 0,
+          "learned_peers": 3,
+          "net_updates": 5,
+          "window_updates": 3,
+          "hazard_updates": 5,
+          "net_ema_log_error": 0.0074,
+          "connect_timeout_s": 1.8,
+          "epochs": [],
+          "median_window": 3
+        }
+      }
+    },
+    {
+      "scenario": "uniform",
+      "trial": 0,
+      "policy": "flownet",
+      "peer_order": [
+        2,
+        1,
+        0
+      ],
+      "metrics": {
+        "wire_sent_bytes": 1493,
+        "wire_received_bytes": 1049828,
+        "payload_received_bytes": 1048576,
+        "verified_bytes": 1048576,
+        "resumed_bytes": 0,
+        "uploaded_bytes": 0,
+        "tracker_response_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_sent_bytes": 0,
+        "dht_received_bytes": 0,
+        "dht_requests": 0,
+        "dht_failures": 0,
+        "dht_peers": 0,
+        "connections": 3,
+        "incoming_peers": 0,
+        "peer_failures": 0,
+        "hash_failures": 0,
+        "peer_retries": 0,
+        "peers_banned": 0,
+        "endgame_transfers": 0,
+        "endgame_requested_bytes": 0,
+        "endgame_duplicate_bytes": 0,
+        "endgame_verified_bytes": 0,
+        "cancel_requests": 0,
+        "pex_messages_sent": 0,
+        "pex_messages_received": 0,
+        "pex_sent_bytes": 0,
+        "pex_received_bytes": 0,
+        "pex_peers": 0,
+        "lsd_announces": 0,
+        "lsd_sent_bytes": 0,
+        "lsd_received_bytes": 0,
+        "lsd_rejected": 0,
+        "lsd_failures": 0,
+        "lsd_peers": 0,
+        "policy_seconds": 0.0001333699910901487,
+        "policy_update_seconds": 0.0016095723258331418,
+        "policy_deferrals": 0,
+        "complete": true,
+        "elapsed_seconds": 0.44984311499865726,
+        "cpu_seconds": 0.043430048,
+        "protocol_overhead_bytes": 2745,
+        "wasted_payload_bytes": 0,
+        "completion_seconds": 0.44984311499865726,
+        "transport_stats": {
+          "tcp": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493
+          }
+        },
+        "family_stats": {
+          "ipv4": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493,
+            "candidates": 3
+          }
+        },
+        "native_core": true,
+        "policy": "NeuralPolicy",
+        "peer_observations": {
+          "127.0.0.1:39255": {
+            "verified_bytes": 360448,
+            "seconds": 0.4380281109479256,
+            "failures": 0,
+            "samples": 11,
+            "reward_sum": 4.833847432986473,
+            "wire_bytes": 361108
+          },
+          "127.0.0.1:39977": {
+            "verified_bytes": 360448,
+            "seconds": 0.43734604195924476,
+            "failures": 0,
+            "samples": 11,
+            "reward_sum": 4.837889136626526,
+            "wire_bytes": 361108
+          },
+          "127.0.0.1:44441": {
+            "verified_bytes": 327680,
+            "seconds": 0.3975614599767141,
+            "failures": 0,
+            "samples": 10,
+            "reward_sum": 4.39816628684227,
+            "wire_bytes": 328280
+          }
+        },
+        "peer_errors": [],
+        "peer_failure_phases": {},
+        "tracker_errors": [],
+        "dht_errors": [],
+        "lsd_errors": [],
+        "port_mapping": null,
+        "policy_diagnostics": {
+          "slots": 32,
+          "accepted_slots": 32,
+          "deferrals": 0,
+          "abandons": 0,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "bufferbloat_events": 0,
+          "congestion_scale": 1.0,
+          "evictions": 0,
+          "active_evictions": 0,
+          "tail_stops": 3,
+          "rotations": 0,
+          "learned_peers": 3,
+          "net_updates": 6,
+          "window_updates": 1,
+          "hazard_updates": 6,
+          "net_ema_log_error": 0.0302,
+          "connect_timeout_s": 1.8,
+          "epochs": [],
+          "median_window": 3
+        }
+      }
+    },
+    {
+      "scenario": "uniform",
+      "trial": 1,
+      "policy": "flownet",
+      "peer_order": [
+        2,
+        0,
+        1
+      ],
+      "metrics": {
+        "wire_sent_bytes": 1493,
+        "wire_received_bytes": 1049828,
+        "payload_received_bytes": 1048576,
+        "verified_bytes": 1048576,
+        "resumed_bytes": 0,
+        "uploaded_bytes": 0,
+        "tracker_response_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_sent_bytes": 0,
+        "dht_received_bytes": 0,
+        "dht_requests": 0,
+        "dht_failures": 0,
+        "dht_peers": 0,
+        "connections": 3,
+        "incoming_peers": 0,
+        "peer_failures": 0,
+        "hash_failures": 0,
+        "peer_retries": 0,
+        "peers_banned": 0,
+        "endgame_transfers": 0,
+        "endgame_requested_bytes": 0,
+        "endgame_duplicate_bytes": 0,
+        "endgame_verified_bytes": 0,
+        "cancel_requests": 0,
+        "pex_messages_sent": 0,
+        "pex_messages_received": 0,
+        "pex_sent_bytes": 0,
+        "pex_received_bytes": 0,
+        "pex_peers": 0,
+        "lsd_announces": 0,
+        "lsd_sent_bytes": 0,
+        "lsd_received_bytes": 0,
+        "lsd_rejected": 0,
+        "lsd_failures": 0,
+        "lsd_peers": 0,
+        "policy_seconds": 0.00011654803529381752,
+        "policy_update_seconds": 0.001450532057788223,
+        "policy_deferrals": 0,
+        "complete": true,
+        "elapsed_seconds": 0.4490341679775156,
+        "cpu_seconds": 0.04139717500000001,
+        "protocol_overhead_bytes": 2745,
+        "wasted_payload_bytes": 0,
+        "completion_seconds": 0.4490341679775156,
+        "transport_stats": {
+          "tcp": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493
+          }
+        },
+        "family_stats": {
+          "ipv4": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493,
+            "candidates": 3
+          }
+        },
+        "native_core": true,
+        "policy": "NeuralPolicy",
+        "peer_observations": {
+          "127.0.0.1:37417": {
+            "verified_bytes": 360448,
+            "seconds": 0.4377226590295322,
+            "failures": 0,
+            "samples": 11,
+            "reward_sum": 4.835855392909318,
+            "wire_bytes": 361108
+          },
+          "127.0.0.1:37495": {
+            "verified_bytes": 360448,
+            "seconds": 0.43745910399593413,
+            "failures": 0,
+            "samples": 11,
+            "reward_sum": 4.837305217254572,
+            "wire_bytes": 361108
+          },
+          "127.0.0.1:41139": {
+            "verified_bytes": 327680,
+            "seconds": 0.39709599799243733,
+            "failures": 0,
+            "samples": 10,
+            "reward_sum": 4.401522330805599,
+            "wire_bytes": 328280
+          }
+        },
+        "peer_errors": [],
+        "peer_failure_phases": {},
+        "tracker_errors": [],
+        "dht_errors": [],
+        "lsd_errors": [],
+        "port_mapping": null,
+        "policy_diagnostics": {
+          "slots": 32,
+          "accepted_slots": 32,
+          "deferrals": 0,
+          "abandons": 0,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "bufferbloat_events": 0,
+          "congestion_scale": 1.0,
+          "evictions": 0,
+          "active_evictions": 0,
+          "tail_stops": 3,
+          "rotations": 0,
+          "learned_peers": 3,
+          "net_updates": 6,
+          "window_updates": 2,
+          "hazard_updates": 6,
+          "net_ema_log_error": 0.0205,
+          "connect_timeout_s": 1.8,
+          "epochs": [],
+          "median_window": 3
+        }
+      }
+    },
+    {
+      "scenario": "uniform",
+      "trial": 2,
+      "policy": "flownet",
+      "peer_order": [
+        0,
+        2,
+        1
+      ],
+      "metrics": {
+        "wire_sent_bytes": 1493,
+        "wire_received_bytes": 1049828,
+        "payload_received_bytes": 1048576,
+        "verified_bytes": 1048576,
+        "resumed_bytes": 0,
+        "uploaded_bytes": 0,
+        "tracker_response_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_sent_bytes": 0,
+        "dht_received_bytes": 0,
+        "dht_requests": 0,
+        "dht_failures": 0,
+        "dht_peers": 0,
+        "connections": 3,
+        "incoming_peers": 0,
+        "peer_failures": 0,
+        "hash_failures": 0,
+        "peer_retries": 0,
+        "peers_banned": 0,
+        "endgame_transfers": 0,
+        "endgame_requested_bytes": 0,
+        "endgame_duplicate_bytes": 0,
+        "endgame_verified_bytes": 0,
+        "cancel_requests": 0,
+        "pex_messages_sent": 0,
+        "pex_messages_received": 0,
+        "pex_sent_bytes": 0,
+        "pex_received_bytes": 0,
+        "pex_peers": 0,
+        "lsd_announces": 0,
+        "lsd_sent_bytes": 0,
+        "lsd_received_bytes": 0,
+        "lsd_rejected": 0,
+        "lsd_failures": 0,
+        "lsd_peers": 0,
+        "policy_seconds": 0.00013023498468101025,
+        "policy_update_seconds": 0.0013836637372151017,
+        "policy_deferrals": 0,
+        "complete": true,
+        "elapsed_seconds": 0.4461738520185463,
+        "cpu_seconds": 0.043575446999999934,
+        "protocol_overhead_bytes": 2745,
+        "wasted_payload_bytes": 0,
+        "completion_seconds": 0.4461738520185463,
+        "transport_stats": {
+          "tcp": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493
+          }
+        },
+        "family_stats": {
+          "ipv4": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493,
+            "candidates": 3
+          }
+        },
+        "native_core": true,
+        "policy": "NeuralPolicy",
+        "peer_observations": {
+          "127.0.0.1:43471": {
+            "verified_bytes": 360448,
+            "seconds": 0.4326766629819758,
+            "failures": 0,
+            "samples": 11,
+            "reward_sum": 4.869190600270391,
+            "wire_bytes": 361108
+          },
+          "127.0.0.1:39133": {
+            "verified_bytes": 360448,
+            "seconds": 0.43438092002179474,
+            "failures": 0,
+            "samples": 11,
+            "reward_sum": 4.8575535360320234,
+            "wire_bytes": 361108
+          },
+          "127.0.0.1:46433": {
+            "verified_bytes": 327680,
+            "seconds": 0.39725129900034517,
+            "failures": 0,
+            "samples": 10,
+            "reward_sum": 4.400665690223487,
+            "wire_bytes": 328280
+          }
+        },
+        "peer_errors": [],
+        "peer_failure_phases": {},
+        "tracker_errors": [],
+        "dht_errors": [],
+        "lsd_errors": [],
+        "port_mapping": null,
+        "policy_diagnostics": {
+          "slots": 32,
+          "accepted_slots": 32,
+          "deferrals": 0,
+          "abandons": 0,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "bufferbloat_events": 0,
+          "congestion_scale": 1.0,
+          "evictions": 0,
+          "active_evictions": 0,
+          "tail_stops": 3,
+          "rotations": 0,
+          "learned_peers": 3,
+          "net_updates": 6,
+          "window_updates": 0,
+          "hazard_updates": 6,
+          "net_ema_log_error": 0.0237,
+          "connect_timeout_s": 1.8,
+          "epochs": [],
+          "median_window": 3
+        }
+      }
+    },
+    {
+      "scenario": "uniform",
+      "trial": 3,
+      "policy": "flownet",
+      "peer_order": [
+        2,
+        0,
+        1
+      ],
+      "metrics": {
+        "wire_sent_bytes": 1493,
+        "wire_received_bytes": 1049828,
+        "payload_received_bytes": 1048576,
+        "verified_bytes": 1048576,
+        "resumed_bytes": 0,
+        "uploaded_bytes": 0,
+        "tracker_response_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_sent_bytes": 0,
+        "dht_received_bytes": 0,
+        "dht_requests": 0,
+        "dht_failures": 0,
+        "dht_peers": 0,
+        "connections": 3,
+        "incoming_peers": 0,
+        "peer_failures": 0,
+        "hash_failures": 0,
+        "peer_retries": 0,
+        "peers_banned": 0,
+        "endgame_transfers": 0,
+        "endgame_requested_bytes": 0,
+        "endgame_duplicate_bytes": 0,
+        "endgame_verified_bytes": 0,
+        "cancel_requests": 0,
+        "pex_messages_sent": 0,
+        "pex_messages_received": 0,
+        "pex_sent_bytes": 0,
+        "pex_received_bytes": 0,
+        "pex_peers": 0,
+        "lsd_announces": 0,
+        "lsd_sent_bytes": 0,
+        "lsd_received_bytes": 0,
+        "lsd_rejected": 0,
+        "lsd_failures": 0,
+        "lsd_peers": 0,
+        "policy_seconds": 0.0001324079930782318,
+        "policy_update_seconds": 0.0014184031169861555,
+        "policy_deferrals": 0,
+        "complete": true,
+        "elapsed_seconds": 0.4461675109923817,
+        "cpu_seconds": 0.04254170599999996,
+        "protocol_overhead_bytes": 2745,
+        "wasted_payload_bytes": 0,
+        "completion_seconds": 0.4461675109923817,
+        "transport_stats": {
+          "tcp": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493
+          }
+        },
+        "family_stats": {
+          "ipv4": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493,
+            "candidates": 3
+          }
+        },
+        "native_core": true,
+        "policy": "NeuralPolicy",
+        "peer_observations": {
+          "127.0.0.1:43933": {
+            "verified_bytes": 360448,
+            "seconds": 0.43454485799884424,
+            "failures": 0,
+            "samples": 11,
+            "reward_sum": 4.856412996313059,
+            "wire_bytes": 361108
+          },
+          "127.0.0.1:44873": {
+            "verified_bytes": 360448,
+            "seconds": 0.4346187969786115,
+            "failures": 0,
+            "samples": 11,
+            "reward_sum": 4.855897198152554,
+            "wire_bytes": 361108
+          },
+          "127.0.0.1:38643": {
+            "verified_bytes": 327680,
+            "seconds": 0.39390677597839385,
+            "failures": 0,
+            "samples": 10,
+            "reward_sum": 4.42192221317928,
+            "wire_bytes": 328280
+          }
+        },
+        "peer_errors": [],
+        "peer_failure_phases": {},
+        "tracker_errors": [],
+        "dht_errors": [],
+        "lsd_errors": [],
+        "port_mapping": null,
+        "policy_diagnostics": {
+          "slots": 32,
+          "accepted_slots": 32,
+          "deferrals": 0,
+          "abandons": 0,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "bufferbloat_events": 0,
+          "congestion_scale": 1.0,
+          "evictions": 0,
+          "active_evictions": 0,
+          "tail_stops": 3,
+          "rotations": 0,
+          "learned_peers": 3,
+          "net_updates": 6,
+          "window_updates": 0,
+          "hazard_updates": 6,
+          "net_ema_log_error": 0.0119,
+          "connect_timeout_s": 1.8,
+          "epochs": [],
+          "median_window": 3
+        }
+      }
+    },
+    {
+      "scenario": "uniform",
+      "trial": 4,
+      "policy": "flownet",
+      "peer_order": [
+        1,
+        0,
+        2
+      ],
+      "metrics": {
+        "wire_sent_bytes": 1493,
+        "wire_received_bytes": 1049828,
+        "payload_received_bytes": 1048576,
+        "verified_bytes": 1048576,
+        "resumed_bytes": 0,
+        "uploaded_bytes": 0,
+        "tracker_response_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_sent_bytes": 0,
+        "dht_received_bytes": 0,
+        "dht_requests": 0,
+        "dht_failures": 0,
+        "dht_peers": 0,
+        "connections": 3,
+        "incoming_peers": 0,
+        "peer_failures": 0,
+        "hash_failures": 0,
+        "peer_retries": 0,
+        "peers_banned": 0,
+        "endgame_transfers": 0,
+        "endgame_requested_bytes": 0,
+        "endgame_duplicate_bytes": 0,
+        "endgame_verified_bytes": 0,
+        "cancel_requests": 0,
+        "pex_messages_sent": 0,
+        "pex_messages_received": 0,
+        "pex_sent_bytes": 0,
+        "pex_received_bytes": 0,
+        "pex_peers": 0,
+        "lsd_announces": 0,
+        "lsd_sent_bytes": 0,
+        "lsd_received_bytes": 0,
+        "lsd_rejected": 0,
+        "lsd_failures": 0,
+        "lsd_peers": 0,
+        "policy_seconds": 0.00012759905075654387,
+        "policy_update_seconds": 0.0014552887296304107,
+        "policy_deferrals": 0,
+        "complete": true,
+        "elapsed_seconds": 0.440841139992699,
+        "cpu_seconds": 0.04232002999999995,
+        "protocol_overhead_bytes": 2745,
+        "wasted_payload_bytes": 0,
+        "completion_seconds": 0.440841139992699,
+        "transport_stats": {
+          "tcp": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493
+          }
+        },
+        "family_stats": {
+          "ipv4": {
+            "connections": 3,
+            "wire_received_bytes": 1049828,
+            "wire_sent_bytes": 1493,
+            "candidates": 3
+          }
+        },
+        "native_core": true,
+        "policy": "NeuralPolicy",
+        "peer_observations": {
+          "127.0.0.1:34809": {
+            "verified_bytes": 360448,
+            "seconds": 0.4351245060097426,
+            "failures": 0,
+            "samples": 11,
+            "reward_sum": 4.852998868100461,
+            "wire_bytes": 361108
+          },
+          "127.0.0.1:41693": {
+            "verified_bytes": 360448,
+            "seconds": 0.4348509120172821,
+            "failures": 0,
+            "samples": 11,
+            "reward_sum": 4.854835409542325,
+            "wire_bytes": 361108
+          },
+          "127.0.0.1:42487": {
+            "verified_bytes": 327680,
+            "seconds": 0.39666050096275285,
+            "failures": 0,
+            "samples": 10,
+            "reward_sum": 4.404460146384022,
+            "wire_bytes": 328280
+          }
+        },
+        "peer_errors": [],
+        "peer_failure_phases": {},
+        "tracker_errors": [],
+        "dht_errors": [],
+        "lsd_errors": [],
+        "port_mapping": null,
+        "policy_diagnostics": {
+          "slots": 32,
+          "accepted_slots": 32,
+          "deferrals": 0,
+          "abandons": 0,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "bufferbloat_events": 0,
+          "congestion_scale": 1.0,
+          "evictions": 0,
+          "active_evictions": 0,
+          "tail_stops": 3,
+          "rotations": 0,
+          "learned_peers": 3,
+          "net_updates": 6,
+          "window_updates": 0,
+          "hazard_updates": 6,
+          "net_ema_log_error": 0.0195,
+          "connect_timeout_s": 1.8,
+          "epochs": [],
+          "median_window": 3
+        }
+      }
+    },
+    {
+      "scenario": "corrupt-peer",
+      "trial": 0,
+      "policy": "flownet",
+      "peer_order": [
+        1,
+        2,
+        0
+      ],
+      "metrics": {
+        "wire_sent_bytes": 1730,
+        "wire_received_bytes": 1115556,
+        "payload_received_bytes": 1114112,
+        "verified_bytes": 1048576,
+        "resumed_bytes": 0,
+        "uploaded_bytes": 0,
+        "tracker_response_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_sent_bytes": 0,
+        "dht_received_bytes": 0,
+        "dht_requests": 0,
+        "dht_failures": 0,
+        "dht_peers": 0,
+        "connections": 4,
+        "incoming_peers": 0,
+        "peer_failures": 2,
+        "hash_failures": 2,
+        "peer_retries": 1,
+        "peers_banned": 1,
+        "endgame_transfers": 0,
+        "endgame_requested_bytes": 0,
+        "endgame_duplicate_bytes": 0,
+        "endgame_verified_bytes": 0,
+        "cancel_requests": 1,
+        "pex_messages_sent": 0,
+        "pex_messages_received": 0,
+        "pex_sent_bytes": 0,
+        "pex_received_bytes": 0,
+        "pex_peers": 0,
+        "lsd_announces": 0,
+        "lsd_sent_bytes": 0,
+        "lsd_received_bytes": 0,
+        "lsd_rejected": 0,
+        "lsd_failures": 0,
+        "lsd_peers": 0,
+        "policy_seconds": 0.0002822089591063559,
+        "policy_update_seconds": 0.002231889113318175,
+        "policy_deferrals": 0,
+        "complete": true,
+        "elapsed_seconds": 1.0306644649826922,
+        "cpu_seconds": 0.06354844700000006,
+        "protocol_overhead_bytes": 3174,
+        "wasted_payload_bytes": 65536,
+        "completion_seconds": 1.0306644649826922,
+        "transport_stats": {
+          "tcp": {
+            "connections": 4,
+            "wire_received_bytes": 1115556,
+            "wire_sent_bytes": 1730
+          }
+        },
+        "family_stats": {
+          "ipv4": {
+            "connections": 4,
+            "wire_received_bytes": 1115556,
+            "wire_sent_bytes": 1730,
+            "candidates": 3
+          }
+        },
+        "native_core": true,
+        "policy": "NeuralPolicy",
+        "peer_observations": {
+          "127.0.0.1:45303": {
+            "verified_bytes": 229376,
+            "seconds": 0.5166691340273246,
+            "failures": 1,
+            "samples": 8,
+            "reward_sum": 2.1824665209971466,
+            "wire_bytes": 246210
+          },
+          "127.0.0.1:42199": {
+            "verified_bytes": 819200,
+            "seconds": 0.9773697700002231,
+            "failures": 0,
+            "samples": 25,
+            "reward_sum": 11.098566575620069,
+            "wire_bytes": 820700
+          },
+          "127.0.0.1:37721": {
+            "verified_bytes": 0,
+            "seconds": 0.03284080600133166,
+            "failures": 1,
+            "samples": 1,
+            "reward_sum": 0.0,
+            "wire_bytes": 49276
+          }
+        },
+        "peer_errors": [
+          "127.0.0.1:37721: piece: piece 3: piece hash mismatch",
+          "127.0.0.1:45303: verify: mixed-source piece hash mismatch; retrying without endgame"
+        ],
+        "peer_failure_phases": {
+          "piece": 1,
+          "verify": 1
+        },
+        "tracker_errors": [],
+        "dht_errors": [],
+        "lsd_errors": [],
+        "port_mapping": null,
+        "policy_diagnostics": {
+          "slots": 48,
+          "accepted_slots": 32,
+          "deferrals": 0,
+          "abandons": 0,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "bufferbloat_events": 0,
+          "congestion_scale": 1.0,
+          "evictions": 0,
+          "active_evictions": 0,
+          "tail_stops": 1,
+          "rotations": 0,
+          "learned_peers": 2,
+          "net_updates": 8,
+          "window_updates": 4,
+          "hazard_updates": 8,
+          "net_ema_log_error": 0.0164,
+          "connect_timeout_s": 1.8,
+          "epochs": [
+            [
+              32,
+              1089479
+            ]
+          ],
+          "median_window": 3
+        }
+      }
+    },
+    {
+      "scenario": "corrupt-peer",
+      "trial": 1,
+      "policy": "flownet",
+      "peer_order": [
+        0,
+        1,
+        2
+      ],
+      "metrics": {
+        "wire_sent_bytes": 1730,
+        "wire_received_bytes": 1115556,
+        "payload_received_bytes": 1114112,
+        "verified_bytes": 1048576,
+        "resumed_bytes": 0,
+        "uploaded_bytes": 0,
+        "tracker_response_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_sent_bytes": 0,
+        "dht_received_bytes": 0,
+        "dht_requests": 0,
+        "dht_failures": 0,
+        "dht_peers": 0,
+        "connections": 4,
+        "incoming_peers": 0,
+        "peer_failures": 2,
+        "hash_failures": 2,
+        "peer_retries": 1,
+        "peers_banned": 1,
+        "endgame_transfers": 0,
+        "endgame_requested_bytes": 0,
+        "endgame_duplicate_bytes": 0,
+        "endgame_verified_bytes": 0,
+        "cancel_requests": 1,
+        "pex_messages_sent": 0,
+        "pex_messages_received": 0,
+        "pex_sent_bytes": 0,
+        "pex_received_bytes": 0,
+        "pex_peers": 0,
+        "lsd_announces": 0,
+        "lsd_sent_bytes": 0,
+        "lsd_received_bytes": 0,
+        "lsd_rejected": 0,
+        "lsd_failures": 0,
+        "lsd_peers": 0,
+        "policy_seconds": 0.0004110010922886431,
+        "policy_update_seconds": 0.001926966942846775,
+        "policy_deferrals": 1,
+        "complete": true,
+        "elapsed_seconds": 1.030805860995315,
+        "cpu_seconds": 0.071355332,
+        "protocol_overhead_bytes": 3174,
+        "wasted_payload_bytes": 65536,
+        "completion_seconds": 1.030805860995315,
+        "transport_stats": {
+          "tcp": {
+            "connections": 4,
+            "wire_received_bytes": 1115556,
+            "wire_sent_bytes": 1730
+          }
+        },
+        "family_stats": {
+          "ipv4": {
+            "connections": 4,
+            "wire_received_bytes": 1115556,
+            "wire_sent_bytes": 1730,
+            "candidates": 3
+          }
+        },
+        "native_core": true,
+        "policy": "NeuralPolicy",
+        "peer_observations": {
+          "127.0.0.1:35183": {
+            "verified_bytes": 0,
+            "seconds": 0.033509920991491526,
+            "failures": 1,
+            "samples": 1,
+            "reward_sum": 0.0,
+            "wire_bytes": 49276
+          },
+          "127.0.0.1:41829": {
+            "verified_bytes": 196608,
+            "seconds": 0.4542909099836834,
+            "failures": 1,
+            "samples": 7,
+            "reward_sum": 1.8508051828765613,
+            "wire_bytes": 213382
+          },
+          "127.0.0.1:38717": {
+            "verified_bytes": 851968,
+            "seconds": 1.0185224290471524,
+            "failures": 0,
+            "samples": 26,
+            "reward_sum": 11.529341446908354,
+            "wire_bytes": 853528
+          }
+        },
+        "peer_errors": [
+          "127.0.0.1:35183: piece: piece 3: piece hash mismatch",
+          "127.0.0.1:41829: verify: mixed-source piece hash mismatch; retrying without endgame"
+        ],
+        "peer_failure_phases": {
+          "piece": 1,
+          "verify": 1
+        },
+        "tracker_errors": [],
+        "dht_errors": [],
+        "lsd_errors": [],
+        "port_mapping": null,
+        "policy_diagnostics": {
+          "slots": 48,
+          "accepted_slots": 32,
+          "deferrals": 1,
+          "abandons": 0,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "bufferbloat_events": 0,
+          "congestion_scale": 1.0,
+          "evictions": 0,
+          "active_evictions": 0,
+          "tail_stops": 2,
+          "rotations": 0,
+          "learned_peers": 2,
+          "net_updates": 7,
+          "window_updates": 5,
+          "hazard_updates": 7,
+          "net_ema_log_error": 0.027,
+          "connect_timeout_s": 1.8,
+          "epochs": [
+            [
+              32,
+              1089815
+            ]
+          ],
+          "median_window": 3
+        }
+      }
+    },
+    {
+      "scenario": "corrupt-peer",
+      "trial": 2,
+      "policy": "flownet",
+      "peer_order": [
+        1,
+        2,
+        0
+      ],
+      "metrics": {
+        "wire_sent_bytes": 1730,
+        "wire_received_bytes": 1115556,
+        "payload_received_bytes": 1114112,
+        "verified_bytes": 1048576,
+        "resumed_bytes": 0,
+        "uploaded_bytes": 0,
+        "tracker_response_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_sent_bytes": 0,
+        "dht_received_bytes": 0,
+        "dht_requests": 0,
+        "dht_failures": 0,
+        "dht_peers": 0,
+        "connections": 4,
+        "incoming_peers": 0,
+        "peer_failures": 2,
+        "hash_failures": 2,
+        "peer_retries": 1,
+        "peers_banned": 1,
+        "endgame_transfers": 0,
+        "endgame_requested_bytes": 0,
+        "endgame_duplicate_bytes": 0,
+        "endgame_verified_bytes": 0,
+        "cancel_requests": 1,
+        "pex_messages_sent": 0,
+        "pex_messages_received": 0,
+        "pex_sent_bytes": 0,
+        "pex_received_bytes": 0,
+        "pex_peers": 0,
+        "lsd_announces": 0,
+        "lsd_sent_bytes": 0,
+        "lsd_received_bytes": 0,
+        "lsd_rejected": 0,
+        "lsd_failures": 0,
+        "lsd_peers": 0,
+        "policy_seconds": 0.0002725109807215631,
+        "policy_update_seconds": 0.002264769107569009,
+        "policy_deferrals": 0,
+        "complete": true,
+        "elapsed_seconds": 1.0275742699741386,
+        "cpu_seconds": 0.06881573000000007,
+        "protocol_overhead_bytes": 3174,
+        "wasted_payload_bytes": 65536,
+        "completion_seconds": 1.0275742699741386,
+        "transport_stats": {
+          "tcp": {
+            "connections": 4,
+            "wire_received_bytes": 1115556,
+            "wire_sent_bytes": 1730
+          }
+        },
+        "family_stats": {
+          "ipv4": {
+            "connections": 4,
+            "wire_received_bytes": 1115556,
+            "wire_sent_bytes": 1730,
+            "candidates": 3
+          }
+        },
+        "native_core": true,
+        "policy": "NeuralPolicy",
+        "peer_observations": {
+          "127.0.0.1:40141": {
+            "verified_bytes": 229376,
+            "seconds": 0.5196721400134265,
+            "failures": 1,
+            "samples": 8,
+            "reward_sum": 2.172868800631606,
+            "wire_bytes": 246210
+          },
+          "127.0.0.1:33455": {
+            "verified_bytes": 819200,
+            "seconds": 0.981230695033446,
+            "failures": 0,
+            "samples": 25,
+            "reward_sum": 11.074504433000518,
+            "wire_bytes": 820700
+          },
+          "127.0.0.1:35065": {
+            "verified_bytes": 0,
+            "seconds": 0.032244698028080165,
+            "failures": 1,
+            "samples": 1,
+            "reward_sum": 0.0,
+            "wire_bytes": 49276
+          }
+        },
+        "peer_errors": [
+          "127.0.0.1:35065: piece: piece 3: piece hash mismatch",
+          "127.0.0.1:40141: verify: mixed-source piece hash mismatch; retrying without endgame"
+        ],
+        "peer_failure_phases": {
+          "piece": 1,
+          "verify": 1
+        },
+        "tracker_errors": [],
+        "dht_errors": [],
+        "lsd_errors": [],
+        "port_mapping": null,
+        "policy_diagnostics": {
+          "slots": 48,
+          "accepted_slots": 32,
+          "deferrals": 0,
+          "abandons": 0,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "bufferbloat_events": 0,
+          "congestion_scale": 1.0,
+          "evictions": 0,
+          "active_evictions": 0,
+          "tail_stops": 1,
+          "rotations": 0,
+          "learned_peers": 2,
+          "net_updates": 8,
+          "window_updates": 5,
+          "hazard_updates": 8,
+          "net_ema_log_error": 0.0264,
+          "connect_timeout_s": 1.8,
+          "epochs": [
+            [
+              32,
+              1087078
+            ]
+          ],
+          "median_window": 3
+        }
+      }
+    },
+    {
+      "scenario": "corrupt-peer",
+      "trial": 3,
+      "policy": "flownet",
+      "peer_order": [
+        2,
+        1,
+        0
+      ],
+      "metrics": {
+        "wire_sent_bytes": 1730,
+        "wire_received_bytes": 1115556,
+        "payload_received_bytes": 1114112,
+        "verified_bytes": 1048576,
+        "resumed_bytes": 0,
+        "uploaded_bytes": 0,
+        "tracker_response_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_sent_bytes": 0,
+        "dht_received_bytes": 0,
+        "dht_requests": 0,
+        "dht_failures": 0,
+        "dht_peers": 0,
+        "connections": 4,
+        "incoming_peers": 0,
+        "peer_failures": 2,
+        "hash_failures": 2,
+        "peer_retries": 1,
+        "peers_banned": 1,
+        "endgame_transfers": 0,
+        "endgame_requested_bytes": 0,
+        "endgame_duplicate_bytes": 0,
+        "endgame_verified_bytes": 0,
+        "cancel_requests": 1,
+        "pex_messages_sent": 0,
+        "pex_messages_received": 0,
+        "pex_sent_bytes": 0,
+        "pex_received_bytes": 0,
+        "pex_peers": 0,
+        "lsd_announces": 0,
+        "lsd_sent_bytes": 0,
+        "lsd_received_bytes": 0,
+        "lsd_rejected": 0,
+        "lsd_failures": 0,
+        "lsd_peers": 0,
+        "policy_seconds": 0.0002999629941768944,
+        "policy_update_seconds": 0.0020456701749935746,
+        "policy_deferrals": 0,
+        "complete": true,
+        "elapsed_seconds": 1.0251714450423606,
+        "cpu_seconds": 0.06897907600000008,
+        "protocol_overhead_bytes": 3174,
+        "wasted_payload_bytes": 65536,
+        "completion_seconds": 1.0251714450423606,
+        "transport_stats": {
+          "tcp": {
+            "connections": 4,
+            "wire_received_bytes": 1115556,
+            "wire_sent_bytes": 1730
+          }
+        },
+        "family_stats": {
+          "ipv4": {
+            "connections": 4,
+            "wire_received_bytes": 1115556,
+            "wire_sent_bytes": 1730,
+            "candidates": 3
+          }
+        },
+        "native_core": true,
+        "policy": "NeuralPolicy",
+        "peer_observations": {
+          "127.0.0.1:38607": {
+            "verified_bytes": 819200,
+            "seconds": 0.9816439310088754,
+            "failures": 0,
+            "samples": 25,
+            "reward_sum": 11.071812958784314,
+            "wire_bytes": 820700
+          },
+          "127.0.0.1:42943": {
+            "verified_bytes": 229376,
+            "seconds": 0.516489771020133,
+            "failures": 1,
+            "samples": 8,
+            "reward_sum": 2.182773694995969,
+            "wire_bytes": 246210
+          },
+          "127.0.0.1:32923": {
+            "verified_bytes": 0,
+            "seconds": 0.033081508008763194,
+            "failures": 1,
+            "samples": 1,
+            "reward_sum": 0.0,
+            "wire_bytes": 49276
+          }
+        },
+        "peer_errors": [
+          "127.0.0.1:32923: piece: piece 3: piece hash mismatch",
+          "127.0.0.1:42943: verify: mixed-source piece hash mismatch; retrying without endgame"
+        ],
+        "peer_failure_phases": {
+          "piece": 1,
+          "verify": 1
+        },
+        "tracker_errors": [],
+        "dht_errors": [],
+        "lsd_errors": [],
+        "port_mapping": null,
+        "policy_diagnostics": {
+          "slots": 48,
+          "accepted_slots": 32,
+          "deferrals": 0,
+          "abandons": 0,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "bufferbloat_events": 0,
+          "congestion_scale": 1.0,
+          "evictions": 0,
+          "active_evictions": 0,
+          "tail_stops": 1,
+          "rotations": 0,
+          "learned_peers": 2,
+          "net_updates": 8,
+          "window_updates": 4,
+          "hazard_updates": 8,
+          "net_ema_log_error": 0.0222,
+          "connect_timeout_s": 1.8,
+          "epochs": [
+            [
+              32,
+              1089212
+            ]
+          ],
+          "median_window": 3
+        }
+      }
+    },
+    {
+      "scenario": "corrupt-peer",
+      "trial": 4,
+      "policy": "flownet",
+      "peer_order": [
+        2,
+        0,
+        1
+      ],
+      "metrics": {
+        "wire_sent_bytes": 1730,
+        "wire_received_bytes": 1115556,
+        "payload_received_bytes": 1114112,
+        "verified_bytes": 1048576,
+        "resumed_bytes": 0,
+        "uploaded_bytes": 0,
+        "tracker_response_bytes": 0,
+        "tracker_requests": 0,
+        "tracker_failures": 0,
+        "dht_sent_bytes": 0,
+        "dht_received_bytes": 0,
+        "dht_requests": 0,
+        "dht_failures": 0,
+        "dht_peers": 0,
+        "connections": 4,
+        "incoming_peers": 0,
+        "peer_failures": 2,
+        "hash_failures": 2,
+        "peer_retries": 1,
+        "peers_banned": 1,
+        "endgame_transfers": 0,
+        "endgame_requested_bytes": 0,
+        "endgame_duplicate_bytes": 0,
+        "endgame_verified_bytes": 0,
+        "cancel_requests": 1,
+        "pex_messages_sent": 0,
+        "pex_messages_received": 0,
+        "pex_sent_bytes": 0,
+        "pex_received_bytes": 0,
+        "pex_peers": 0,
+        "lsd_announces": 0,
+        "lsd_sent_bytes": 0,
+        "lsd_received_bytes": 0,
+        "lsd_rejected": 0,
+        "lsd_failures": 0,
+        "lsd_peers": 0,
+        "policy_seconds": 0.0002509990008547902,
+        "policy_update_seconds": 0.0024345561396330595,
+        "policy_deferrals": 0,
+        "complete": true,
+        "elapsed_seconds": 1.0308615799876861,
+        "cpu_seconds": 0.068306918,
+        "protocol_overhead_bytes": 3174,
+        "wasted_payload_bytes": 65536,
+        "completion_seconds": 1.0308615799876861,
+        "transport_stats": {
+          "tcp": {
+            "connections": 4,
+            "wire_received_bytes": 1115556,
+            "wire_sent_bytes": 1730
+          }
+        },
+        "family_stats": {
+          "ipv4": {
+            "connections": 4,
+            "wire_received_bytes": 1115556,
+            "wire_sent_bytes": 1730,
+            "candidates": 3
+          }
+        },
+        "native_core": true,
+        "policy": "NeuralPolicy",
+        "peer_observations": {
+          "127.0.0.1:39097": {
+            "verified_bytes": 819200,
+            "seconds": 0.980882023985032,
+            "failures": 0,
+            "samples": 25,
+            "reward_sum": 11.07634541715829,
+            "wire_bytes": 820700
+          },
+          "127.0.0.1:44835": {
+            "verified_bytes": 0,
+            "seconds": 0.03265264298534021,
+            "failures": 1,
+            "samples": 1,
+            "reward_sum": 0.0,
+            "wire_bytes": 49276
+          },
+          "127.0.0.1:41237": {
+            "verified_bytes": 229376,
+            "seconds": 0.5171160860336386,
+            "failures": 1,
+            "samples": 8,
+            "reward_sum": 2.179912305093997,
+            "wire_bytes": 246210
+          }
+        },
+        "peer_errors": [
+          "127.0.0.1:44835: piece: piece 3: piece hash mismatch",
+          "127.0.0.1:41237: verify: mixed-source piece hash mismatch; retrying without endgame"
+        ],
+        "peer_failure_phases": {
+          "piece": 1,
+          "verify": 1
+        },
+        "tracker_errors": [],
+        "dht_errors": [],
+        "lsd_errors": [],
+        "port_mapping": null,
+        "policy_diagnostics": {
+          "slots": 48,
+          "accepted_slots": 32,
+          "deferrals": 0,
+          "abandons": 0,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "bufferbloat_events": 0,
+          "congestion_scale": 1.0,
+          "evictions": 0,
+          "active_evictions": 0,
+          "tail_stops": 1,
+          "rotations": 0,
+          "learned_peers": 2,
+          "net_updates": 8,
+          "window_updates": 4,
+          "hazard_updates": 8,
+          "net_ema_log_error": 0.0189,
+          "connect_timeout_s": 1.8,
+          "epochs": [
+            [
+              32,
+              1089062
+            ]
+          ],
+          "median_window": 3
+        }
+      }
+    }
+  ]
+}

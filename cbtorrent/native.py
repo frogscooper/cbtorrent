@@ -27,16 +27,17 @@ import sys
 import threading
 from pathlib import Path
 
-ABI_VERSION = 6
+ABI_VERSION = 8
 BLOCK = 16 * 1024
 READ_LOW_WATER = 1024 * 1024
-WRITE_HIGH_WATER = 256 * 1024
-WRITE_LOW_WATER = 64 * 1024
+WRITE_HIGH_WATER = 1024 * 1024
+WRITE_LOW_WATER = 256 * 1024
 MAX_EVENTS = 256
 DEFAULT_FRAME_LIMIT = 1 << 20
 MAX_OPEN_FILES = 64
 
 EV_ACCEPTED, EV_NO_ENTRY, EV_COMPLETE, EV_RACED = 1, 2, 4, 8
+EV_SUMMARIZED = 16
 DRAIN_NEED_DATA, DRAIN_NON_PIECE, DRAIN_COMPLETE, DRAIN_BUDGET = 0, 1, 2, 3
 NO_MISMATCH = 0xFFFF_FFFF
 SERVE_NEED_DATA, SERVE_STOP, SERVE_FULL, SERVE_BUDGET, SERVE_UNKNOWN_PIECE = 0, 1, 2, 3, 4
@@ -55,7 +56,7 @@ class PieceState(_c.Structure):
     """Mirror of conn.zig PieceState; one per piece buffer, owned by Python."""
     _fields_ = [
         ("data", _vp), ("recv_bits", _vp), ("inflight_bits", _vp),
-        ("received_bytes", _u64), ("size", _u32), ("nblocks", _u32),
+        ("received_bytes", _u64), ("last_progress", _f64), ("size", _u32), ("nblocks", _u32),
         ("recv_count", _u32), ("inflight_count", _u32), ("raced", _u32), ("_pad", _u32),
     ]
 
@@ -68,6 +69,23 @@ class ServeResult(_c.Structure):
     """Mirror of conn.zig ServeResult."""
     _fields_ = [("consumed", _u64), ("blocks", _u64), ("payload", _u64), ("queued", _i64),
                 ("index", _u32), ("_pad", _u32)]
+
+
+class LinkStats(_c.Structure):
+    """Mirror of conn.zig LinkStats: one per-drain aggregate of real link data.
+
+    All fields are 8 bytes wide (u64/f64), then six u32 counters, so the
+    layout has no hidden padding; cb_link_stats_size() checks the total.
+    """
+    _fields_ = [
+        ("blocks", _u64), ("bytes", _u64), ("rtt_min", _f64), ("rtt_last", _f64),
+        ("raced_bytes", _u64), ("no_entry_bytes", _u64),
+        ("requests", _u64), ("payload", _u64),
+        ("min_rtt", _f64), ("ewma_rtt", _f64), ("drain_rate", _f64), ("short_rate", _f64),
+        ("jitter", _f64), ("oldest_ms", _f64), ("blocks_seen", _u64),
+        ("pending", _u32), ("snubbed", _u32), ("choke_events", _u32),
+        ("unchoke_events", _u32), ("max_pending", _u32), ("arrivals", _u32),
+    ]
 
 
 _EVENT = struct.Struct("=IIIId")
@@ -126,7 +144,10 @@ _SIGNATURES = {
     "cb_conn_slot_set_pos": (None, [_vp, _u32, _u32]),
     "cb_conn_slot_set_allowed": (None, [_vp, _u32, _i32]),
     "cb_conn_refill": (_i64, [_vp, _u32, _i32, _f64, _i32]),
-    "cb_conn_drain": (_i64, [_vp, _u32, _vp, _u32]),
+    "cb_conn_drain": (_i64, [_vp, _u32, _vp, _u32, _f64, _c.POINTER(LinkStats), _i32]),
+    "cb_conn_link_start": (None, [_vp]),
+    "cb_link_stats_size": (_u32, []),
+    "cb_piece_state_size": (_u32, []),
     "cb_piece_accept": (_i32, [_vp, _u32, _vp, _u32]),
 }
 
@@ -161,6 +182,12 @@ def _load():
                 raise OSError(f"{path} lacks {name}; rebuild it") from error
             fn.restype = restype
             fn.argtypes = argtypes
+        if lib.cb_link_stats_size() != _c.sizeof(LinkStats):
+            raise OSError(f"{path} has LinkStats size {lib.cb_link_stats_size()}, "
+                          f"expected {_c.sizeof(LinkStats)}; rebuild it")
+        if lib.cb_piece_state_size() != _c.sizeof(PieceState):
+            raise OSError(f"{path} has PieceState size {lib.cb_piece_state_size()}, "
+                          f"expected {_c.sizeof(PieceState)}; rebuild it")
         return lib, path
     raise OSError("libcbcore not found (tried " + ", ".join(tried) + ")")
 
@@ -456,6 +483,8 @@ class NativeConnection:
         self.encrypted = False  # set once set_ciphers() installs a tx cipher
         self._serve = ServeResult()
         self._serve_ref = _c.byref(self._serve)
+        self._stats = LinkStats()
+        self._stats_ref = _c.byref(self._stats)
         self._start_reading()
 
     # -- event-loop plumbing ------------------------------------------------
@@ -807,15 +836,25 @@ class NativeConnection:
             raise self._exc or error_for(r)
         return r >> 8, r & 0xFF
 
-    def drain_pieces(self, budget):
-        """(events, status, consumed_bytes); events are (index, offset, length, flags, sent)."""
-        r = lib.cb_conn_drain(self._h, budget, self._events, MAX_EVENTS)
+    def drain_pieces(self, budget, now):
+        """(events, status, consumed_bytes, LinkStats); events are summarized.
+
+        Every accepted block is folded into the returned LinkStats (RTT
+        samples, rate EWMAs, request-table depth, snubs), so events only
+        cover piece completions and blocks accepted into a raced piece.
+        """
+        r = lib.cb_conn_drain(self._h, budget, self._events, MAX_EVENTS, now,
+                              self._stats_ref, 1)
         if r < 0:
             raise error_for(r)
         n = r & 0xFFFF
         events = list(_EVENT.iter_unpack(self._event_view[:n * _EVENT.size])) if n else ()
         self.consumed()
-        return events, (r >> 16) & 0xFF, r >> 24
+        return events, (r >> 16) & 0xFF, r >> 24, self._stats
+
+    def link_start(self):
+        """Restart the arrival window for a new stream on this connection."""
+        lib.cb_conn_link_start(self._h)
 
     def slot_add(self, index, buffer, steal):
         slot = lib.cb_conn_slot_add(self._h, index, buffer.state_address, int(steal))

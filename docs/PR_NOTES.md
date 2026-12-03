@@ -966,3 +966,61 @@ field; it must never reach the engine or stop the window opening.
 **Try yourself:** Set `"encryption": "require"` in `~/.cbtorrent/session.json`,
 start a download, and check which peers still connect.
 
+
+## Zig link telemetry for FlowNet (`experiment/zig-flownet-speed`)
+
+**What changed:** Native downloads now get per-block link telemetry from the
+Zig data plane instead of replaying every block in Python. FlowNet's dense
+layers also use `math.sumprod`.
+
+**How it works:** `LinkState` in `native/src/conn.zig` keeps the same rolling
+arrival window and RTT/rate EWMAs as `PeerTelemetry.record_block`, and adds real
+request-table counters: pending depth, snubbed requests, oldest outstanding
+request, choke/unchoke transitions, and max depth. `drain` folds each accepted
+block into a `LinkStats` struct; in summary mode it emits events only for piece
+completion or a raced piece, so Python wakes per drain batch.
+`wire._download_stream_native` absorbs the aggregate,
+`PeerTelemetry.record_batch` updates the policy, and the hazard feature includes
+the measured snub fraction. ABI 7 adds the timestamp, stats pointer, and summary
+flag to `cb_conn_drain`.
+
+**Rule:** the pure-Python path keeps the old per-block estimator, and only
+hash-verified pieces still reach storage.
+
+**Read first:** `LinkState` in `native/src/conn.zig`, then `drain_pieces` in
+`cbtorrent/native.py`; tests are in `tests/test_native.py`.
+
+**Try yourself:** Pass summary 0 in `drain_pieces` and watch the per-block event
+count return while `LinkStats` stays the same.
+
+
+## [#44 — Pipelined native commits, ABI 8, and FlowNet fast-link tuning](https://github.com/frogscooper/cbtorrent/pull/44)
+
+**What changed:** High-speed native downloads now sustain nearly 2x higher
+throughput (up to 693 MiB/s in-process and 836+ MiB/s with out-of-process
+seeders on 1 MiB pieces) with 12–40% lower CPU, while adding a reproducible
+`--suite throughput` benchmark.
+
+**How it works:** Four bottlenecks limited throughput. First, FlowNet's
+`pipeline_for()` scaled BDP by bare `min_rtt`, throttling fast low-RTT peers to
+4–5 blocks; adding a 4 ms batching floor for unsnubbed peers lets healthy fast
+links fill their pipeline while slow or snubbed peers stay tight. Second,
+`record_batch()` now reads Zig's already-computed `LinkStats` estimators in O(1)
+and `continue_stream()` short-circuits mid-download when no peers are idle.
+Third, `client.stream()` pipelines up to 4 non-raced piece commits per peer off
+the receive loop with a bounded `NativePieceBuffer` free list and 4-worker
+SHA-1/write pool. Fourth, Zig ABI 8 tracks `PieceState.last_progress` on every
+accepted block, drains multiple completed pieces per call, and uses 512 KiB
+receive chunks.
+
+**Rule:** A piece stays claimed and `committing` until its SHA-1 verification
+and write succeed; hash or disk errors propagate immediately on the next claim,
+block, or stream exit, and full buffers are never parked.
+
+**Read first:** `_commit_piece()` in `cbtorrent/client.py`, `pipeline_for()` and
+`record_batch()` in `cbtorrent/neural.py`, and `Conn.drain()` in
+`native/src/conn.zig`. Tests live in `tests/test_native.py`.
+
+**Try yourself:** Run `CBTORRENT_NATIVE=require python3 -m cbtorrent benchmark
+--suite throughput --size-mib 64 --trials 3` and compare `median_throughput_mib_s`
+against `benchmarks/throughput-before-64.json`.
