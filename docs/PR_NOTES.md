@@ -1026,7 +1026,7 @@ block, or stream exit, and full buffers are never parked.
 against `benchmarks/throughput-before-64.json`.
 
 
-## Zig `AsyncWriter` batched commit pool and fused `Conn.step` (ABI 9)
+## [#45 — Zig `AsyncWriter` batched commit pool and fused `Conn.step` (ABI 9)](https://github.com/frogscooper/cbtorrent/pull/45)
 
 **What changed:** Native downloads no longer spawn an `asyncio.Task` and
 `ThreadPoolExecutor` wakeup per piece, and each socket wakeup now runs a single
