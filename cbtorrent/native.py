@@ -27,7 +27,7 @@ import sys
 import threading
 from pathlib import Path
 
-ABI_VERSION = 9
+ABI_VERSION = 10
 BLOCK = 16 * 1024
 READ_LOW_WATER = 1024 * 1024
 WRITE_HIGH_WATER = 1024 * 1024
@@ -171,6 +171,16 @@ _SIGNATURES = {
     "cb_piece_state_size": (_u32, []),
     "cb_step_result_size": (_u32, []),
     "cb_piece_accept": (_i32, [_vp, _u32, _vp, _u32]),
+    "cb_flownet_new": (_vp, [_vp, _f64, _f64, _f64, _f64, _f64]),
+    "cb_flownet_free": (None, [_vp]),
+    "cb_flownet_encode": (None, [_vp, _vp, _vp]),
+    "cb_flownet_predict_fast": (_f64, [_vp, _vp, _vp]),
+    "cb_flownet_predict_full": (_f64, [_vp, _vp, _vp, _c.POINTER(_f64)]),
+    "cb_flownet_predict_window": (_f64, [_vp, _vp]),
+    "cb_flownet_predict_hazard": (_f64, [_vp, _vp]),
+    "cb_flownet_update_rate": (_f64, [_vp, _vp, _f64]),
+    "cb_flownet_update_window": (_i32, [_vp, _vp, _f64, _f64, _f64]),
+    "cb_flownet_update_hazard": (_f64, [_vp, _vp, _i32]),
 }
 
 
@@ -384,6 +394,65 @@ def create_hashes(root, rels, lengths, piece_length, threads) -> bytes:
     if rc != npieces:
         raise OSError("native create hashed an unexpected piece count")
     return out.raw
+
+
+class NativeFlowNet:
+    """SIMD-accelerated OnlineFlowNet backed by native/src/flownet.zig."""
+    __slots__ = ("_h", "_x", "_phi", "_sigma", "_sigma_ref")
+
+    def __init__(self, w1_flat, prior_lambda, noise_var, forgetting, lr, weight_decay):
+        arr = (_f64 * len(w1_flat))(*w1_flat)
+        handle = lib.cb_flownet_new(arr, prior_lambda, noise_var, forgetting, lr, weight_decay)
+        if not handle:
+            raise MemoryError("cannot allocate native FlowNet")
+        self._h = handle
+        self._x = (_f64 * 12)()
+        self._phi = (_f64 * 17)()
+        self._sigma = _f64(0.0)
+        self._sigma_ref = _c.byref(self._sigma)
+
+    def _load_x(self, x):
+        self._x[:] = x
+        return self._x
+
+    def _load_phi(self, phi):
+        self._phi[:] = phi
+        return self._phi
+
+    def encode(self, x):
+        lib.cb_flownet_encode(self._h, self._load_x(x), self._phi)
+        phi = list(self._phi)
+        return phi, phi[1:]
+
+    def predict_rate_fast(self, x):
+        delta = lib.cb_flownet_predict_fast(self._h, self._load_x(x), self._phi)
+        return delta, list(self._phi)
+
+    def predict_rate_residual(self, x):
+        delta = lib.cb_flownet_predict_full(self._h, self._load_x(x), self._phi, self._sigma_ref)
+        return delta, self._sigma.value, list(self._phi)
+
+    def predict_window_multiplier(self, phi):
+        return lib.cb_flownet_predict_window(self._h, self._load_phi(phi))
+
+    def predict_hazard(self, phi):
+        return lib.cb_flownet_predict_hazard(self._h, self._load_phi(phi))
+
+    def update_rate(self, x, residual_target):
+        return lib.cb_flownet_update_rate(self._h, self._load_x(x), residual_target)
+
+    def update_window(self, phi, queue_inflation, utilization, rate_gain):
+        return bool(lib.cb_flownet_update_window(
+            self._h, self._load_phi(phi), queue_inflation, utilization, rate_gain))
+
+    def update_hazard(self, phi, stalled):
+        return lib.cb_flownet_update_hazard(self._h, self._load_phi(phi), int(bool(stalled)))
+
+    def __del__(self):
+        handle = getattr(self, "_h", None)
+        if handle and lib is not None:
+            self._h = None
+            lib.cb_flownet_free(handle)
 
 
 # ------------------------------------------------------------------- store

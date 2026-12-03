@@ -6,13 +6,14 @@ const store = @import("store.zig");
 const conn = @import("conn.zig");
 const rc4 = @import("rc4.zig");
 const create = @import("create.zig");
+const flownet = @import("flownet.zig");
 
 const Store = store.Store;
 const Conn = conn.Conn;
 const PieceState = conn.PieceState;
 const Event = conn.Event;
 
-pub const ABI_VERSION: u32 = 9;
+pub const ABI_VERSION: u32 = 10;
 
 export fn cb_abi_version() u32 {
     return ABI_VERSION;
@@ -334,10 +335,71 @@ export fn cb_piece_accept(st: *PieceState, offset: u32, data: [*]const u8, len: 
     return @intFromBool(st.accept(offset, data[0..len]));
 }
 
+// ---------------------------------------------------------------- flownet
+
+export fn cb_flownet_new(
+    w1_init: [*]const f64,
+    prior_lambda: f64,
+    noise_var: f64,
+    forgetting: f64,
+    lr: f64,
+    weight_decay: f64,
+) ?*flownet.FlowNet {
+    return flownet.FlowNet.create(w1_init, prior_lambda, noise_var, forgetting, lr, weight_decay);
+}
+
+export fn cb_flownet_free(f: *flownet.FlowNet) void {
+    f.destroy();
+}
+
+export fn cb_flownet_encode(f: *const flownet.FlowNet, x: *const [flownet.INPUT_DIM]f64, phi_out: *[flownet.PHI_DIM]f64) void {
+    f.encode(x, phi_out);
+}
+
+export fn cb_flownet_predict_fast(f: *const flownet.FlowNet, x: *const [flownet.INPUT_DIM]f64, phi_out: *[flownet.PHI_DIM]f64) f64 {
+    return f.predictFast(x, phi_out);
+}
+
+export fn cb_flownet_predict_full(
+    f: *const flownet.FlowNet,
+    x: *const [flownet.INPUT_DIM]f64,
+    phi_out: *[flownet.PHI_DIM]f64,
+    sigma_out: *f64,
+) f64 {
+    return f.predictFull(x, phi_out, sigma_out);
+}
+
+export fn cb_flownet_predict_window(f: *const flownet.FlowNet, phi: *const [flownet.PHI_DIM]f64) f64 {
+    return f.predictWindow(phi);
+}
+
+export fn cb_flownet_predict_hazard(f: *const flownet.FlowNet, phi: *const [flownet.PHI_DIM]f64) f64 {
+    return f.predictHazard(phi);
+}
+
+export fn cb_flownet_update_rate(f: *flownet.FlowNet, x: *const [flownet.INPUT_DIM]f64, residual_target: f64) f64 {
+    return f.updateRate(x, residual_target);
+}
+
+export fn cb_flownet_update_window(
+    f: *flownet.FlowNet,
+    phi: *const [flownet.PHI_DIM]f64,
+    queue_inflation: f64,
+    utilization: f64,
+    rate_gain: f64,
+) i32 {
+    return f.updateWindow(phi, queue_inflation, utilization, rate_gain);
+}
+
+export fn cb_flownet_update_hazard(f: *flownet.FlowNet, phi: *const [flownet.PHI_DIM]f64, stalled: i32) f64 {
+    return f.updateHazard(phi, stalled != 0);
+}
+
 test {
     _ = sha1;
     _ = store;
     _ = conn;
     _ = rc4;
     _ = create;
+    _ = flownet;
 }

@@ -136,6 +136,9 @@ jitter estimators directly in O(1), and `PieceState.last_progress` is updated in
 Zig on every accepted block. At ABI 9, `Conn.step` fuses `drain` → `refill` →
 `flush` into one FFI call per wakeup, and `Store`'s `AsyncWriter` verifies and
 writes completed pieces on a Zig worker pool with batched self-pipe completions.
+At ABI 10, `OnlineFlowNet` (`native/src/flownet.zig`) runs the 12→16→17 residual
+MLP, Sherman-Morrison RLS covariance update, Adam encoder update, and
+window/hazard heads in Zig SIMD (~41× faster `update_rate`).
 The `benchmark` CLI also includes a
 `--suite throughput` suite (unlimited-rate 64 KiB, 256 KiB, and 1 MiB scenarios
 plus a 12 ms propagation-delay WAN scenario) with `median_throughput_mib_s`
