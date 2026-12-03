@@ -212,7 +212,8 @@ def build_parser():
     bench.add_argument("--report", type=Path)
     gui = commands.add_parser("gui", help="open the desktop progress window (default when no command)")
     gui.add_argument("torrent", type=lambda value: value if value.lower().startswith("magnet:") else Path(value), nargs="?")
-    gui.add_argument("--metadata-timeout", type=float, default=60.0)
+    gui.add_argument("--metadata-timeout", type=float, default=None,
+                     help="override the saved magnet wait (seconds) for this run")
     gui.add_argument("--peer", type=endpoint, action="append", default=[])
     gui.add_argument("--output", type=Path)
     gui.add_argument("--policy", choices=("flownet",), default="flownet")
@@ -220,11 +221,13 @@ def build_parser():
     gui.add_argument("--piece-timeout", type=float, default=120.0)
     gui.add_argument("--pipeline", type=int, default=8)
     gui.add_argument("--concurrency", type=int, default=4)
-    gui.add_argument("--max-connections", type=int, default=16)
+    gui.add_argument("--max-connections", type=int, default=None,
+                     help="override the saved connection limit for this run")
     gui.add_argument("--resume", action="store_true")
     gui.add_argument("--no-trackers", action="store_true")
     gui.add_argument("--listen-host", default="0.0.0.0")
-    gui.add_argument("--port", type=int, default=0)
+    gui.add_argument("--port", type=int, default=None,
+                     help="override the saved listening port for this run")
     for command in (get, seed, gui):
         command.add_argument("--no-port-mapping", action="store_true",
                              help="do not ask the router (NAT-PMP/UPnP) to forward the listen port")
@@ -280,14 +283,16 @@ def main(argv=None):
         if args.command == "gui":
             from .gui import run as run_gui
             return run_gui(
+                # Flags override saved Preferences for this run; None keeps the saved value.
                 args.torrent, args.output, peers=args.peer, resume=args.resume,
-                use_trackers=not args.no_trackers, listen_host=args.listen_host,
-                use_dht=not args.no_dht, dht_bootstrap=args.dht_bootstrap,
-                use_lsd=not args.no_lsd, listen_port=args.port, timeout=args.timeout,
+                use_trackers=False if args.no_trackers else None, listen_host=args.listen_host,
+                use_dht=False if args.no_dht else None, dht_bootstrap=args.dht_bootstrap,
+                use_lsd=False if args.no_lsd else None, listen_port=args.port, timeout=args.timeout,
                 piece_timeout=args.piece_timeout, pipeline=args.pipeline,
                 concurrency=args.concurrency, max_connections=args.max_connections,
                 policy_name=args.policy, metadata_timeout=args.metadata_timeout,
-                port_mapping=not args.no_port_mapping)
+                port_mapping=False if args.no_port_mapping else None,
+                use_dht_cache=not args.no_dht_cache)
         if args.command == "download":
             torrent = load_source(args.torrent)
             args.output.parent.mkdir(parents=True, exist_ok=True)

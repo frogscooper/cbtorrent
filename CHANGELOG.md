@@ -8,6 +8,14 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 
 ### Added
 
+- Desktop GUI redesign: a queue list above a detail pane (dotted progress meter,
+  Overview/Files/Peers/Details tabs), one contextual action button (Start, Pause,
+  Retry, Check files), menu bar, right-click menu, and keyboard shortcuts.
+  New in the GUI: Preferences (saved in `session.json`; command-line flags
+  override them for one run), Create torrent, read-only Check files, Copy magnet
+  link, magnet paste from the clipboard, add-dialog preview, light and dark
+  appearance from the logo palette, and switching to another torrent while one
+  downloads (#43).
 - Parallel piece hashing for `create`. The native core gains `cb_create_hash`
   (ABI 5): Zig workers hash 8 MiB chunks with SHA-NI, opening paths with
   `O_NOFOLLOW` and rechecking file type and size. Without the native core, a
@@ -169,6 +177,12 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 
 ### Changed
 
+- GUI downloads now use the same engine defaults as `cbtorrent download`
+  (encryption `auto`, transport `auto`, web seeds on, 64 connections, DHT
+  routing cache); before, they silently ran unencrypted, TCP-only, and without
+  web seeds. `gui --port`, `--max-connections`, and `--metadata-timeout` default
+  to the saved preference instead of fixed values (#43).
+
 - Parallel magnet metadata (`MetadataAssembler` in `cbtorrent/magnet.py`):
   BEP 9 blocks are split across up to 8 peers (was 3 peers, each fetching the
   whole dictionary alone) and sized from the first extension handshake.
@@ -232,6 +246,11 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   high-latency links (#31).
 
 ### Fixed
+
+- GUI: a missing `.torrent` file is no longer re-read from disk on every 250 ms
+  refresh; status messages are no longer overwritten on the next refresh; a
+  failed session save shows a message instead of a traceback; Esc no longer
+  pauses the selected download; Remove asks before removing (#43).
 
 - `uploaded_bytes` no longer loses increments when several connections upload at
   once. Native MSE seeds had under-reported uploads by up to about 65% (#41).

@@ -13,6 +13,34 @@ from ..observe import DownloadSnapshot, RateTracker
 from ..policy import FlowNetPolicy
 
 
+class BackgroundJob:
+    """Run one blocking function (hashing, torrent creation) off the UI thread.
+
+    The UI polls ``done``; ``result`` or ``error`` is set exactly once. Jobs are
+    daemon threads: closing the window never waits on a long hash.
+    """
+
+    def __init__(self, function, *args, **kwargs):
+        self.result = None
+        self.error: BaseException | None = None
+        self._done = threading.Event()
+
+        def run():
+            try:
+                self.result = function(*args, **kwargs)
+            except Exception as error:  # noqa: BLE001 - surfaced to the UI
+                self.error = error
+            finally:
+                self._done.set()
+
+        self._thread = threading.Thread(target=run, name="cbtorrent-job", daemon=True)
+        self._thread.start()
+
+    @property
+    def done(self) -> bool:
+        return self._done.is_set()
+
+
 class DownloadController:
     """Runs ``download()`` on a private event loop; UI polls ``snapshot``."""
 
@@ -45,11 +73,14 @@ class DownloadController:
     def _observe(self, snapshot: DownloadSnapshot):
         self._set_snapshot(snapshot)
 
-    def start(self, torrent: Torrent | Magnet, peers, output: Path, *, resume=False,
-              use_trackers=True, listen_host="0.0.0.0", listen_port=0,
-              timeout=15.0, piece_timeout=120.0, pipeline=8, concurrency=4,
-              max_connections=16, policy=None, item_id=None, use_dht=False, dht_bootstrap=None,
-              metadata_timeout=60.0, metadata_cache=None, port_mapping=False, use_lsd=False):
+    def start(self, torrent: Torrent | Magnet, peers, output: Path, *, item_id=None,
+              metadata_timeout=60.0, metadata_cache=None, policy=None, **options):
+        """Start one download. ``options`` go to ``download()`` unchanged.
+
+        The engine validates every option itself; an invalid value surfaces as
+        an error snapshot rather than an exception on the UI thread.
+        """
+        options.setdefault("listen_host", "0.0.0.0")
         if self.busy:
             raise RuntimeError("download already running")
         self._cancel_requested.clear()
@@ -77,13 +108,8 @@ class DownloadController:
                 extra = {"metadata_timeout": metadata_timeout, "on_metadata": resolved,
                          "metadata_cache": metadata_cache} if isinstance(torrent, Magnet) else {}
                 self._task = loop.create_task(runner(
-                    torrent, peers, self.output, timeout=timeout,
-                    piece_timeout=piece_timeout, pipeline=pipeline,
-                    concurrency=concurrency, max_connections=max_connections,
-                    resume=resume, policy=policy, use_trackers=use_trackers,
-                    use_dht=use_dht, dht_bootstrap=dht_bootstrap, use_lsd=use_lsd,
-                    listen_host=listen_host, listen_port=listen_port, port_mapping=port_mapping,
-                    observe=self._observe, **extra))
+                    torrent, peers, self.output, policy=policy,
+                    observe=self._observe, **options, **extra))
                 if self._cancel_requested.is_set():
                     self._task.cancel()
                 loop.run_until_complete(self._task)

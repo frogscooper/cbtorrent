@@ -207,7 +207,7 @@ with this in mind.
 
 Stdlib tkinter only. Idle window when argv is empty. `gui` remains an explicit alias.
 A bare `.torrent` path opens the GUI with that torrent preloaded (flags such as
-`--output`, `--peer`, `--policy`, and `--no-trackers` still apply).
+`--output`, `--peer`, and `--no-trackers` still apply, for that run only).
 
 ```bash
 python -m cbtorrent
@@ -219,38 +219,64 @@ python -m cbtorrent gui example.torrent --output downloads/example.bin --peer 12
 If there is no display, no tkinter, or `Tk()` fails, the process exits non-zero and
 points you at `cbtorrent download`. There is no silent CLI fallback.
 
-Toolbar: **Add Torrent** | **Remove** | **Pause** | **Resume** | **Retry** |
-**Open Folder** | **Policy**, with
-**Start Queue**, **Stop Queue**, **Move Up**, and **Move Down** below it.
-The upper pane shows the queue in session order. Selecting a row shows its
-progress, rates, and peers. At most one download runs at a time.
+The window has three parts. The **list** at the top shows every torrent in queue
+order with its size, progress, speed, and status. The **detail pane** below shows
+the selected torrent: a dotted progress meter, live speeds, peers, and time left,
+with **Files**, **Peers**, and **Details** tabs (info hash, piece size, trackers,
+web seeds, **Copy magnet link**). With nothing added yet, the window shows one
+invitation to add or create a torrent instead of empty panes.
 
-**Add Torrent** accepts a `.torrent` file or pasted v1 magnet link in the same
-dialog. Browse for a file and choose a download folder, then **Add to Queue**.
-The first GUI folder defaults to `~/Downloads/cbtorrent`; a successful addition
-remembers the chosen folder in the session for future additions. Existing items
-keep their original destinations. New entries choose a free destination if a
-file, partial file, or queued item already uses the suggested name. Magnet
+One button next to the torrent's name always does the next sensible thing:
+**Start** (queued or paused), **Pause** (downloading), **Retry** (failed), or
+**Check files** (finished: a read-only hash check of the saved files, run in the
+background). **Open folder** and **More** sit beside it. Less frequent actions —
+move up or down, copy magnet link, remove — are in **More**, the **Torrent** menu,
+and the right-click menu. **Start queue** / **Stop queue** sits next to
+**Add torrent** at the top.
+
+Keyboard: `Ctrl+O` add, `Ctrl+V` add the magnet link on the clipboard, `Ctrl+N`
+create a torrent, `Ctrl+,` preferences, `Space`/`Enter` the contextual action on
+the selected row, `Delete` remove, `Alt+Up`/`Alt+Down` reorder (`Cmd` on macOS).
+
+**Add torrent** accepts a `.torrent` file or a pasted v1 magnet link and previews
+what it is (name, size, file count, private flag) before adding. Choose a folder,
+optionally tick **Start downloading now**, then **Add torrent**. The first folder
+defaults to `~/Downloads/cbtorrent`; the chosen folder is remembered. Existing
+items keep their original destinations. New entries choose a free destination if
+a file, partial file, or queued item already uses the suggested name. Magnet
 destinations use the info hash, never an untrusted display name. Adding or
-cancelling the dialog does not create payload files. Use **Resume** for the
-selected item or **Start Queue** to begin queued downloads.
+cancelling does not create payload files.
 
-**Retry** is enabled for failed items once the worker has finished cleanup. It
-keeps the same destination and rehashes saved `.part` pieces. Failure explanations
-persist across app restarts. Existing completed files are never overwritten or
-silently redirected to a different name on retry. **Open Folder** opens a
-completed multi-file directory, or the containing directory for a single file
-or incomplete download; it never launches a payload file.
+**Retry** keeps the same destination and rehashes saved `.part` pieces. Failure
+explanations persist across restarts. Existing files are never overwritten or
+silently redirected. **Open folder** opens a completed multi-file directory, or the
+containing directory for a single file or incomplete download; it never launches a
+payload file. **Remove** asks first and never deletes files.
 
-**Start Queue** runs eligible queued torrents in order and advances after each
+**Start queue** runs eligible queued torrents in order and advances after each
 completion. It skips paused, failed, and completed items. A failure stops the
-queue for review. **Stop Queue** cancels the active transfer and leaves it queued
-with its `.part` file, ready for the next Start Queue. **Pause** (or Esc) stops the
-queue and leaves the selected active item paused. **Resume** starts the selected
-item; it cannot interrupt another active download. Removing the active item also
-stops the queue. Move Up/Down changes the order of subsequent downloads.
+queue for review. **Stop queue** cancels the active transfer and leaves it queued
+with its `.part` file. **Pause** leaves the selected active item paused. Pressing
+**Start** on another item while one is downloading pauses the running one and
+starts the chosen one as soon as its worker has exited; a running queue keeps
+running afterwards.
 
-Queue order, item status, policy, and the queue's running state persist to
+**Create torrent** (File menu) hashes a file or folder off the UI thread, with
+optional trackers and an automatic or fixed piece size, and never overwrites an
+existing `.torrent`.
+
+**Preferences** (`Ctrl+,`) has three short pages. *General*: save folder, start
+on add, light or dark appearance. *Connection*: connection limit, listening port,
+router port forwarding, encryption, TCP/uTP, IPv6. *Finding peers*: trackers,
+DHT, local network, peer exchange, web seeds, extra `HOST:PORT` peers, magnet
+wait, and opt-in network priors. Preferences apply to the next download started.
+GUI defaults match `cbtorrent download`: encryption `auto`, transport `auto`, web
+seeds, PEX, LSD, DHT, IPv6, and port mapping on, 64 connections. Command-line flags
+given to `gui` (`--no-trackers`, `--no-dht`, `--no-lsd`, `--no-port-mapping`,
+`--port`, `--max-connections`, `--metadata-timeout`, `--peer`, `--no-dht-cache`)
+override preferences for that run only and are never saved.
+
+Queue order, item status, policy, preferences, and the queue's running state persist to
 `~/.cbtorrent/session.json` (Windows: `%USERPROFILE%\.cbtorrent\session.json`).
 Closing a running queue keeps its intent: on reopening, the interrupted item
 resumes first, then the remaining queue continues. Closing a manual download
@@ -261,7 +287,7 @@ automatic queue advancement. Resumed pieces are always rehashed before use.
 GUI workflow tests invoke real Tk buttons and use local transfer fixtures.
 CI runs them with a virtual display on Linux and hidden windows on Windows.
 For an explicit GUI gate, set `CBTORRENT_REQUIRE_GUI_TESTS=1` before running
-`python -m unittest discover -s tests -p test_gui_workflow.py -v`; unavailable
+`python -m unittest discover -s tests -p "test_gui_*.py" -v`; unavailable
 Tk/display support then fails instead of skipping those cases.
 
 ### Headless download

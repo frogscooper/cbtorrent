@@ -1,4 +1,5 @@
 """Window icon and packaged logo assets. No display and no tkinter stay non-fatal."""
+import gc
 import os
 import struct
 import tempfile
@@ -228,6 +229,9 @@ class CreateWindowIconTests(unittest.TestCase):
                     use_trackers=False,
                     port_mapping=False,
                 )
+            # Runs after close: frees the window's Tk interpreter on this thread.
+            # Python 3.11 aborts if a later GC pass frees it on a worker thread.
+            self.addCleanup(gc.collect)
             self.addCleanup(window.close)
             self.assertEqual(window.root.title(), "cbtorrent")
             self.assertFalse(hasattr(window.root, "_cbtorrent_icon_images"))
@@ -241,6 +245,9 @@ class CreateWindowIconTests(unittest.TestCase):
                 use_trackers=False,
                 port_mapping=False,
             )
+            # Runs after close: frees the window's Tk interpreter on this thread.
+            # Python 3.11 aborts if a later GC pass frees it on a worker thread.
+            self.addCleanup(gc.collect)
             self.addCleanup(window.close)
             images = window.root._cbtorrent_icon_images
             self.assertEqual([image.width() for image in images[:2]], [16, 32])
