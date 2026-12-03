@@ -966,3 +966,29 @@ field; it must never reach the engine or stop the window opening.
 **Try yourself:** Set `"encryption": "require"` in `~/.cbtorrent/session.json`,
 start a download, and check which peers still connect.
 
+
+## Zig link telemetry for FlowNet (`experiment/zig-flownet-speed`)
+
+**What changed:** Native downloads now get per-block link telemetry from the
+Zig data plane instead of replaying every block in Python. FlowNet's dense
+layers also use `math.sumprod`.
+
+**How it works:** `LinkState` in `native/src/conn.zig` keeps the same rolling
+arrival window and RTT/rate EWMAs as `PeerTelemetry.record_block`, and adds real
+request-table counters: pending depth, snubbed requests, oldest outstanding
+request, choke/unchoke transitions, and max depth. `drain` folds each accepted
+block into a `LinkStats` struct; in summary mode it emits events only for piece
+completion or a raced piece, so Python wakes per drain batch.
+`wire._download_stream_native` absorbs the aggregate,
+`PeerTelemetry.record_batch` updates the policy, and the hazard feature includes
+the measured snub fraction. ABI 7 adds the timestamp, stats pointer, and summary
+flag to `cb_conn_drain`.
+
+**Rule:** the pure-Python path keeps the old per-block estimator, and only
+hash-verified pieces still reach storage.
+
+**Read first:** `LinkState` in `native/src/conn.zig`, then `drain_pieces` in
+`cbtorrent/native.py`; tests are in `tests/test_native.py`.
+
+**Try yourself:** Pass summary 0 in `drain_pieces` and watch the per-block event
+count return while `LinkStats` stays the same.
