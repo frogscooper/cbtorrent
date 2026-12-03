@@ -942,3 +942,27 @@ no faster (median ratio 1.00 over 8 pairs) though IPv6 carried 24% of bytes.
 
 **Try yourself:** Run a download with `--report r.json` and compare
 `family_stats` with and without `--no-ipv6`.
+
+## GUI redesign and preferences (PR number pending)
+
+**What changed:** The desktop window now exposes what the engine can do without
+showing it all at once. Everyday actions are one contextual button; network
+options live in Preferences; Create torrent and Check files are in the menus.
+
+**How it works:** `Settings` (`gui/settings.py`) validates saved preferences and
+turns them into `download()` keyword arguments. `create_window()` merges them with
+command-line overrides in `effective()`, and `start_item()` hands the result to
+`DownloadController.start()`, which now passes options through unchanged.
+Hashing for Check files and Create torrent runs in `BackgroundJob` threads that
+the window polls.
+
+**Rule:** a bad value in `session.json` falls back to its default, field by
+field; it must never reach the engine or stop the window opening.
+
+**Read first:** `gui/settings.py`, then `primary_action()` and `start_item()` in
+`gui/queue_window.py`; tests in `tests/test_gui_settings.py` and
+`tests/test_gui_workflow.py`.
+
+**Try yourself:** Set `"encryption": "require"` in `~/.cbtorrent/session.json`,
+start a download, and check which peers still connect.
+

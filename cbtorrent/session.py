@@ -72,6 +72,8 @@ class Session:
         self.download_folder = Path(download_folder) if download_folder is not None else Path("downloads")
         self._items: dict[str, QueueItem] = {}
         self.queue_running = False
+        # Opaque, JSON-safe preferences owned by the GUI (validated there).
+        self.settings: dict = {}
 
     def items(self) -> list[QueueItem]:
         return sorted(self._items.values(), key=lambda item: item.queue_order)
@@ -89,6 +91,7 @@ class Session:
         """Load from disk. Keep at most one downloading intent (first in order)."""
         self._items.clear()
         self.queue_running = False
+        self.settings = {}
         if not self.path.exists():
             return 0
         try:
@@ -103,6 +106,9 @@ class Session:
         if isinstance(folder, str) and folder and len(folder) <= 4096 and "\x00" not in folder:
             self.download_folder = Path(folder)
         self.queue_running = raw.get("queue_running") is True
+        settings = raw.get("settings")
+        if isinstance(settings, dict) and len(settings) <= 64:
+            self.settings = settings
         entries = raw.get("items") or []
         if not isinstance(entries, list):
             return 0
@@ -134,6 +140,7 @@ class Session:
             "queue_running": self.queue_running,
             "default_policy": self.default_policy,
             "download_folder": str(self.download_folder),
+            "settings": self.settings,
             "items": [item.to_dict() for item in self.items()],
         }
         text = json.dumps(payload, indent=2) + "\n"
@@ -260,6 +267,18 @@ class Session:
     def set_queue_running(self, running: bool) -> None:
         self.queue_running = bool(running)
         self.save()
+
+    def set_settings(self, settings: dict, *, download_folder: Path | None = None) -> None:
+        """Replace saved preferences atomically; on a failed save keep the old ones."""
+        previous = self.settings, self.download_folder
+        self.settings = dict(settings)
+        if download_folder is not None:
+            self.download_folder = Path(download_folder)
+        try:
+            self.save()
+        except BaseException:
+            self.settings, self.download_folder = previous
+            raise
 
     def set_default_policy(self, name: str) -> None:
         self.default_policy = name
