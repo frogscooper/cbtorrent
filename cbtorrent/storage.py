@@ -263,6 +263,19 @@ class Storage:
         self._verify_hash(index, data)
         self._write_verified(index, data)
 
+    def submit_native_write(self, index, data, on_done):
+        """Queue verify+write on Zig's native async worker pool (zero Task/Future per piece)."""
+        store = self.native_store
+        if store is None:
+            raise OSError("storage is closed")
+
+        def _done(idx, rc):
+            if rc == 0:
+                self.verified.add(idx)
+            on_done(idx, rc)
+
+        store.submit_write(index, data, _done)
+
     async def write_async(self, index, data):
         """Hash on a parallel GIL-releasing SHA-1 pool, then write on a serialized I/O thread.
 

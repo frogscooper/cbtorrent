@@ -1024,3 +1024,31 @@ block, or stream exit, and full buffers are never parked.
 **Try yourself:** Run `CBTORRENT_NATIVE=require python3 -m cbtorrent benchmark
 --suite throughput --size-mib 64 --trials 3` and compare `median_throughput_mib_s`
 against `benchmarks/throughput-before-64.json`.
+
+
+## [#45 — Zig `AsyncWriter` batched commit pool and fused `Conn.step` (ABI 9)](https://github.com/frogscooper/cbtorrent/pull/45)
+
+**What changed:** Native downloads no longer spawn an `asyncio.Task` and
+`ThreadPoolExecutor` wakeup per piece, and each socket wakeup now runs a single
+fused Zig step (`drain` → `refill` → `flush`) instead of 5 separate ctypes calls.
+In-process 64 KiB throughput rose to 286 MiB/s (-50% CPU vs baseline) and
+out-of-process 256 KiB throughput reached 700 MiB/s.
+
+**How it works:** `AsyncWriter` in `native/src/store.zig` runs a Zig worker
+thread pool that verifies SHA-1 and performs positional `pwrite`, pushing
+`WriteCompletion` entries onto a mutex-protected queue and writing one byte to a
+non-blocking self-pipe only on empty→non-empty transitions. Python's event loop
+reaps completed batches in one `cb_store_poll_writes` call. In
+`native/src/conn.zig`, `Conn.step` fuses `drain`, `refill`, `flush`, and `need`
+into one `StepResult` struct. ABI 9 verifies both struct sizes at load time.
+
+**Rule:** `NativeStore._async_inflight` pins both the Python `data` object and
+its ctypes buffer view until `poll_writes` reaps the completion tag, and
+`Store.syncClose` joins all worker threads before `fsync`/close.
+
+**Read first:** `AsyncWriter` in `native/src/store.zig`, `Conn.step` in
+`native/src/conn.zig`, and `submit_write` / `step` in `cbtorrent/native.py`.
+Tests live in `tests/test_native.py`.
+
+**Try yourself:** Run `test_async_store_submit_write_verifies_and_rejects_corrupt`
+in `tests/test_native.py` and trace why `storage.verified` only records piece 0.

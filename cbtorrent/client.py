@@ -415,6 +415,18 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             await ws.close()
             schedule_changed.set()
 
+    def notify_have_nowait(index, exclude=None):
+        """Queue HAVE frames synchronously on non-backlogged peers (fast path)."""
+        bit = 1 << index
+        for other in tuple(sessions.values()):
+            if (other is exclude or not other.handshake_done or not other.seen_message
+                    or other.writer.is_closing() or other.available_mask & bit):
+                continue
+            try:
+                other.advertise_have_nowait(index)
+            except Exception:
+                pass
+
     async def notify_have(index, exclude=None):
         # Plain writes, not a task per peer: only peers under write
         # backpressure are awaited. A failed write is ignored, as before.
@@ -974,6 +986,12 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
 
                 pending_commits: list[asyncio.Task] = []
                 commit_error: list[BaseException | None] = [None]
+                inflight_native = [0]
+                native_idle = asyncio.Event()
+                native_idle.set()
+                native_slot = asyncio.Event()
+                native_slot.set()
+                native_meta: dict[int, tuple] = {}
 
                 def _reap_done_commits():
                     if commit_error[0] is not None:
@@ -985,6 +1003,67 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         exc = task.exception()
                         if exc is not None:
                             raise exc
+
+                def _on_native_write_done(index, rc):
+                    inflight_native[0] -= 1
+                    if inflight_native[0] < 4:
+                        native_slot.set()
+                    if inflight_native[0] == 0:
+                        native_idle.set()
+                    meta = native_meta.pop(index, None)
+                    if meta is None:
+                        return
+                    work, data_len = meta
+                    committing.discard(index)
+                    if rc == 0:
+                        mark_done(index)
+                        metrics.verified_bytes += data_len
+                        for other_task, owner in tuple(tasks.items()):
+                            if owner in work.owners and other_task is not asyncio.current_task():
+                                other_task.cancel()
+                        pieces.pop(index, None)
+                        unmark_claimed(index)
+                        recycle_piece_buffer(work)
+                        now = perf_counter()
+                        wire = peer.sent_bytes + peer.received_bytes
+                        observation.record(data_len, now - mark[0], wire - mark[1])
+                        if hasattr(policy, "observe"):
+                            update_started = perf_counter()
+                            policy.observe(address, data_len, now - mark[0])
+                            metrics.policy_update_seconds += perf_counter() - update_started
+                        mark[0], mark[1] = now, wire
+                        if deadline is not None:
+                            deadline.reschedule(asyncio.get_running_loop().time() + piece_timeout)
+                        if server.peers:
+                            asyncio.create_task(server.have(index))
+                        if not peer.writer.is_closing():
+                            try:
+                                peer.advertise_have_nowait(index)
+                            except Exception:
+                                pass
+                        notify_have_nowait(index, exclude=peer)
+                        if progress is not None:
+                            progress(metrics.resumed_bytes + metrics.verified_bytes, torrent.length)
+                        emit()
+                        schedule_changed.set()
+                    elif rc == 1:
+                        metrics.hash_failures += 1
+                        work.invalid = True
+                        for other_task, owner in tuple(tasks.items()):
+                            if owner in work.owners and other_task is not asyncio.current_task():
+                                other_task.cancel()
+                        pieces.pop(index, None)
+                        unmark_claimed(index)
+                        schedule_changed.set()
+                        if commit_error[0] is None:
+                            commit_error[0] = ValueError("piece hash mismatch")
+                    else:
+                        pieces.pop(index, None)
+                        unmark_claimed(index)
+                        schedule_changed.set()
+                        if commit_error[0] is None:
+                            from . import native as _native
+                            commit_error[0] = DownloadError(str(_native.error_for(rc)), report())
 
                 def claim():
                     _reap_done_commits()
@@ -1157,6 +1236,28 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         await _commit_piece(index, work, data)
                         step[0] = "piece"
                         return
+                    if storage.native_store is not None:
+                        while inflight_native[0] >= 4:
+                            native_slot.clear()
+                            await native_slot.wait()
+                            _reap_done_commits()
+                        inflight_native[0] += 1
+                        native_idle.clear()
+                        native_meta[index] = (work, len(data))
+                        try:
+                            storage.submit_native_write(index, data, _on_native_write_done)
+                        except OSError as error:
+                            inflight_native[0] -= 1
+                            if inflight_native[0] < 4:
+                                native_slot.set()
+                            if inflight_native[0] == 0:
+                                native_idle.set()
+                            native_meta.pop(index, None)
+                            committing.discard(index)
+                            pieces.pop(index, None)
+                            unmark_claimed(index)
+                            raise DownloadError(str(error), report()) from error
+                        return
                     while len(pending_commits) >= 4:
                         await pending_commits.pop(0)
                     pending_commits.append(asyncio.create_task(_commit_piece(index, work, data)))
@@ -1172,6 +1273,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         max_pieces=(lambda: max_pieces_for(address)) if hasattr(policy, "max_pieces_for") else 3)
                     while pending_commits:
                         await pending_commits.pop(0)
+                    if inflight_native[0] > 0:
+                        await native_idle.wait()
                     if commit_error[0] is not None:
                         err = commit_error[0]
                         commit_error[0] = None
@@ -1180,6 +1283,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     if pending_commits:
                         await asyncio.gather(*pending_commits, return_exceptions=True)
                         pending_commits.clear()
+                    if inflight_native[0] > 0:
+                        await native_idle.wait()
         except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
             failed = True
             peer = peer or sessions.get(address)

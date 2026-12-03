@@ -40,6 +40,176 @@ pub const SERVE_SLOTS = 8;
 
 const CacheSlot = struct { start: u64 = 0, len: usize = 0, stamp: u64 = 0 };
 
+/// Shared with Python (ctypes) — layout must match native.py WriteCompletion.
+pub const WriteCompletion = extern struct {
+    tag: u64,
+    index: u32,
+    rc: i32,
+};
+
+const WriteJob = struct {
+    index: u32,
+    data: [*]const u8,
+    len: usize,
+    tag: u64,
+};
+
+fn setNonblockCloexec(fd: posix.fd_t) i32 {
+    const fd_rc = sys.fcntl(fd, posix.F.SETFD, @as(usize, posix.FD_CLOEXEC));
+    if (posix.errno(fd_rc) != .SUCCESS) return errnoOf(fd_rc);
+    const fl = sys.fcntl(fd, posix.F.GETFL, @as(usize, 0));
+    if (posix.errno(fl) != .SUCCESS) return errnoOf(fl);
+    var flags: posix.O = @bitCast(@as(u32, @intCast(fl)));
+    flags.NONBLOCK = true;
+    const set_rc = sys.fcntl(fd, posix.F.SETFL, @as(usize, @as(u32, @bitCast(flags))));
+    if (posix.errno(set_rc) != .SUCCESS) return errnoOf(set_rc);
+    return 0;
+}
+
+const AsyncWriter = struct {
+    store: *Store,
+    notify_r: posix.fd_t,
+    notify_w: posix.fd_t,
+    mutex: std.Thread.Mutex = .{},
+    cond: std.Thread.Condition = .{},
+    jobs: std.ArrayListUnmanaged(WriteJob) = .{},
+    job_head: usize = 0,
+    done: std.ArrayListUnmanaged(WriteCompletion) = .{},
+    done_head: usize = 0,
+    notified: bool = false,
+    stop: bool = false,
+    threads: []std.Thread = &.{},
+
+    fn create(store: *Store, nthreads: u32) !*AsyncWriter {
+        const fds = try posix.pipe();
+        errdefer {
+            _ = sys.close(fds[0]);
+            _ = sys.close(fds[1]);
+        }
+        if (setNonblockCloexec(fds[0]) != 0 or setNonblockCloexec(fds[1]) != 0)
+            return error.Unexpected;
+        const self = try alloc.create(AsyncWriter);
+        errdefer alloc.destroy(self);
+        self.* = .{
+            .store = store,
+            .notify_r = fds[0],
+            .notify_w = fds[1],
+        };
+        const count: usize = @max(1, @min(nthreads, 8));
+        const threads = try alloc.alloc(std.Thread, count);
+        var spawned: usize = 0;
+        errdefer {
+            self.mutex.lock();
+            self.stop = true;
+            self.cond.broadcast();
+            self.mutex.unlock();
+            for (threads[0..spawned]) |t| t.join();
+            alloc.free(threads);
+        }
+        for (0..count) |i| {
+            threads[i] = try std.Thread.spawn(.{}, worker, .{self});
+            spawned += 1;
+        }
+        self.threads = threads;
+        return self;
+    }
+
+    fn worker(self: *AsyncWriter) void {
+        while (true) {
+            self.mutex.lock();
+            while (self.job_head == self.jobs.items.len and !self.stop) {
+                self.cond.wait(&self.mutex);
+            }
+            if (self.job_head == self.jobs.items.len and self.stop) {
+                self.mutex.unlock();
+                return;
+            }
+            const job = self.jobs.items[self.job_head];
+            self.job_head += 1;
+            if (self.job_head == self.jobs.items.len) {
+                self.jobs.clearRetainingCapacity();
+                self.job_head = 0;
+            } else if (self.job_head >= 64) {
+                const rem = self.jobs.items.len - self.job_head;
+                std.mem.copyForwards(WriteJob, self.jobs.items[0..rem], self.jobs.items[self.job_head..]);
+                self.jobs.items.len = rem;
+                self.job_head = 0;
+            }
+            self.mutex.unlock();
+
+            const slice = job.data[0..job.len];
+            const rc: i32 = if (!self.store.verify(job.index, slice))
+                1
+            else
+                self.store.writePiece(job.index, slice);
+
+            self.mutex.lock();
+            self.done.append(alloc, .{ .tag = job.tag, .index = job.index, .rc = rc }) catch {};
+            const wake = !self.notified;
+            if (wake) self.notified = true;
+            self.mutex.unlock();
+            if (wake) {
+                const b = [_]u8{1};
+                _ = sys.write(self.notify_w, &b, 1);
+            }
+        }
+    }
+
+    fn submit(self: *AsyncWriter, index: u32, data: [*]const u8, len: usize, tag: u64) i32 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.stop) return E_CLOSED;
+        self.jobs.append(alloc, .{ .index = index, .data = data, .len = len, .tag = tag }) catch
+            return -@as(i32, @intFromEnum(posix.E.NOMEM));
+        self.cond.signal();
+        return 0;
+    }
+
+    fn poll(self: *AsyncWriter, out: [*]WriteCompletion, max: u32) u32 {
+        var drain_buf: [64]u8 = undefined;
+        while (true) {
+            const r = sys.read(self.notify_r, &drain_buf, drain_buf.len);
+            if (r <= 0) break;
+        }
+        self.mutex.lock();
+        const avail = self.done.items.len - self.done_head;
+        const take: usize = @min(avail, @as(usize, max));
+        if (take > 0) {
+            @memcpy(out[0..take], self.done.items[self.done_head..][0..take]);
+            self.done_head += take;
+        }
+        var rewoke = false;
+        if (self.done_head == self.done.items.len) {
+            self.done.clearRetainingCapacity();
+            self.done_head = 0;
+            self.notified = false;
+        } else {
+            self.notified = true;
+            rewoke = true;
+        }
+        self.mutex.unlock();
+        if (rewoke) {
+            const b = [_]u8{1};
+            _ = sys.write(self.notify_w, &b, 1);
+        }
+        return @intCast(take);
+    }
+
+    fn shutdown(self: *AsyncWriter) void {
+        self.mutex.lock();
+        self.stop = true;
+        self.cond.broadcast();
+        self.mutex.unlock();
+        for (self.threads) |t| t.join();
+        alloc.free(self.threads);
+        self.jobs.deinit(alloc);
+        self.done.deinit(alloc);
+        _ = sys.close(self.notify_r);
+        _ = sys.close(self.notify_w);
+        alloc.destroy(self);
+    }
+};
+
 pub const Store = struct {
     root_fd: posix.fd_t,
     writable: bool,
@@ -63,6 +233,7 @@ pub const Store = struct {
     cache_slots: [SERVE_SLOTS]CacheSlot = @splat(.{}),
     cache_clock: u64 = 0,
     cache_mutex: std.Thread.Mutex = .{},
+    async_writer: ?*AsyncWriter = null,
 
     pub fn pieceSpan(self: *const Store, index: u32) ?struct { start: u64, size: u64 } {
         if (index >= self.npieces) return null;
@@ -268,7 +439,31 @@ pub const Store = struct {
         return self.io(span.start, @constCast(data), true);
     }
 
+    pub fn asyncStart(self: *Store, threads: u32) i32 {
+        if (self.closed) return E_CLOSED;
+        if (self.async_writer) |w| return w.notify_r;
+        const w = AsyncWriter.create(self, threads) catch
+            return -@as(i32, @intFromEnum(posix.E.NOMEM));
+        self.async_writer = w;
+        return w.notify_r;
+    }
+
+    pub fn asyncSubmit(self: *Store, index: u32, data: [*]const u8, len: usize, tag: u64) i32 {
+        if (self.closed) return E_CLOSED;
+        const w = self.async_writer orelse return E_CLOSED;
+        return w.submit(index, data, len, tag);
+    }
+
+    pub fn asyncPoll(self: *Store, out: [*]WriteCompletion, max: u32) u32 {
+        const w = self.async_writer orelse return 0;
+        return w.poll(out, max);
+    }
+
     pub fn syncClose(self: *Store, sync: bool) i32 {
+        if (self.async_writer) |w| {
+            self.async_writer = null;
+            w.shutdown();
+        }
         self.mutex.lock();
         defer self.mutex.unlock();
         var first: i32 = 0;

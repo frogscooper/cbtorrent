@@ -12,7 +12,7 @@ const Conn = conn.Conn;
 const PieceState = conn.PieceState;
 const Event = conn.Event;
 
-pub const ABI_VERSION: u32 = 8;
+pub const ABI_VERSION: u32 = 9;
 
 export fn cb_abi_version() u32 {
     return ABI_VERSION;
@@ -107,6 +107,22 @@ export fn cb_store_rehash(s: *Store, threads: u32, out: [*]u8, stop_on_mismatch:
 
 export fn cb_store_close(s: *Store, sync: i32) i32 {
     return s.syncClose(sync != 0);
+}
+
+export fn cb_store_async_start(s: *Store, threads: u32) i32 {
+    return s.asyncStart(threads);
+}
+
+export fn cb_store_submit_write(s: *Store, index: u32, data: [*]const u8, len: usize, tag: u64) i32 {
+    return s.asyncSubmit(index, data, len, tag);
+}
+
+export fn cb_store_poll_writes(s: *Store, out: [*]store.WriteCompletion, max: u32) u32 {
+    return s.asyncPoll(out, max);
+}
+
+export fn cb_write_completion_size() u32 {
+    return @sizeOf(store.WriteCompletion);
 }
 
 // ------------------------------------------------------------------- conn
@@ -280,6 +296,20 @@ export fn cb_conn_drain(c: *Conn, max_frames: u32, events: [*]Event, max_events:
     return c.drain(max_frames, events, max_events, now, stats, summary != 0);
 }
 
+export fn cb_conn_step(
+    c: *Conn,
+    limit: u32,
+    choked: i32,
+    now: f64,
+    telemetry: i32,
+    max_frames: u32,
+    events: [*]Event,
+    max_events: u32,
+    out: *conn.StepResult,
+) i64 {
+    return c.step(limit, choked != 0, now, telemetry != 0, max_frames, events, max_events, out);
+}
+
 export fn cb_conn_link_start(c: *Conn) void {
     c.linkStart();
 }
@@ -292,6 +322,11 @@ export fn cb_link_stats_size() u32 {
 /// sizeof(conn.PieceState) so Python can check its ctypes mirror at load time.
 export fn cb_piece_state_size() u32 {
     return @sizeOf(conn.PieceState);
+}
+
+/// sizeof(conn.StepResult) so Python can check its ctypes mirror at load time.
+export fn cb_step_result_size() u32 {
+    return @sizeOf(conn.StepResult);
 }
 
 export fn cb_piece_accept(st: *PieceState, offset: u32, data: [*]const u8, len: u32) i32 {
