@@ -2,6 +2,7 @@
 
 No display or tkinter needed; these run everywhere the core suite runs.
 """
+import gc
 import json
 import tempfile
 import threading
@@ -116,6 +117,11 @@ class SessionSettingsTests(unittest.TestCase):
 
 
 class ControllerTests(unittest.TestCase):
+    def setUp(self):
+        # Earlier GUI tests may leave Tk objects for the GC. Free them here, on
+        # the main thread, before starting worker threads that could collect them.
+        gc.collect()
+
     def test_options_reach_the_engine_unchanged(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -159,6 +165,8 @@ class ControllerTests(unittest.TestCase):
 
 
 class BackgroundJobTests(unittest.TestCase):
+    setUp = ControllerTests.setUp
+
     def test_result_and_error_are_reported_once_done(self):
         gate = threading.Event()
         job = BackgroundJob(lambda: gate.wait(5) and 42)
