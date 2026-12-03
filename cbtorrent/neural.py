@@ -321,6 +321,8 @@ class PeerTelemetry:
     # Cached pipeline window to avoid hot-loop neural forward passes on every block.
     cached_window: int | None = None
     cached_window_blocks: int = -1
+    # Queue-free window probe for high-BDP links (0 = not probing).
+    probe_window: int = 0
     remote_reqq: int | None = None
     _last_rate_update: float = 0.0
     # Real request-table signals from the Zig data plane (native path only).
@@ -339,6 +341,7 @@ class PeerTelemetry:
         self.stream_started = now
         self.stream_bytes = 0
         self.cached_window = None
+        self.probe_window = 0
         self._last_rate_update = 0.0
         self.accum_verified_bytes = 0
         self.accum_verified_seconds = 0.0
@@ -1099,13 +1102,32 @@ class NeuralPolicy:
             bdp = rate * eff_rtt / BLOCK_SIZE
             mult = self.net.predict_window_multiplier(phi) * self.congestion_scale
             win = max(1 if cap == 1 else 2, min(cap, math.ceil(bdp * mult) + 1))
+            # At a full window the measured rate is window/RTT, so the BDP
+            # estimate is self-consistent at any window and cannot discover
+            # spare capacity on its own. When the window is already many blocks
+            # and the RTT sits at its floor (no queue), probe upward; a rate-
+            # limited peer shows queueing delay and keeps the conservative win.
+            if (st.verified_samples > 0 and st.snubbed == 0 and bdp >= 8.0):
+                floor_rtt = st.min_rtt
+                queued = (st.ewma_rtt is not None
+                          and st.ewma_rtt > floor_rtt * 1.5 + 0.01)
+                prev = st.probe_window or st.last_window or win
+                if queued:
+                    # Queue delay: back off gently instead of collapsing to the
+                    # self-consistent estimate (which would lose the ramp).
+                    st.probe_window = max(win, prev * 3 // 4)
+                else:
+                    st.probe_window = min(cap, max(win, prev * 2))
+                win = max(win, st.probe_window)
+            elif st.snubbed:
+                st.probe_window = 0
         st.last_window = win
         st.cached_window = win
         st.cached_window_blocks = st.blocks_seen
         return win
 
     def max_pieces_for(self, peer, context) -> int:
-        """Dynamic in-flight piece cap: up to 8 for fast high-BDP peers, 1 for slow/tail."""
+        """Dynamic in-flight piece cap: up to 16 for fast high-BDP peers, 1 for slow/tail."""
         st = self.peers.get(peer)
         if st is None or (st.verified_samples == 0 and st.blocks_seen < 3):
             # Unproven peer: hold at most 1 piece until its speed is measured.
@@ -1124,8 +1146,14 @@ class NeuralPolicy:
                 return 1
         win = self.pipeline_for(peer)
         blocks_per_piece = max(1, math.ceil(context.piece_size / BLOCK_SIZE))
+        if win < blocks_per_piece:
+            # A window that cannot fill one piece never benefits from a second.
+            return 1
         needed = math.ceil(win / blocks_per_piece) + 1
-        return max(1, min(8, needed))
+        # The native request table has 32 per-connection slots; half of the
+        # policy's slot budget keeps piece claims bounded even at max window.
+        cap = min(16, max(1, self.max_slots // 2))
+        return max(1, min(cap, needed))
 
     def _prefer_abundant(self, peer) -> bool:
         st = self.peers.get(peer)

@@ -1571,6 +1571,12 @@ class Peer:
                                 account_sent(cbytes)
                                 metrics.cancel_requests += ccount
                                 nc.kick()
+                            # A one-piece cap is provisional: the first verified
+                            # piece proves the peer is live, so let the next
+                            # refill re-ask the policy instead of waiting out
+                            # the 0.15 s cache (a large share of a WAN download).
+                            if cached_cap == 1:
+                                cached_cap = None
                             await on_piece(piece, bytes(buffer.data) if buffer.raced else buffer.data)
                             if not exhausted:
                                 need_claim = True
