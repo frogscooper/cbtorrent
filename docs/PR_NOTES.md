@@ -994,7 +994,7 @@ hash-verified pieces still reach storage.
 count return while `LinkStats` stays the same.
 
 
-## Pipelined native commits, ABI 8, and FlowNet fast-link tuning (`experiment/zig-flownet-speed`)
+## [#44 — Pipelined native commits, ABI 8, and FlowNet fast-link tuning](https://github.com/frogscooper/cbtorrent/pull/44)
 
 **What changed:** High-speed native downloads now sustain nearly 2x higher
 throughput (up to 693 MiB/s in-process and 836+ MiB/s with out-of-process
