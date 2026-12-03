@@ -97,6 +97,11 @@ def tail_availability(sessions, tail_mask):
     return result
 
 
+def _uses_base_method(obj, name, base):
+    """True when obj inherits base.name unchanged (not overridden per class or instance)."""
+    return getattr(getattr(obj, name, None), "__func__", None) is getattr(base, name)
+
+
 class UntriedPeers:
     """Known addresses that have no observation yet, kept incrementally.
 
@@ -114,12 +119,22 @@ class UntriedPeers:
         if address not in self._observations:
             self._untried.add(address)
 
-    def count(self, retired, busy, sessions, retry_at, now):
-        """How many untried addresses could be dialed now (not busy, connected, or backing off)."""
+    def _refresh(self):
         observations = self._observations
         if self._cursor != len(observations):
             self._untried.difference_update(islice(observations, self._cursor, None))
             self._cursor = len(observations)
+
+    def any(self, retired, busy, sessions, retry_at, now):
+        """True as soon as one untried address could be dialed now."""
+        self._refresh()
+        return any(address not in retired and address not in busy
+                   and address not in sessions and retry_at.get(address, 0) <= now
+                   for address in self._untried)
+
+    def count(self, retired, busy, sessions, retry_at, now):
+        """How many untried addresses could be dialed now (not busy, connected, or backing off)."""
+        self._refresh()
         return sum(1 for address in self._untried if address not in retired and address not in busy
                    and address not in sessions and retry_at.get(address, 0) <= now)
 
@@ -1067,15 +1082,47 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
 
                 def claim():
                     _reap_done_commits()
-                    # The scheduler chose this peer for the first piece; later
-                    # pieces need the policy's consent.
-                    ctx = make_context()
-                    if claims[0] and not policy.continue_stream(address, ctx, idle_ready_peers()):
-                        return None
                     want_mask = remaining_mask & ~claimed_mask
+                    ctx = None
+                    # The scheduler chose this peer for the first piece; later
+                    # pieces need the policy's consent. Far from the tail with
+                    # nothing idle or unexplored waiting, FlowNetPolicy accepts
+                    # immediately without reading the context, so skip building
+                    # one there. Any policy that overrides these methods (or a
+                    # fast method) still gets a full SchedulingContext.
+                    if claims[0]:
+                        fast = None
+                        if (_uses_base_method(policy, "continue_stream", FlowNetPolicy)
+                                and _uses_base_method(policy, "continue_stream_fast", FlowNetPolicy)):
+                            unclaimed_cnt = want_mask.bit_count()
+                            if unclaimed_cnt > max(4, 2 * slots[0]):
+                                busy_now = set(tasks.values()) | {p for p, _ in dialing.values()}
+                                now = perf_counter()
+                                idle = any(
+                                    p not in busy_now and p not in retired
+                                    and retry_at.get(p, 0) <= now and s.handshaken
+                                    and (s.requestable_mask() & want_mask)
+                                    for p, s in sessions.items())
+                                if not idle and not untried.any(retired, busy_now, sessions, retry_at, now):
+                                    in_flight = sum(max(0, a.size - a.received) for a in active.values())
+                                    fast = policy.continue_stream_fast(
+                                        address, unclaimed_cnt, slots[0], False, 0,
+                                        max_connections, unclaimed_cnt * torrent.piece_length + in_flight)
+                        if fast is None:
+                            ctx = make_context()
+                            if not policy.continue_stream(address, ctx, idle_ready_peers()):
+                                return None
                     useful_mask = peer.requestable_mask() & want_mask
                     if useful_mask:
-                        abundant = bool(hasattr(policy, "prefer_abundant") and policy.prefer_abundant(address, ctx))
+                        if not hasattr(policy, "prefer_abundant"):
+                            abundant = False
+                        elif (_uses_base_method(policy, "prefer_abundant", FlowNetPolicy)
+                              and _uses_base_method(policy, "prefer_abundant_fast", FlowNetPolicy)):
+                            abundant = bool(policy.prefer_abundant_fast(address))
+                        else:
+                            if ctx is None:
+                                ctx = make_context()
+                            abundant = bool(policy.prefer_abundant(address, ctx))
                         index = pick_piece(useful_mask, abundant=abundant)
                         mark_claimed(index)
                         work = pieces[index] = new_or_parked(index)
