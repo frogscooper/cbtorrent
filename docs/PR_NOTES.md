@@ -1052,3 +1052,12 @@ Tests live in `tests/test_native.py`.
 
 **Try yourself:** Run `test_async_store_submit_write_verifies_and_rejects_corrupt`
 in `tests/test_native.py` and trace why `storage.verified` only records piece 0.
+## Lazy scheduling context and fast-path piece claims (perf/lazy-context-batch-claim)
+
+**What changed:** `claim()` in `cbtorrent/client.py` no longer builds a `SchedulingContext` for every piece on a fast stream. When more than `max(4, 2 * concurrency)` pieces remain unclaimed, no idle ready peer exists, and no untried peer is dialable, `FlowNetPolicy.continue_stream_fast()` returns the same immediate "keep streaming" answer without copying `active`, counting availability, or building tail maps. `prefer_abundant_fast()` likewise answers from peer state alone; `UntriedPeers.any()` stops at the first dialable address.
+
+**Rule:** the shortcut only applies when the policy methods are the base FlowNet implementations. Any custom `continue_stream`, `prefer_abundant`, or fast override still receives a complete, valid context, so policy experiments keep their inputs.
+
+**Read first:** `claim()` and `_uses_base_method()` in `cbtorrent/client.py`, then `continue_stream_fast()` in `cbtorrent/neural.py` and `tests/test_fast_claim.py`.
+
+**Try yourself:** Disable the fast check (always build the context) and rerun the 64 KiB throughput scenario; compare CPU seconds.

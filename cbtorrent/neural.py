@@ -1127,14 +1127,21 @@ class NeuralPolicy:
         needed = math.ceil(win / blocks_per_piece) + 1
         return max(1, min(8, needed))
 
-    def prefer_abundant(self, peer, context) -> bool:
-        """Assign abundant pieces to unproven or high-hazard peers; rarest-first to proven peers."""
+    def _prefer_abundant(self, peer) -> bool:
         st = self.peers.get(peer)
         if st is None or st.verified_samples == 0:
             return True
         if st.pending_phi is not None and self.net.predict_hazard(st.pending_phi) > 0.35:
             return True
         return False
+
+    def prefer_abundant_fast(self, peer) -> bool:
+        """prefer_abundant() without a context: only this peer's measured state matters."""
+        return self._prefer_abundant(peer)
+
+    def prefer_abundant(self, peer, context) -> bool:
+        """Assign abundant pieces to unproven or high-hazard peers; rarest-first to proven peers."""
+        return self._prefer_abundant(peer)
 
     def stall_timeout(self, peer, context, idle) -> float | None:
         """Return a tight tail silence deadline when healthy peers can take over a stalled piece.
@@ -1248,6 +1255,22 @@ class NeuralPolicy:
         rem_bytes = context.unclaimed_count * context.piece_size + other_in_flight
         time_without = rem_bytes / faster_gp
         return time_with > 1.15 * time_without
+
+    def continue_stream_fast(self, peer, unclaimed_count, concurrency, idle, unexplored_count,
+                             max_connections, remaining_bytes):
+        """continue_stream() without building a SchedulingContext.
+
+        Returns True only for the far-from-tail case the full decision accepts
+        immediately; None means the caller must build the context and ask
+        continue_stream() (near tail, idle peers, or unexplored peers).
+        """
+        if (unclaimed_count > max(4, 2 * concurrency)
+                and not idle and unexplored_count == 0):
+            self._last_context_unexplored = 0
+            self._last_max_connections = max_connections
+            self._last_remaining_bytes = remaining_bytes
+            return True
+        return None
 
     def continue_stream(self, peer, context, idle) -> bool:
         """Decide before claiming another piece: stop for tail, faster idle, or +EV exploration."""
