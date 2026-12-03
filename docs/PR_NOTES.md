@@ -1062,3 +1062,27 @@ in `tests/test_native.py` and trace why `storage.verified` only records piece 0.
 **Read first:** `claim()` and `_uses_base_method()` in `cbtorrent/client.py`, then `continue_stream_fast()` in `cbtorrent/neural.py` and `tests/test_fast_claim.py`.
 
 **Try yourself:** Disable the fast check (always build the context) and rerun the 64 KiB throughput scenario; compare CPU seconds.
+
+## [#49 — High-BDP WAN scaling for FlowNet](https://github.com/frogscooper/cbtorrent/pull/49)
+
+**What changed:** FlowNet can now hold up to 16 pieces for proven, unsnubbed
+high-BDP peers (was 8), and `_download_stream_native` drops its cached
+one-piece cap as soon as a piece completes instead of waiting 0.15 s.
+
+**How it works:** At a full window the measured rate is just window/RTT, so
+the BDP estimate is self-consistent and cannot discover spare capacity. When
+`bdp >= 8` and RTT is at its floor, `pipeline_for()` probes the window upward;
+queueing delay backs it off, and rate-limited peers never enter the probe. A
+larger piece cap lets that window stay full across piece boundaries.
+`max_pieces_for()` still returns 1 for unproven, tail, and sub-piece-window
+peers.
+
+**Rule:** Probing is gated on zero snubs and queue-free RTT, so extra requests
+are outstanding only when the path has shown it can absorb them.
+
+**Read first:** `pipeline_for()` and `max_pieces_for()` in `cbtorrent/neural.py`,
+then `_download_stream_native()` in `cbtorrent/wire.py`. Tests are in
+`tests/test_policy.py`.
+
+**Try yourself:** Run the throughput suite and compare `highspeed-wan` before
+and after; wasted payload should stay zero.

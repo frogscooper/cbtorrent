@@ -937,7 +937,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         cap = policy.max_pieces_for(address, make_context())
         if type(cap) is not int:
             raise DownloadError("policy returned a non-integer max_pieces", report())
-        return max(1, min(8, cap))
+        return max(1, min(16, cap))
 
     def idle_ready_peers():
         busy = set(tasks.values()) | {address for address, _ in dialing.values()}
