@@ -212,13 +212,14 @@ class UtpStreamTests(unittest.IsolatedAsyncioTestCase):
         class Probe(UtpEndpoint):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
-                self.received, self.send_errors = [], []
+                self.received, self.send_errors, self.sent = [], [], []
 
             def _on_datagram(self, data, addr):
                 self.received.append((addr, len(data)))
                 return super()._on_datagram(data, addr)
 
             def _raw_send(self, data, addr):
+                self.sent.append((len(data), addr))
                 if self.transport is not None and self._sock is None:
                     try:
                         self.transport.sendto(data, self._socket_address(addr))
@@ -237,16 +238,23 @@ class UtpStreamTests(unittest.IsolatedAsyncioTestCase):
             except TimeoutError:
                 raw = "no-transport"
                 if client.transport is not None and server.transport is not None:
+                    sockname = server.transport.get_extra_info("sockname")
                     mark = len(server.received)
-                    client.transport.sendto(b"raw-probe", server.transport.get_extra_info("sockname"))
+                    client.transport.sendto(b"two-tuple", (sockname[0], sockname[1]))
                     await asyncio.sleep(0.2)
-                    raw = f"delivered={len(server.received) > mark}"
+                    two = len(server.received) > mark
+                    mark = len(server.received)
+                    client.transport.sendto(b"four-tuple", (sockname[0], sockname[1], 0, 0))
+                    await asyncio.sleep(0.2)
+                    four = len(server.received) > mark
+                    raw = f"two_tuple={two} four_tuple={four}"
                 raise AssertionError(
                     f"raw={raw} "
                     f"uTP connect timed out: port={port} "
                     f"server=[{sockinfo(server)}] client=[{sockinfo(client)}] "
                     f"server_conns={list(server._conns)} client_conns={list(client._conns)} "
                     f"server_got={server.received[:4]} client_got={client.received[:4]} "
+                    f"client_sent={client.sent[:6]} server_sent={server.sent[:6]} "
                     f"server_send_errors={server.send_errors[:4]} "
                     f"client_send_errors={client.send_errors[:4]} "
                     f"loop_problems={problems[:4]}") from None
