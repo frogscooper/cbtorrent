@@ -4,23 +4,38 @@ import re
 import stat
 import tempfile
 from contextlib import contextmanager
-from hashlib import sha1
+from hashlib import sha1, sha256
 from pathlib import Path
 
 from .extensions import MAX_METADATA
 from .filepaths import open_payload, reject_symlinks
 from .metainfo import Torrent
 
-NAME = re.compile(r"[0-9a-f]{40}\.info\Z")
+NAME = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\.info\Z")
 
 
-def verified_metadata(raw, digest):
-    if not 1 <= len(raw) <= MAX_METADATA or sha1(raw).digest() != digest:
+def verified_metadata(raw, digest, *, strict_layers=False):
+    """Validate an info dictionary against a v1 (20-byte) or v2 (32-byte) hash.
+
+    The input is an info dictionary, so BEP 52 piece layers (which live outside
+    it) are optional by default; strict_layers can require them when the raw
+    bytes are a complete metainfo body.
+    """
+    if not 1 <= len(raw) <= MAX_METADATA:
+        raise ValueError("metadata failed info-hash verification")
+    if len(digest) == 32:
+        actual = sha256(raw).digest()
+    elif len(digest) == 20:
+        actual = sha1(raw).digest()
+    else:
+        raise ValueError("metadata digest must be 20 or 32 bytes")
+    if actual != digest:
         raise ValueError("metadata failed info-hash verification")
     # The strict decoder accepts only canonical dictionaries. Keep the raw hash
     # check before manifest validation, and check reencoding as a second guard.
-    torrent = Torrent.from_bytes(b"d4:info" + raw + b"e")
-    if torrent.info_hash != digest or torrent.info_bytes != raw:
+    torrent = Torrent.from_bytes(b"d4:info" + raw + b"e", strict_layers=strict_layers)
+    identity = torrent.v2_info_hash if len(digest) == 32 else torrent.info_hash
+    if identity != digest or torrent.info_bytes != raw:
         raise ValueError("metadata info dictionary changed during validation")
     return torrent
 
@@ -43,8 +58,8 @@ class MetadataCache:
         self.max_entries, self.max_bytes = max_entries, max_bytes
 
     def _target(self, digest):
-        if not isinstance(digest, bytes) or len(digest) != 20:
-            raise ValueError("cache key must be a v1 info hash")
+        if not isinstance(digest, bytes) or len(digest) not in (20, 32):
+            raise ValueError("cache key must be a v1 or v2 info hash")
         reject_symlinks(self.path)
         return self.path / (digest.hex() + ".info")
 
@@ -58,7 +73,7 @@ class MetadataCache:
                 raw = stream.read(MAX_METADATA + 1)
         except FileNotFoundError:
             return None
-        return verified_metadata(raw, digest)
+        return verified_metadata(raw, digest, strict_layers=False)
 
     @contextmanager
     def _lock(self):
@@ -89,13 +104,16 @@ class MetadataCache:
             os.close(fd)
 
     def put(self, torrent):
-        verified = verified_metadata(torrent.info_bytes, torrent.info_hash)
+        key = torrent.v2_info_hash or torrent.info_hash
+        # Only the info dictionary is cached; BEP 52 piece layers live outside
+        # it and are fetched again from peers when a cached v2 magnet needs them.
+        verified = verified_metadata(torrent.info_bytes, key, strict_layers=False)
         if verified.private:
             raise ValueError("private metadata is not cached")
         raw = verified.info_bytes
         if len(raw) > self.max_bytes:
             raise ValueError("metadata exceeds cache capacity")
-        target = self._target(verified.info_hash)
+        target = self._target(key)
         self.path.mkdir(parents=True, exist_ok=True)
         reject_symlinks(self.path)
         with self._lock():

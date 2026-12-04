@@ -4,12 +4,20 @@ import struct
 from .bencode import decode, decode_prefix, encode
 
 RESERVED = b"\x00\x00\x00\x00\x00\x10\x00\x04"  # BEP 10 (0x10 at byte 5) + BEP 6 Fast (0x04 at byte 7)
+V2_SUPPORT = 0x10  # BEP 52: 4th most significant bit of the last reserved byte
 BLOCK = 16 * 1024
 MAX_METADATA = 8 * 1024 * 1024
 MAX_EXTENDED = BLOCK + 1024
 METADATA_ID = 1  # Our incoming ID; the remote peer chooses its own incoming ID.
 DEFAULT_REQQ = 250  # Advertised incoming request queue depth (BEP 10).
 MAX_REQQ = 512
+
+
+def reserved(v2=False):
+    """Handshake reserved bytes, with the BEP 52 v2 bit when the torrent is v2."""
+    if not v2:
+        return RESERVED
+    return RESERVED[:-1] + bytes((RESERVED[-1] | V2_SUPPORT,))
 
 
 def extended(identifier, payload):
