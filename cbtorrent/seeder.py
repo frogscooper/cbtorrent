@@ -199,9 +199,8 @@ class SeedServer:
         if self.enable_utp:
             self.utp = UtpEndpoint(on_accept=self._accept, max_connections=self.max_clients)
             try:
-                # uTP is IPv4-only for now.
-                utp_port = await self.utp.start("0.0.0.0" if wildcard else host,
-                                                actual_port if self.enable_tcp else port)
+                utp_host = ("::" if self.ipv6 else "0.0.0.0") if wildcard else host
+                utp_port = await self.utp.start(utp_host, actual_port if self.enable_tcp else port)
             except BaseException:
                 await self.close()
                 raise

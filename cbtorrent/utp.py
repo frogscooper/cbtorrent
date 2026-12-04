@@ -905,6 +905,7 @@ class UtpEndpoint:
         self._has_conns = asyncio.Event()
         self._ticker: asyncio.Task | None = None
         self._closed = False
+        self._family: int | None = None
 
     async def start(self, host: str = "0.0.0.0", port: int = 0) -> int:
         loop = self._loop = asyncio.get_running_loop()
@@ -920,14 +921,24 @@ class UtpEndpoint:
                     sock.setsockopt(socket.SOL_SOCKET, opt, SOCKET_BUFFER)
                 except OSError:
                     pass
+            if family == socket.AF_INET6 and host in ("", "::", "0.0.0.0"):
+                try:
+                    # One socket for both families; Windows defaults to v6-only.
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                except OSError:
+                    pass
             sock.bind(addr)
             loop.add_reader(sock.fileno(), self._read_ready)
         except NotImplementedError:
-            # No add_reader (Windows Proactor): let asyncio create its own socket,
-            # since a pre-built IPv6 socket passed with sock= gets no replies there.
-            sock.close()
-            self.transport, _ = await loop.create_datagram_endpoint(
-                lambda: _UtpProtocol(self), local_addr=(host, port))
+            # No add_reader (Windows Proactor). Keep our socket so the family
+            # and V6ONLY choice above survives; asyncio's own socket is v6-only.
+            try:
+                self.transport, _ = await loop.create_datagram_endpoint(
+                    lambda: _UtpProtocol(self), sock=sock)
+            except OSError:
+                sock.close()
+                self.transport, _ = await loop.create_datagram_endpoint(
+                    lambda: _UtpProtocol(self), local_addr=(host, port))
             self.sockname = self.transport.get_extra_info("sockname")
         except BaseException:
             sock.close()
@@ -936,8 +947,35 @@ class UtpEndpoint:
             self._reader_mode = True
             self._sock = sock
             self.sockname = sock.getsockname()
+        self._family = self._socket().family
         self._ticker = asyncio.create_task(self._tick_loop())
         return self.sockname[1]
+
+    def _socket(self) -> socket.socket:
+        if self._sock is not None:
+            return self._sock
+        return self.transport.get_extra_info("socket")
+
+    @staticmethod
+    def _peer_address(addr: tuple) -> tuple:
+        """Drop the IPv4-mapped IPv6 prefix so peer identity matches TCP/trackers."""
+        host, port = addr[0], addr[1]
+        if host.startswith("::ffff:"):
+            host = host[7:]
+        return host, port
+
+    def _socket_address(self, addr: tuple) -> tuple:
+        """A full sockaddr for the endpoint's family.
+
+        IPv4 peers are mapped onto a dual-stack IPv6 socket, and IPv6 addresses
+        always carry flowinfo/scopeid: Windows silently drops 2-tuple sends.
+        """
+        host, port = addr[0], addr[1]
+        if self._family == socket.AF_INET6:
+            if ":" not in host:
+                host = f"::ffff:{host}"
+            return host, port, 0, 0
+        return host, port
 
     async def _tick_loop(self) -> None:
         try:
@@ -990,7 +1028,7 @@ class UtpEndpoint:
         if not self._reader_mode:
             if self.transport is not None and not self.transport.is_closing():
                 try:
-                    self.transport.sendto(data, addr)
+                    self.transport.sendto(data, self._socket_address(addr))
                 except OSError:
                     pass
             return
@@ -999,7 +1037,7 @@ class UtpEndpoint:
                 self._sendq.append((bytes(data), addr))
             return
         try:
-            self._sock.sendto(data, addr)
+            self._sock.sendto(data, self._socket_address(addr))
         except (BlockingIOError, InterruptedError):
             self._sendq.append((bytes(data), addr))
             self._loop.add_writer(self._sock.fileno(), self._write_ready)
@@ -1012,7 +1050,7 @@ class UtpEndpoint:
         while q:
             data, addr = q[0]
             try:
-                sock.sendto(data, addr)
+                sock.sendto(data, self._socket_address(addr))
             except (BlockingIOError, InterruptedError):
                 return
             except OSError:
@@ -1044,7 +1082,7 @@ class UtpEndpoint:
             except ValueError:
                 return
             payload = data[pos:]
-        norm_addr = (addr[0], addr[1])
+        norm_addr = self._peer_address(addr)
         conn = self._conns.get((norm_addr, conn_id))
         if conn is not None:
             conn.on_packet(pkt_type, ts_us, ts_diff_us, wnd_size, seq_nr, ack_nr, sack, payload,
@@ -1085,9 +1123,9 @@ class UtpEndpoint:
             raise OSError("uTP endpoint is not running")
         if len(self._conns) >= self.max_connections:
             raise OSError("uTP connection limit reached")
-        if self.sockname and (":" in addr[0]) != (":" in self.sockname[0]):
+        if self._family == socket.AF_INET and ":" in addr[0]:
             raise OSError("uTP address family mismatch")
-        norm_addr = (addr[0], addr[1])
+        norm_addr = self._peer_address(addr)
         # Pick an unused random 16-bit recv_id for this remote peer.
         for _ in range(16):
             recv_id = int.from_bytes(os.urandom(2), "big")

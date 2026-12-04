@@ -6,6 +6,7 @@ deterministic up to event-loop timing.
 """
 import asyncio
 import random
+import socket
 import unittest
 from unittest import mock
 
@@ -179,6 +180,165 @@ class LedbatTests(unittest.TestCase):
 
 
 class UtpStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def _ipv6_pair(self, server_host, client_host, dial_host):
+        loop = asyncio.get_running_loop()
+        accepted = loop.create_future()
+
+        def on_accept(reader, writer):
+            if not accepted.done():
+                accepted.set_result((reader, writer))
+
+        problems = []
+        previous_handler = loop.get_exception_handler()
+
+        def handler(_loop, context):
+            problems.append(context.get("message") or repr(context))
+
+        loop.set_exception_handler(handler)
+
+        def sockinfo(endpoint):
+            if endpoint._sock is not None:
+                return f"raw {endpoint._sock.getsockname()} family={endpoint._sock.family}"
+            sock = endpoint.transport.get_extra_info("socket")
+            v6only = None
+            if sock.family == socket.AF_INET6:
+                try:
+                    v6only = sock.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY)
+                except OSError:
+                    v6only = "?"
+            return (f"{type(endpoint.transport).__name__} {sock.getsockname()} "
+                    f"family={sock.family} v6only={v6only}")
+
+        class Probe(UtpEndpoint):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.received, self.send_errors, self.sent = [], [], []
+
+            def _on_datagram(self, data, addr):
+                self.received.append((addr, len(data)))
+                return super()._on_datagram(data, addr)
+
+            def _raw_send(self, data, addr):
+                self.sent.append((len(data), addr))
+                if self.transport is not None and self._sock is None:
+                    try:
+                        self.transport.sendto(data, self._socket_address(addr))
+                    except OSError as error:
+                        self.send_errors.append((addr, repr(error)))
+                    return
+                return super()._raw_send(data, addr)
+
+        server = Probe(on_accept=on_accept)
+        client = Probe()
+        try:
+            port = await server.start(server_host, 0)
+            await client.start(client_host, 0)
+            try:
+                c_reader, c_writer = await client.connect((dial_host, port), timeout=5)
+            except TimeoutError:
+                raw = "no-transport"
+                if client.transport is not None and server.transport is not None:
+                    sockname = server.transport.get_extra_info("sockname")
+                    mark = len(server.received)
+                    client.transport.sendto(b"two-tuple", (sockname[0], sockname[1]))
+                    await asyncio.sleep(0.2)
+                    two = len(server.received) > mark
+                    mark = len(server.received)
+                    client.transport.sendto(b"four-tuple", (sockname[0], sockname[1], 0, 0))
+                    await asyncio.sleep(0.2)
+                    four = len(server.received) > mark
+                    raw = f"two_tuple={two} four_tuple={four}"
+                raise AssertionError(
+                    f"raw={raw} "
+                    f"uTP connect timed out: port={port} "
+                    f"server=[{sockinfo(server)}] client=[{sockinfo(client)}] "
+                    f"server_conns={list(server._conns)} client_conns={list(client._conns)} "
+                    f"server_got={server.received[:4]} client_got={client.received[:4]} "
+                    f"client_sent={client.sent[:6]} server_sent={server.sent[:6]} "
+                    f"server_send_errors={server.send_errors[:4]} "
+                    f"client_send_errors={client.send_errors[:4]} "
+                    f"loop_problems={problems[:4]}") from None
+            s_reader, s_writer = await asyncio.wait_for(accepted, 5)
+            return server, client, (c_reader, c_writer), (s_reader, s_writer)
+        except BaseException:
+            await client.close()
+            await server.close()
+            raise
+        finally:
+            loop.set_exception_handler(previous_handler)
+
+    async def test_asyncio_ipv6_datagram_probe(self):
+        """Plain asyncio datagrams on ::1: tells a uTP bug from a runner limitation."""
+        if not self._has_ipv6_loopback():
+            self.skipTest("IPv6 loopback unavailable")
+        loop = asyncio.get_running_loop()
+        received = loop.create_future()
+
+        class Receiver(asyncio.DatagramProtocol):
+            def datagram_received(self, data, addr):
+                if not received.done():
+                    received.set_result(data)
+
+        server_transport, _ = await loop.create_datagram_endpoint(
+            Receiver, local_addr=("::1", 0))
+        client_transport, _ = await loop.create_datagram_endpoint(
+            Receiver, local_addr=("::1", 0))
+        try:
+            client_transport.sendto(b"probe", server_transport.get_extra_info("sockname"))
+            self.assertEqual(await asyncio.wait_for(received, 3), b"probe")
+        finally:
+            client_transport.close()
+            server_transport.close()
+
+    @staticmethod
+    def _has_ipv6_loopback():
+        if not socket.has_ipv6:
+            return False
+        try:
+            probe = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            try:
+                probe.bind(("::1", 0))
+            finally:
+                probe.close()
+            return True
+        except OSError:
+            return False
+
+    async def test_ipv6_loopback_transfer(self):
+        if not self._has_ipv6_loopback():
+            self.skipTest("IPv6 loopback unavailable")
+        up, down = _payload(200_000, 5), _payload(150_000, 6)
+        server, client, c, s = await self._ipv6_pair("::1", "::1", "::1")
+        try:
+            got_down, got_up = await asyncio.gather(
+                _transfer(c[1], s[0], up), _transfer(s[1], c[0], down))
+            self.assertEqual(got_down, up)
+            self.assertEqual(got_up, down)
+            c[1].close()
+            self.assertEqual(await s[0].read(), b"")
+        finally:
+            await client.close()
+            await server.close()
+
+    async def test_ipv4_peer_on_a_dual_stack_socket(self):
+        if not self._has_ipv6_loopback():
+            self.skipTest("IPv6 loopback unavailable")
+        try:
+            server, client, c, s = await self._ipv6_pair("::", "127.0.0.1", "127.0.0.1")
+        except OSError:
+            self.skipTest("dual-stack sockets unavailable")
+        try:
+            data = _payload(100_000, 7)
+            got_c, got_s = await asyncio.gather(
+                _transfer(c[1], s[0], data), _transfer(s[1], c[0], data))
+            self.assertEqual(got_c, data)
+            self.assertEqual(got_s, data)
+            # The accepted peer keeps the plain IPv4 identity the rest of the app uses.
+            self.assertIn("127.0.0.1", {conn.remote[0] for conn in server._conns.values()})
+        finally:
+            await client.close()
+            await server.close()
+
     async def test_clean_transfer_both_directions_and_close(self):
         up, down = _payload(600_000, 1), _payload(300_000, 2)
         async with UtpPair() as p:
