@@ -14,6 +14,7 @@ from .metrics import Metrics
 from .dht import DhtDiscovery
 from .lsd import LsdDiscovery
 from .diagnostics import describe_error, install_reset_filter
+from .holepunch import HolepunchSession
 from .mse import CRYPTO_PLAINTEXT, CRYPTO_RC4, MseError, handshake_initiator
 from .observe import build_snapshot
 from .policy import ActiveTransfer, FlowNetPolicy, Observation, SchedulingContext
@@ -164,7 +165,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                    use_dht=False, dht_bootstrap=None, dht_cache=None, peer_retries=2, retry_delay=0.5,
                    endgame=True, endgame_delay=1.0, endgame_budget=2 * 1024 * 1024,
                    use_pex=True, use_lsd=False, lsd_options=None, port_mapping=False,
-                   encryption="off", transport="tcp",
+                   encryption="off", transport="tcp", holepunch=False,
                    use_webseeds=False, allow_local_webseeds=False, ipv6=True, bans=None):
     """Each task owns one connection. Endgame can share one piece assembly.
 
@@ -176,7 +177,9 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     Optional MSE/PE encryption (`encryption`: off|auto|prefer|require) and
     BEP 29 uTP transport (`transport`: tcp|auto|utp) are supported. `bans` is
     an optional PeerBans: banned peers are never dialed, and permanent bans
-    (protocol violations) are recorded there for later runs.
+    (protocol violations) are recorded there for later runs. `holepunch`
+    enables the opt-in ut_holepunch extension (requires uTP); peers can then
+    be asked to mediate a punch with `Peer.request_holepunch`.
     """
     peers = list(dict.fromkeys(peers))
     if bans is not None:
@@ -187,6 +190,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         raise ValueError("encryption must be off, auto, prefer, or require")
     if transport not in ("tcp", "auto", "utp"):
         raise ValueError("transport must be tcp, auto, or utp")
+    if holepunch and transport == "tcp":
+        raise ValueError("ut_holepunch requires transport auto or utp")
     if (not math.isfinite(timeout) or not math.isfinite(piece_timeout)
             or timeout <= 0 or piece_timeout <= 0 or not 1 <= pipeline <= 256):
         raise ValueError("timeouts must be positive; pipeline must be 1..256")
@@ -316,6 +321,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     choke_task = None
     mse_peers, plain_peers, utp_peers, immediate_retry = set(), set(), set(), set()
     utp_endpoint = None
+    holepunch_session = None
     webseed_tasks = []
     storage = server = tracker_task = None
     discovery = None
@@ -690,7 +696,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     raise ConnectionError("MSE handshake failed; retrying plaintext") from exc
                 raise
         peer = Peer(reader, writer, torrent, metrics, timeout, pex=make_pex(writer),
-                    upload_source=storage, on_upload_interest=choke_wake.set)
+                    upload_source=storage, on_upload_interest=choke_wake.set,
+                    holepunch=holepunch_session)
         name = ("utp" if transport == "utp" or address in utp_peers else "tcp") + ("+mse" if use_mse else "")
         open_transport(peer, name, address)
         sessions[address] = peer
@@ -1402,7 +1409,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         server_enc = "auto" if encryption in ("auto", "prefer") else encryption
         server = SeedServer(torrent, storage, metrics=metrics, peer_id=peer_id,
                             timeout=timeout, max_clients=max_connections, pex_factory=make_pex,
-                            encryption=server_enc, enable_utp=(transport != "tcp"), ipv6=ipv6)
+                            encryption=server_enc, enable_utp=(transport != "tcp"), ipv6=ipv6,
+                            holepunch=holepunch)
         port = await server.start(listen_host, listen_port)
         local_port = port
         if transport in ("auto", "utp"):
@@ -1410,6 +1418,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             wildcard = listen_host in ("", "::", None)
             await utp_endpoint.start(
                 ("::" if ipv6 else "0.0.0.0") if wildcard else listen_host, 0)
+            if holepunch:
+                holepunch_session = HolepunchSession(utp_endpoint)
         if port_mapping and not loopback_host(listen_host):
             def mapped(mapping):
                 nonlocal port
@@ -1759,6 +1769,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         if mapper is not None:
             await mapper.close()
         await asyncio.gather(*(peer.close() for peer in sessions.values()))
+        if holepunch_session is not None:
+            await holepunch_session.close()
         if utp_endpoint is not None:
             await utp_endpoint.close()
         if storage is not None:

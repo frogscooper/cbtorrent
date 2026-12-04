@@ -12,6 +12,7 @@ from .diagnostics import describe_error
 from .metrics import Metrics
 from .mse import accept_stream
 from .filepaths import open_payload, reject_symlinks
+from .holepunch import EXTENSION_ID as HOLEPUNCH_ID, HolepunchSession
 from .utp import UtpEndpoint
 from .wire import BLOCK_SIZE, PROTOCOL, Peer, message, start_fast_server
 from .extensions import RESERVED, handshake as extension_handshake
@@ -153,7 +154,8 @@ class FileSource:
 class SeedServer:
     def __init__(self, torrent, source, *, metrics=None, peer_id=None, max_clients=32,
                  timeout=30.0, rate=0, latency=0.0, pex_factory=None, delay=0.0,
-                 encryption="off", enable_utp=False, enable_tcp=True, ipv6=True):
+                 encryption="off", enable_utp=False, enable_tcp=True, ipv6=True,
+                 holepunch=False):
         """rate and latency serialize each block (a slow peer). delay is a pipelined
         network delay standing in for round-trip time: a reply is sent no earlier
         than delay after its request arrived, while rate still limits the link."""
@@ -165,6 +167,8 @@ class SeedServer:
             raise ValueError("encryption must be off, auto, or require")
         if not enable_tcp and not enable_utp:
             raise ValueError("at least one of enable_tcp or enable_utp must be True")
+        if holepunch and not enable_utp:
+            raise ValueError("ut_holepunch requires uTP")
         self.torrent, self.source = torrent, source
         self.metrics = metrics or Metrics()
         self.peer_id = peer_id or b"-CB0002-" + os.urandom(12)
@@ -174,6 +178,8 @@ class SeedServer:
         self.enable_utp = enable_utp
         self.enable_tcp = enable_tcp
         self.ipv6 = ipv6
+        self.enable_holepunch = holepunch
+        self.holepunch = None
         self.pex_factory = pex_factory if not torrent.private else None
         self.server = None
         self.server6 = None  # the IPv6 half of a wildcard (dual-stack) listener
@@ -212,6 +218,8 @@ class SeedServer:
                 raise
             if not self.enable_tcp:
                 actual_port = utp_port
+            if self.enable_holepunch:
+                self.holepunch = HolepunchSession(self.utp)
         return actual_port
 
     def _accept(self, reader, writer):
@@ -239,7 +247,8 @@ class SeedServer:
                 self.metrics.wire_sent_bytes += m_sent
                 self.metrics.wire_received_bytes += m_recv
             peer = Peer(reader, writer, self.torrent, self.metrics, self.timeout,
-                        pex=self.pex_factory(writer) if self.pex_factory else None)
+                        pex=self.pex_factory(writer) if self.pex_factory else None,
+                        holepunch=self.holepunch)
             reply = await peer.read(68)
             if reply[:20] != PROTOCOL or reply[28:48] != self.torrent.info_hash or reply[48:] == self.peer_id:
                 raise ValueError("invalid incoming handshake")
@@ -248,7 +257,9 @@ class SeedServer:
             peer.handshaken = True
             self.metrics.incoming_peers += 1
             if reply[25] & 0x10:
-                await peer.send(extension_handshake(peer.extensions.info, pex=peer.pex is not None))
+                await peer.send(extension_handshake(
+                    peer.extensions.info, pex=peer.pex is not None,
+                    holepunch=HOLEPUNCH_ID if peer.holepunch is not None else None))
             if peer.fast_ext and len(self.source.verified) == len(self.torrent.hashes):
                 await peer.send(message(14))  # BEP 6 HAVE_ALL
             elif peer.fast_ext and not self.source.verified:
@@ -394,6 +405,9 @@ class SeedServer:
                 server.close()
                 await server.wait_closed()
                 setattr(self, name, None)
+        if self.holepunch is not None:
+            await self.holepunch.close()
+            self.holepunch = None
         if self.utp is not None:
             await self.utp.close()
             self.utp = None

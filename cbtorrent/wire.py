@@ -14,6 +14,7 @@ from time import perf_counter
 from . import native
 from .metrics import Metrics
 from .extensions import MAX_EXTENDED, RESERVED, MetadataServer, handshake as extension_handshake
+from .holepunch import EXTENSION_ID as HOLEPUNCH_ID, negotiate as negotiate_holepunch, normalize_addr
 
 PROTOCOL = b"\x13BitTorrent protocol"
 BLOCK_SIZE = 16 * 1024
@@ -462,7 +463,7 @@ def message(kind: int, payload: bytes = b"") -> bytes:
 
 class Peer:
     def __init__(self, reader, writer, torrent, metrics: Metrics, timeout: float, *,
-                 pex=None, upload_source=None, on_upload_interest=None):
+                 pex=None, upload_source=None, on_upload_interest=None, holepunch=None):
         self.reader, self.writer = reader, writer
         self.torrent, self.metrics, self.timeout = torrent, metrics, timeout
         self.available_mask = 0
@@ -470,6 +471,8 @@ class Peer:
         self.suggested = set()
         self.fast_ext = False
         self.remote_reqq = None
+        self.holepunch = holepunch  # Optional HolepunchSession for this endpoint.
+        self.holepunch_id = None  # The peer's incoming ut_holepunch id.
         self.choked = True
         self.peer_interested = False
         self.am_choking = True
@@ -717,9 +720,20 @@ class Peer:
             raise ValueError("self connection")
         self.fast_ext = bool(reply[27] & 0x04)
         if reply[25] & 0x10:
-            await self.send(extension_handshake(self.extensions.info, pex=self.pex is not None))
+            await self.send(extension_handshake(
+                self.extensions.info, pex=self.pex is not None,
+                holepunch=HOLEPUNCH_ID if self.holepunch is not None else None))
         await self.send(message(2))
         self.handshake_done = True
+
+    async def request_holepunch(self, address, *, timeout=None):
+        """Ask this peer to mediate a UDP punch for `address`.
+
+        Returns the address the mediator observes for us, or None on timeout.
+        """
+        if self.holepunch is None or self.holepunch_id is None:
+            raise ValueError("peer does not support ut_holepunch")
+        return await self.holepunch.holepunch(address, self, self.holepunch_id, timeout=timeout)
 
     async def receive(self):
         nc = self._nc
@@ -772,11 +786,22 @@ class Peer:
             data = await self.read(size)
         kind, payload = data[0], data[1:]
         if kind == 20:
+            identifier = payload[0] if payload else None
+            if (self.holepunch is not None and self.holepunch_id is not None
+                    and identifier == self.holepunch_id):
+                remote = self.writer.get_extra_info("peername")
+                if remote is not None:
+                    await self.holepunch.on_message(
+                        self, payload[1:], normalize_addr(remote), self.holepunch_id)
+                return kind, payload
             response = self.extensions.receive(payload)
             if self.extensions.remote_reqq is not None:
                 self.remote_reqq = self.extensions.remote_reqq
             if response is not None:
                 await self.send(response)
+            if identifier == 0:
+                self.holepunch_id = (negotiate_holepunch(payload[1:])
+                                     if self.holepunch is not None else None)
             if self.pex is not None:
                 if payload[0] == 0:
                     self.pex.negotiate(payload[1:], self.extensions.remote_id)
@@ -1628,6 +1653,8 @@ class Peer:
 
     async def close(self):
         callback, self.on_close = self.on_close, None
+        if self.holepunch is not None:
+            self.holepunch.peer_closed(self)
         if callback is not None:
             callback(self)
         self.writer.close()
