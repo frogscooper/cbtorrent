@@ -6,6 +6,7 @@ deterministic up to event-loop timing.
 """
 import asyncio
 import random
+import socket
 import unittest
 from unittest import mock
 
@@ -276,7 +277,6 @@ class UtpStreamTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def _has_ipv6_loopback():
-        import socket
         if not socket.has_ipv6:
             return False
         try:
