@@ -301,6 +301,7 @@ def main(argv=None):
             policy = FlowNetPolicy(priors=priors)
             def progress(done, total):
                 print(f"{done}/{total} verified bytes", file=sys.stderr)
+            from .bans import PeerBans, default_ban_path
             runner = download_magnet if isinstance(torrent, Magnet) else download
             extra = {"metadata_timeout": args.metadata_timeout} if isinstance(torrent, Magnet) else {}
             if isinstance(torrent, Magnet) and not args.no_metadata_cache:
@@ -320,6 +321,7 @@ def main(argv=None):
                 use_webseeds=not args.no_webseeds,
                 encryption=args.encryption, transport=args.transport,
                 listen_host=args.listen_host, listen_port=args.port, ipv6=not args.no_ipv6,
+                bans=PeerBans(default_ban_path()),
                 progress=progress if args.progress else None, **extra))
         elif args.command == "seed":
             asyncio.run(seed_file(args))

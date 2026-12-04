@@ -1211,3 +1211,26 @@ then `tests/test_v2.py`.
 
 **Try yourself:** Take a hybrid `.torrent`, delete one of its `.pad` entries
 from `files`, and watch loading fail on the piece-alignment check.
+
+## [#53 - Persist permanent peer bans across runs](https://github.com/frogscooper/cbtorrent/pull/53)
+
+**What changed:** A peer banned for corrupt pieces or a protocol violation is
+remembered for 7 days instead of being dialed again after a restart.
+
+**How it works:** `cbtorrent/bans.py` keeps `(host, port) -> expiry` in
+`~/.cbtorrent/bans.json`, capped at 1000 entries and written atomically. It
+only reads the file when it is a regular single-link file that is not a
+symlink, and ignores corrupt JSON. `download()` takes an optional `bans`:
+initial and discovered peers are filtered, and the `retire` path records a ban
+only for permanent failures (`ValueError`), never for timeouts. The CLI and GUI
+each pass the shared file.
+
+**Tradeoff:** A bug that wrongly raises `ValueError` could ban a good peer for a
+week, so the list is bounded and expires; explicit peers are filtered too.
+
+**Read first:** `PeerBans` in `cbtorrent/bans.py`, then `retire` and `add_peer`
+in `cbtorrent/client.py`, and `tests/test_bans.py`.
+
+**Try yourself:** Run a download from a corrupt local seeder, then repeat it
+with `CBTORRENT_NATIVE=require`; the second run should skip that peer and show
+zero hash failures.

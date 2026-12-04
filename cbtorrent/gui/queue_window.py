@@ -17,6 +17,7 @@ import traceback
 from dataclasses import replace
 from pathlib import Path
 
+from ..bans import PeerBans, default_ban_path
 from ..magnet import Magnet, load_source
 from ..metainfo import Torrent
 from ..observe import format_bytes, format_eta, format_percent, format_rate
@@ -663,6 +664,7 @@ def create_window(torrent: Path | str | None = None, output: Path | None = None,
                 policy = policy()
             peers_to_try = list(dict.fromkeys(cli_peers + extra_peer_addresses(current)))
             controller.start(meta, peers_to_try, output_path, item_id=item.id, policy=policy,
+                             bans=PeerBans(default_ban_path()),
                              metadata_timeout=current.metadata_timeout,
                              metadata_cache=metadata_cache, **options)
         except (OSError, ValueError, RuntimeError) as error:
