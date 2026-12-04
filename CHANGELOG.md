@@ -8,6 +8,15 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 
 ### Added
 
+- V2-only torrents (BEP 52) from a metainfo file: files map into the piece
+  address space with alignment gaps kept as non-written padding, piece hashes
+  come from `piece layers` (or the Merkle root for files within one piece), and
+  SHA-256 Merkle verification replaces SHA-1 for those pieces. The v2 info hash
+  is truncated to 20 bytes for the wire and trackers, storage and seeding skip
+  padding files, and the native store stays off for v2-only torrents until it
+  can verify Merkle roots. V2 magnets still need the hash request extension.
+
+
 - PCP (RFC 6887) port mapping: tried before NAT-PMP on port 5351, with the
   same lease refresh and delete-on-close as the other methods. Reports name
   `pcp` as the method. IPv6 pinholes are still not supported.

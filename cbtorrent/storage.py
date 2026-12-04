@@ -65,7 +65,7 @@ class Storage:
             if not stat.S_ISREG(saved.st_mode) or saved.st_nlink != 1:
                 raise ValueError("partial payload must be a regular file with no hard links")
         self.stream = self.part.open("r+b" if resume and self.part.exists() else "x+b", buffering=0)
-        if native.active():
+        if native.active() and not self.torrent.v2_only:
             # Size first, then hash: bytes past the old end read as zeros and fail
             # verification unless the torrent's piece really is all zeros.
             self.stream.truncate(self.torrent.length)
@@ -74,10 +74,10 @@ class Storage:
             self._open_native([self.part.name], [self.torrent.length], self.part.parent, resume)
             return
         if resume:
-            for index, expected in enumerate(self.torrent.hashes):
+            for index, _expected in enumerate(self.torrent.hashes):
                 self.stream.seek(index * self.torrent.piece_length)
                 data = self.stream.read(self.torrent.piece_size(index))
-                if len(data) == self.torrent.piece_size(index) and sha1(data).digest() == expected:
+                if self.torrent.matches_piece(index, data):
                     self.verified.add(index)
         self.stream.truncate(self.torrent.length)
 
@@ -92,6 +92,8 @@ class Storage:
 
         created_dirs = set()
         for file in self.torrent.files:
+            if file.padding:
+                continue  # alignment gaps are never written
             parent = self.part
             for part_name in file.path[:-1]:
                 parent = parent / part_name
@@ -118,16 +120,16 @@ class Storage:
                     if file.length:
                         fh.truncate(file.length)
 
-        if native.active():
+        if native.active() and not self.torrent.v2_only:
             self._open_native(["/".join(f.path) for f in self.torrent.files],
                               [f.length for f in self.torrent.files], self.part, resume)
             return
         if resume:
             with self._io_lock:
-                for index, expected in enumerate(self.torrent.hashes):
+                for index, _expected in enumerate(self.torrent.hashes):
                     size = self.torrent.piece_size(index)
                     data = self._read_at_locked(index * self.torrent.piece_length, size)
-                    if len(data) == size and sha1(data).digest() == expected:
+                    if self.torrent.matches_piece(index, data):
                         self.verified.add(index)
 
     def _open_native(self, rels, lengths, root, resume):
@@ -156,7 +158,7 @@ class Storage:
             if not self.native_store.verify(index, data):
                 raise ValueError("cannot commit an unverified piece")
             return
-        if len(data) != self.torrent.piece_size(index) or sha1(data).digest() != self.torrent.hashes[index]:
+        if not self.torrent.matches_piece(index, data):
             raise ValueError("cannot commit an unverified piece")
 
     def _write_verified(self, index, data):
@@ -181,6 +183,8 @@ class Storage:
             finally:
                 old_fh.close()
         file = self.torrent.files[file_idx]
+        if file.padding:
+            raise OSError("padding has no file descriptor")
         target = self.part.joinpath(*file.path)
         reject_symlinks(target)
         fh = target.open("r+b", buffering=0)
@@ -209,15 +213,16 @@ class Storage:
             file = self.torrent.files[index]
             take = min(total - pos, file.offset + file.length - start)
             if take:
-                fh = self._get_fd_locked(index)
-                fh.seek(start - file.offset)
-                sub = view[pos:pos + take]
-                while sub:
-                    written = fh.write(sub)
-                    if not written:
-                        raise OSError("short disk write")
-                    sub = sub[written:]
-                self._dirty_files.add(index)
+                if not file.padding:
+                    fh = self._get_fd_locked(index)
+                    fh.seek(start - file.offset)
+                    sub = view[pos:pos + take]
+                    while sub:
+                        written = fh.write(sub)
+                        if not written:
+                            raise OSError("short disk write")
+                        sub = sub[written:]
+                    self._dirty_files.add(index)
                 pos += take
                 start += take
             index += 1
@@ -238,12 +243,15 @@ class Storage:
             file = self.torrent.files[index]
             take = min(length - len(out), file.offset + file.length - start)
             if take:
-                fh = self._get_fd_locked(index)
-                fh.seek(start - file.offset)
-                chunk = fh.read(take)
-                if len(chunk) != take:
-                    raise OSError("short disk read")
-                out.extend(chunk)
+                if file.padding:
+                    out.extend(bytes(take))  # alignment gap reads back as zeros
+                else:
+                    fh = self._get_fd_locked(index)
+                    fh.seek(start - file.offset)
+                    chunk = fh.read(take)
+                    if len(chunk) != take:
+                        raise OSError("short disk read")
+                    out.extend(chunk)
                 start += take
             index += 1
         return bytes(out)

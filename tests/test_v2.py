@@ -86,7 +86,7 @@ class HybridTorrentTests(unittest.TestCase):
         torrent = Torrent.from_bytes(self._hybrid(root, tree=tree[b"tree"]))
         self.assertTrue(torrent.hybrid)
 
-    def test_v2_only_torrent_is_rejected_clearly(self):
+    def test_v2_only_magnet_metadata_needs_piece_layers(self):
         root, _ = self._single()
         info = root[b"info"]
         info[b"meta version"] = 2
@@ -94,7 +94,7 @@ class HybridTorrentTests(unittest.TestCase):
                                                    b"pieces root": b"\x11" * 32}}}
         del info[b"pieces"]
         del info[b"length"]
-        with self.assertRaisesRegex(ValueError, "v2-only"):
+        with self.assertRaisesRegex(ValueError, "piece layers missing"):
             Torrent.from_bytes(encode(root))
 
     def test_mismatched_file_tree_is_rejected(self):
@@ -153,3 +153,151 @@ class HybridTorrentTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _v2_file(payload, piece_length, block=16 * 1024):
+    """(Merkle root, piece layer hashes) for one file, per BEP 52."""
+    leaves = [sha256(payload[i:i + block]).digest() for i in range(0, len(payload), block)]
+    size = 1
+    while size < len(leaves):
+        size *= 2
+    leaves += [bytes(32)] * (size - len(leaves))
+    levels = [leaves]
+    while len(levels[-1]) > 1:
+        cur = levels[-1]
+        levels.append([sha256(cur[i] + cur[i + 1]).digest() for i in range(0, len(cur), 2)])
+    root = levels[-1][0]
+    if len(payload) <= piece_length:
+        return root, []
+    depth = (piece_length // block).bit_length() - 1
+    return root, levels[depth][:-(-len(payload) // piece_length)]
+
+
+def v2_torrent(name, files, piece_length=16 * 1024):
+    """Bencode a v2-only metainfo: files is [(path components, payload)]."""
+    tree, layers = {name: {}}, {}
+    for parts, payload in files:
+        root, layer = _v2_file(payload, piece_length)
+        if layer:
+            layers[root] = b"".join(layer)
+        node = tree[name]
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+        if parts:
+            node[parts[-1]] = {b"": {b"length": len(payload), b"pieces root": root}}
+        else:  # single-file torrent: the one entry is the torrent name itself
+            node[b""] = {b"length": len(payload), b"pieces root": root}
+    info = {b"name": name, b"piece length": piece_length, b"meta version": 2,
+            b"file tree": tree}
+    root = {b"info": info}
+    if layers:
+        root[b"piece layers"] = layers
+    return encode(root)
+
+
+class V2OnlyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def _payload(self, size, seed=1):
+        return bytes((i * 131 + seed * 17) % 256 for i in range(size))
+
+    def test_single_file_v2_only_loads_and_verifies(self):
+        payload = self._payload(100_000)
+        torrent = Torrent.from_bytes(v2_torrent(b"data.bin", [((), payload)]))
+        self.assertTrue(torrent.v2_only)
+        self.assertFalse(torrent.hybrid)
+        self.assertEqual(torrent.meta_version, 2)
+        self.assertEqual(torrent.length, len(payload))
+        self.assertEqual(torrent.info_hash, torrent.v2_info_hash[:20])
+        self.assertEqual(len(torrent.hashes), -(-len(payload) // torrent.piece_length))
+        self.assertTrue(all(len(h) == 32 for h in torrent.hashes))
+        for index in range(len(torrent.hashes)):
+            start = index * torrent.piece_length
+            piece = payload[start:start + torrent.piece_size(index)]
+            self.assertTrue(torrent.matches_piece(index, piece))
+            self.assertFalse(torrent.matches_piece(index, bytes([piece[0] ^ 1]) + piece[1:]))
+
+    def test_single_file_storage_roundtrip(self):
+        from cbtorrent.storage import Storage
+        payload = self._payload(37_000, seed=2)
+        torrent = Torrent.from_bytes(v2_torrent(b"data.bin", [((), payload)]))
+        out = self.root / "out.bin"
+        store = Storage(torrent, out)
+        try:
+            for index in range(len(torrent.hashes)):
+                start = index * torrent.piece_length
+                store.write(index, payload[start:start + torrent.piece_size(index)])
+            store.publish()
+        finally:
+            store.close()
+        self.assertEqual(out.read_bytes(), payload)
+        from cbtorrent.verify import verify_payload
+        self.assertTrue(verify_payload(torrent, out, engine="python")["complete"])
+
+    def test_multi_file_layout_skips_padding(self):
+        a, b = self._payload(20_000, 3), self._payload(17_000, 4)
+        torrent = Torrent.from_bytes(v2_torrent(
+            b"tree", [((b"a.bin",), a), ((b"b.bin",), b)]))
+        self.assertTrue(torrent.multi_file)
+        self.assertEqual([f.path for f in torrent.files if not f.padding],
+                         [("a.bin",), ("b.bin",)])
+        self.assertEqual([f.path for f in torrent.files if f.padding],
+                         [(".pad", "1"), (".pad", "3")])
+        self.assertEqual([torrent.piece_size(i) for i in range(4)],
+                         [16384, 3616, 16384, 616])
+        for index in range(4):
+            start = index * torrent.piece_length
+            if index < 2:
+                piece = a[start:start + torrent.piece_size(index)]
+            else:
+                piece = b[start - 32768:start - 32768 + torrent.piece_size(index)]
+            self.assertTrue(torrent.matches_piece(index, piece), index)
+
+    def test_multi_file_storage_roundtrip(self):
+        from cbtorrent.storage import Storage
+        a, b = self._payload(20_000, 5), self._payload(17_000, 6)
+        torrent = Torrent.from_bytes(v2_torrent(
+            b"tree", [((b"a.bin",), a), ((b"b.bin",), b)]))
+        out = self.root / "out"
+        store = Storage(torrent, out)
+        try:
+            for index in range(len(torrent.hashes)):
+                start = index * torrent.piece_length
+                source = a if index < 2 else b
+                offset = start if index < 2 else start - 32768
+                store.write(index, source[offset:offset + torrent.piece_size(index)])
+            store.publish()
+        finally:
+            store.close()
+        self.assertEqual((out / "a.bin").read_bytes(), a)
+        self.assertEqual((out / "b.bin").read_bytes(), b)
+        self.assertFalse((out / ".pad").exists())
+
+
+class V2OnlyDownloadTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    async def test_v2_only_download_from_a_local_seeder(self):
+        from cbtorrent.client import download
+        from cbtorrent.seeder import FileSource, SeedServer
+        payload = bytes((i * 131 + 9) % 256 for i in range(50_000))
+        torrent = Torrent.from_bytes(v2_torrent(b"data.bin", [((), payload)]))
+        src = self.root / "seed.bin"
+        src.write_bytes(payload)
+        source = FileSource(torrent, src)
+        self.addCleanup(source.close)
+        seeder = SeedServer(torrent, source)
+        port = await seeder.start("127.0.0.1", 0)
+        self.addAsyncCleanup(seeder.close)
+        out = self.root / "out.bin"
+        report = await download(torrent, [("127.0.0.1", port)], out, use_trackers=False,
+                                use_dht=False, use_pex=False, concurrency=2, max_connections=2)
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["hash_failures"], 0)
+        self.assertEqual(out.read_bytes(), payload)

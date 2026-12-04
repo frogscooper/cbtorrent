@@ -115,7 +115,7 @@ def _check_piece_layers(root, files, piece_length):
     """Validate BEP 52 piece layers against the file tree when the torrent has them."""
     layers = root.get(b"piece layers")
     if layers is None:
-        return
+        return {}
     if not isinstance(layers, dict) or len(layers) > MAX_FILES:
         raise ValueError("invalid piece layers")
     roots = {}
@@ -132,6 +132,74 @@ def _check_piece_layers(root, files, piece_length):
             raise ValueError("piece layers hash count does not match file length")
     if len(layers) != len(roots):
         raise ValueError("piece layers missing for a file")
+    return layers
+
+
+def _merkle_root(leaves):
+    while len(leaves) > 1:
+        leaves = [sha256(leaves[i] + leaves[i + 1]).digest() for i in range(0, len(leaves), 2)]
+    return leaves[0]
+
+
+def _file_root(data, block=V2_BLOCK):
+    """BEP 52 Merkle root of a file: 16 KiB leaves, zero hashes to a power of two."""
+    leaves = [sha256(data[i:i + block]).digest() for i in range(0, len(data), block)]
+    if not leaves:
+        return bytes(32)
+    size = 1
+    while size < len(leaves):
+        size *= 2
+    leaves.extend([bytes(32)] * (size - len(leaves)))
+    return _merkle_root(leaves)
+
+
+def _piece_root(data, piece_length, block=V2_BLOCK):
+    """Merkle root of one piece: leaves past the data are zero hashes."""
+    leaves = []
+    for i in range(piece_length // block):
+        chunk = data[i * block:(i + 1) * block]
+        leaves.append(sha256(chunk).digest() if chunk else bytes(32))
+    return _merkle_root(leaves)
+
+
+def _v2_layout(name, files, piece_length, layers):
+    """Virtual v1-style layout and piece hashes for a v2-only torrent.
+
+    Every file starts on a piece boundary; the gap after a short last piece
+    becomes a padding entry that storage never writes to.
+    """
+    real = [(path, length, pieces_root) for path, length, pieces_root, pad in files if not pad]
+    single = len(real) == 1 and real[0][0] == (name,)
+    # A tree rooted in the torrent name repeats it; paths are relative to it,
+    # like v1's `files` paths (the output directory already carries the name).
+    if not single and real and all(len(path) > 1 and path[0] == name for path, _, _ in real):
+        real = [(path[1:], length, root) for path, length, root in real]
+    layout, hashes, pieces = [], [], []
+    offset = 0
+    for path, length, pieces_root in real:
+        if length == 0:
+            layout.append(TorrentFile(path, 0, offset))
+            continue
+        npieces = -(-length // piece_length)
+        if length > piece_length:
+            layer = layers.get(pieces_root)
+            if layer is None:
+                raise ValueError("piece layers missing for a v2 file")
+            hashes.extend(layer[i:i + 32] for i in range(0, len(layer), 32))
+        else:
+            hashes.append(pieces_root)
+        file_index = len(layout)
+        layout.append(TorrentFile(path, length, offset))
+        for i in range(npieces):
+            pieces.append((file_index, i * piece_length))
+        padded = npieces * piece_length
+        if padded > length:
+            layout.append(TorrentFile((".pad", str(len(layout))), padded - length,
+                                      offset + length, padding=True))
+        offset += padded
+    if single:
+        return (), hashes, real[0][1], ()
+    return tuple(layout), hashes, sum(length for _, length, _ in real), tuple(pieces)
 
 
 @dataclass(frozen=True)
@@ -150,6 +218,10 @@ class Torrent:
     meta_version: int = 1
     # Full SHA-256 info hash for v2/hybrid torrents; the v1 SHA-1 stays in info_hash.
     v2_info_hash: bytes = b""
+    # V2-only: piece hashes are 32-byte Merkle roots and files are piece-aligned.
+    v2_only: bool = False
+    # (file index, offset in file) for each piece of a v2-only multi-file torrent.
+    v2_pieces: tuple = ()
 
     @property
     def multi_file(self):
@@ -157,7 +229,7 @@ class Torrent:
 
     @property
     def hybrid(self):
-        return self.meta_version == 2
+        return self.meta_version == 2 and not self.v2_only
 
     @classmethod
     def from_bytes(cls, data: bytes):
@@ -175,39 +247,51 @@ class Torrent:
             raise ValueError("file tree requires meta version 2")
         if not v2 and b"piece layers" in root:
             raise ValueError("piece layers require meta version 2")
-        if v2 and b"pieces" not in info:
-            raise ValueError("v2-only torrents are not supported yet; use a hybrid torrent")
-        if (b"files" in info) == (b"length" in info):
-            raise ValueError("torrent requires exactly one of length or files")
-        length, piece_length = info.get(b"length"), info.get(b"piece length")
-        hashes, name = info.get(b"pieces"), info.get(b"name")
-        files = ()
-        if b"files" in info:
-            files, length = manifest(info[b"files"])
-        if type(length) is not int or not 0 <= length <= MAX_LENGTH:
-            raise ValueError("invalid file length")
+        name, piece_length = info.get(b"name"), info.get(b"piece length")
         if type(piece_length) is not int or not 1 <= piece_length <= 16 * 1024 * 1024:
             raise ValueError("piece length must be between 1 byte and 16 MiB")
-        count = (length + piece_length - 1) // piece_length
-        if not isinstance(hashes, bytes) or len(hashes) != count * 20:
-            raise ValueError("piece hash count does not match file length")
         safe_name = component(name)
         v2_hash = b""
+        v2_files, v2_total, layers = (), 0, {}
         if v2:
             if piece_length < V2_BLOCK or piece_length & (piece_length - 1):
                 raise ValueError("v2 piece length must be a power of two of at least 16 KiB")
             v2_files, v2_total = _v2_manifest(info[b"file tree"])
-            _check_piece_layers(root, v2_files, piece_length)
-            real = ([(f.path, f.length) for f in files if not f.padding] if files
-                    else [((safe_name,), length)])
-            v2_real = [(path, size) for path, size, _r, pad in v2_files if not pad]
-            padding = sum(f.length for f in files if f.padding)
-            rooted = [((safe_name,) + path, size) for path, size in real]
-            if (v2_real not in (real, rooted)
-                    or v2_total + padding != length
-                    or any(f.offset % piece_length for f in files if not f.padding and f.length)):
-                raise ValueError("v1 and v2 file trees describe different content")
+            layers = _check_piece_layers(root, v2_files, piece_length)
             v2_hash = sha256(encode(info)).digest()
+
+        v2_only = v2 and b"pieces" not in info
+        v2_pieces = ()
+        if v2_only:
+            if b"files" in info or b"length" in info:
+                raise ValueError("v2-only torrent must not carry v1 file fields")
+            files, v1_hashes, length, v2_pieces = _v2_layout(
+                safe_name, v2_files, piece_length, layers)
+            hashes = b"".join(v1_hashes)
+            info_hash = v2_hash[:20]  # the peer/tracker identifier is truncated
+        else:
+            if (b"files" in info) == (b"length" in info):
+                raise ValueError("torrent requires exactly one of length or files")
+            length, hashes = info.get(b"length"), info.get(b"pieces")
+            files = ()
+            if b"files" in info:
+                files, length = manifest(info[b"files"])
+            if type(length) is not int or not 0 <= length <= MAX_LENGTH:
+                raise ValueError("invalid file length")
+            count = (length + piece_length - 1) // piece_length
+            if not isinstance(hashes, bytes) or len(hashes) != count * 20:
+                raise ValueError("piece hash count does not match file length")
+            info_hash = sha1(encode(info)).digest()
+            if v2:
+                real = ([(f.path, f.length) for f in files if not f.padding] if files
+                        else [((safe_name,), length)])
+                v2_real = [(path, size) for path, size, _r, pad in v2_files if not pad]
+                padding = sum(f.length for f in files if f.padding)
+                rooted = [((safe_name,) + path, size) for path, size in real]
+                if (v2_real not in (real, rooted)
+                        or v2_total + padding != length
+                        or any(f.offset % piece_length for f in files if not f.padding and f.length)):
+                    raise ValueError("v1 and v2 file trees describe different content")
         private = info.get(b"private", 0)
         if type(private) is not int or private not in (0, 1):
             raise ValueError("private flag must be 0 or 1")
@@ -253,12 +337,14 @@ class Torrent:
                     webseeds.append(url)
                     if len(webseeds) >= 8:
                         break
+        hash_size = 32 if v2_only else 20
         return cls(safe_name, length, piece_length,
-                   tuple(hashes[i:i + 20] for i in range(0, len(hashes), 20)),
-                   sha1(encode(info)).digest(), tuple(dict.fromkeys(trackers)),
+                   tuple(hashes[i:i + hash_size] for i in range(0, len(hashes), hash_size)),
+                   info_hash, tuple(dict.fromkeys(trackers)),
                    private=bool(private), nodes=tuple(dict.fromkeys(contacts)), files=files,
                    info_bytes=encode(info), webseeds=tuple(webseeds),
-                   meta_version=meta_version, v2_info_hash=v2_hash)
+                   meta_version=meta_version, v2_info_hash=v2_hash,
+                   v2_only=v2_only, v2_pieces=v2_pieces)
 
     @classmethod
     def load(cls, path: Path):
@@ -268,7 +354,25 @@ class Torrent:
     def piece_size(self, index: int) -> int:
         if not 0 <= index < len(self.hashes):
             raise ValueError("invalid piece index")
+        if self.v2_pieces:
+            file_index, offset = self.v2_pieces[index]
+            return min(self.piece_length, self.files[file_index].length - offset)
         return min(self.piece_length, self.length - index * self.piece_length)
+
+    def matches_piece(self, index: int, data: bytes) -> bool:
+        """True when data hashes to this piece (v1 SHA-1, or a v2 Merkle root)."""
+        if len(data) != self.piece_size(index):
+            return False
+        if not self.v2_only:
+            return sha1(data).digest() == self.hashes[index]
+        if self.v2_pieces:
+            file_index, offset = self.v2_pieces[index]
+            file_length = self.files[file_index].length
+        else:
+            file_length = self.length
+        if file_length <= self.piece_length:
+            return _file_root(data) == self.hashes[index]
+        return _piece_root(data, self.piece_length) == self.hashes[index]
 
 
 AUTO_MIN_PIECE = 256 * 1024

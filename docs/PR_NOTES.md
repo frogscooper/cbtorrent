@@ -1277,3 +1277,26 @@ then the two new tests at the top of `UtpStreamTests` in `tests/test_utp.py`.
 
 **Try yourself:** Run the IPv6 test with `--no-ipv6` in a small download and
 compare the uTP socket's `sockname` (`0.0.0.0` vs `::`).
+
+## [#57 - Download v2-only torrents from metainfo files](https://github.com/frogscooper/cbtorrent/pull/57)
+
+**What changed:** A BEP 52 torrent with no v1 `pieces` now downloads when
+opened from a `.torrent` file, not just hybrid torrents over their v1 pieces.
+
+**How it works:** The v2 file tree maps into a piece address space where each
+file starts on a piece boundary. A short last piece leaves a gap, represented
+as a padding `TorrentFile` that storage skips on write and reads back as zeros.
+Piece hashes come from `piece layers`, or from the file's Merkle root when the
+file fits in one piece. `Torrent.matches_piece` checks SHA-256 Merkle roots for
+v2-only torrents and SHA-1 elsewhere. The 20-byte wire identity is the
+truncated v2 info hash.
+
+**Tradeoff:** The native store stays off for v2-only torrents until its Zig
+verification can hash Merkle roots, and v2 magnets need the hash request
+extension because `piece layers` is outside the info dictionary.
+
+**Read first:** `_v2_layout` and `matches_piece` in `cbtorrent/metainfo.py`,
+then `v2_torrent` in `tests/test_v2.py`.
+
+**Try yourself:** Change one byte of a piece in `test_single_file_v2_only_loads_and_verifies`
+and watch `matches_piece` reject it.

@@ -9,7 +9,6 @@ or absent file, *bad* when its bytes are present but the SHA-1 differs.
 """
 from bisect import bisect_right
 from collections import OrderedDict
-from hashlib import sha1
 import os
 from pathlib import Path
 import stat
@@ -48,14 +47,17 @@ class _Layout:
             if not path.is_dir():
                 raise ValueError(f"multi-file payload must be a directory: {path}")
             self.root = Path(os.path.abspath(path))
-            self.paths = [self.root.joinpath(*f.path) for f in torrent.files]
+            self.paths = [None if f.padding else self.root.joinpath(*f.path) for f in torrent.files]
             self.names = ["/".join(f.path) for f in torrent.files]
         else:
             self.root = Path(os.path.abspath(path)).parent
             self.paths = [Path(os.path.abspath(path))]
             self.names = [torrent.name]
         self.sizes = []  # actual size on disk, or None when the file is absent
-        for target in self.paths:
+        for target, file in zip(self.paths, self.files):
+            if target is None:  # padding is a hole, always accounted for
+                self.sizes.append(file.length)
+                continue
             reject_symlinks(target)
             try:
                 info = target.lstat()
@@ -121,6 +123,11 @@ class _PythonReader:
         for position in self.layout.overlapping(index):
             offset = start - self.layout.offsets[position]
             take = min(remaining, self.layout.ends[position] - start)
+            if self.layout.files[position].padding:
+                out += bytes(take)
+                start += take
+                remaining -= take
+                continue
             handle = self._handle(position)
             handle.seek(offset)
             chunk = handle.read(take)
@@ -145,7 +152,7 @@ def _hash_python(layout, candidates, progress):
         next_report = time.monotonic() + PROGRESS_INTERVAL
         for count, index in enumerate(candidates, 1):
             data = reader.piece(index)
-            if data is not None and sha1(data).digest() == torrent.hashes[index]:
+            if data is not None and torrent.matches_piece(index, data):
                 verified.add(index)
             done_bytes += torrent.piece_size(index)
             if progress is not None and (time.monotonic() >= next_report or count == len(candidates)):
@@ -189,7 +196,9 @@ def verify_payload(torrent, path, *, engine="auto", progress=None):
     npieces = len(torrent.hashes)
     present = [index for index in range(npieces) if layout.present(index)]
     use_native = (engine == "native" or (engine == "auto" and native.active())) \
-        and None not in layout.sizes
+        and None not in layout.sizes and not torrent.v2_only
+    if engine == "native" and torrent.v2_only:
+        raise ValueError("native verification does not support v2-only torrents")
     if engine == "native" and not use_native:
         raise ValueError("native verification needs every payload file to exist")
     if use_native:
