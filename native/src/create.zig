@@ -129,7 +129,7 @@ fn openRelWindows(root: Fd, rel: []const u8, out: *Fd) i32 {
         }) catch |e| return switch (e) {
             error.FileNotFound => -2,
             error.AccessDenied => -5,
-            error.IsDir => -5,
+            error.IsDir => if (last) E_NOTREG else -5,
             error.NotDir => -267,
             error.BadPathName, error.NameTooLong => E_INVAL,
             else => -5,
@@ -227,6 +227,7 @@ fn checkSize(fd: Fd, want: u64) i32 {
     if (comptime is_windows) {
         var info: windows.BY_HANDLE_FILE_INFORMATION = undefined;
         if (win_api.GetFileInformationByHandle(fd, &info) == 0) return winErr();
+        if ((info.dwFileAttributes & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return -1920;
         if ((info.dwFileAttributes & windows.FILE_ATTRIBUTE_DIRECTORY) != 0) return E_NOTREG;
         const size: u64 = (@as(u64, info.nFileSizeHigh) << 32) | info.nFileSizeLow;
         if (size != want) return E_SHORT;
@@ -487,9 +488,12 @@ test "create refuses links, special files, size changes and zero-length payloads
     try tmp.dir.symLink("real", "dirlink", .{ .is_directory = true });
     var out: [40]u8 = undefined;
     try testing.expectEqual(@as(i64, 1), hashFiles(tmp.dir.fd, &.{"real/file"}, &.{11}, 16, 2, &out));
-    try testing.expectEqual(@as(i64, -@as(i32, @intFromEnum(posix.E.LOOP))), hashFiles(tmp.dir.fd, &.{"link"}, &.{11}, 16, 1, &out));
+    // A link is refused: ELOOP on POSIX, ERROR_CANT_ACCESS_FILE on Windows.
+    const link_err: i32 = if (is_windows) -1920 else -@as(i32, @intFromEnum(posix.E.LOOP));
+    try testing.expectEqual(@as(i64, link_err), hashFiles(tmp.dir.fd, &.{"link"}, &.{11}, 16, 1, &out));
     const via_dir = hashFiles(tmp.dir.fd, &.{"dirlink/file"}, &.{11}, 16, 1, &out);
-    try testing.expect(via_dir == -@as(i32, @intFromEnum(posix.E.NOTDIR)) or via_dir == -@as(i32, @intFromEnum(posix.E.LOOP)));
+    try testing.expect(via_dir == -@as(i32, @intFromEnum(posix.E.NOTDIR)) or
+        via_dir == -@as(i32, @intFromEnum(posix.E.LOOP)) or via_dir == -1920);
     try testing.expectEqual(@as(i64, E_NOTREG), hashFiles(tmp.dir.fd, &.{"real"}, &.{11}, 16, 1, &out));
     try testing.expectEqual(@as(i64, E_SHORT), hashFiles(tmp.dir.fd, &.{"real/file"}, &.{12}, 16, 1, &out));
     try testing.expectEqual(@as(i64, E_SHORT), hashFiles(tmp.dir.fd, &.{"real/file"}, &.{10}, 16, 1, &out));
