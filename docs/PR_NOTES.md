@@ -1234,3 +1234,25 @@ in `cbtorrent/client.py`, and `tests/test_bans.py`.
 **Try yourself:** Run a download from a corrupt local seeder, then repeat it
 with `CBTORRENT_NATIVE=require`; the second run should skip that peer and show
 zero hash failures.
+## [#55 - Add PCP port mapping (RFC 6887)](https://github.com/frogscooper/cbtorrent/pull/55)
+
+**What changed:** The TCP listener is now mapped with PCP when the router
+speaks it, falling back to NAT-PMP and then UPnP as before.
+
+**How it works:** `pcp_request` sends one 60-byte MAP request to the gateway on
+port 5351: a header with the lifetime and the IPv4-mapped client address, then
+the nonce, protocol, internal port, and suggested external port. Replies are
+matched by nonce and internal port, so a stray datagram cannot grant us
+someone else's mapping. `PortMapper` keeps the nonce on `Mapping` and reuses it
+to refresh the lease and to delete the mapping on close.
+
+**Tradeoff:** PCP is attempted first, so routers without it cost one short
+timeout before NAT-PMP runs. Only the IPv4 TCP listener is mapped; PCP's IPv6
+pinholes are not used yet.
+
+**Read first:** `pcp_request_bytes` and `parse_pcp_reply` in
+`cbtorrent/portmap.py`, then `PcpGatewayTests` in `tests/test_portmap.py`.
+
+**Try yourself:** Start `python -m cbtorrent download ... --port 6881` behind
+your router and check the report's `port_mapping.method` - `pcp`, `natpmp` or
+`upnp` tells you which protocol your gateway answered.
