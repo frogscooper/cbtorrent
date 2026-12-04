@@ -4,6 +4,17 @@ Versions follow the `version` in `pyproject.toml`. Pull-request numbers link to
 [docs/PR_NOTES.md](docs/PR_NOTES.md) where a short explanation exists. The project
 is pre-1.0 and experimental: minor versions may change CLI flags and report formats.
 
+## Unreleased
+
+### Added
+
+- Hybrid (v1+v2, BEP 52) metainfo support: `Torrent.from_bytes` accepts torrents
+  carrying both `pieces` and a v2 `file tree`, validates the v2 tree (paths,
+  Merkle roots, padding), `piece layers` and infohash against the v1 layout and
+  piece alignment, and exposes `meta_version`, `hybrid` and `v2_info_hash`.
+  Downloads still use the v1 pieces and swarm. `TorrentFile.padding` marks BEP 47
+  padding files. V2-only torrents are rejected with a clear error for now.
+
 ## 0.4.1 - 2026-12-04
 
 ### Added
