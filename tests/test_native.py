@@ -26,8 +26,7 @@ from cbtorrent.storage import Storage
 from cbtorrent.wire import BLOCK_SIZE, NativePieceBuffer, Peer, PyPieceBuffer, message
 
 NEEDS_NATIVE = unittest.skipUnless(native.lib is not None, f"native core unavailable: {native.LOAD_ERROR}")
-NEEDS_REACTOR = unittest.skipUnless(
-    native._REACTOR_MODE and os.name != "nt", "native I/O reactor unavailable")
+NEEDS_REACTOR = unittest.skipUnless(native._REACTOR_MODE, "native I/O reactor disabled")
 
 
 def piece_frame(index, offset, block):
@@ -214,15 +213,6 @@ class NativeStorageTests(unittest.TestCase):
                 store.write(0, self._piece(torrent, payload, 0))
         finally:
             store.close()
-
-    def test_create_falls_back_to_python_hashing(self):
-        folder = self.root / "payload"
-        folder.mkdir()
-        (folder / "a.bin").write_bytes(random.Random(4).randbytes(100_000))
-        native_torrent = create(folder, self.root / "native.torrent", piece_length=32768)
-        with mock.patch.object(native, "supports_create", False):
-            python_torrent = create(folder, self.root / "python.torrent", piece_length=32768)
-        self.assertEqual(native_torrent.hashes, python_torrent.hashes)
 
     def test_file_source_reports_lowest_corrupt_piece(self):
         src = self.root / "seed.bin"
@@ -474,23 +464,6 @@ class NativeConnectionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(results[1], 1)
                 self.assertIn(0, storage.verified)
                 self.assertNotIn(1, storage.verified)
-            finally:
-                storage.close()
-
-    async def test_async_store_falls_back_to_sync_without_writer(self):
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            src = root / "src.bin"
-            payload = b"A" * 32768
-            src.write_bytes(payload)
-            torrent = create(src, root / "t.torrent", piece_length=32768)
-            storage = Storage(torrent, root / "out.bin")
-            try:
-                results = []
-                with mock.patch.object(native, "supports_async_store", False):
-                    storage.submit_native_write(0, payload, lambda idx, rc: results.append((idx, rc)))
-                self.assertEqual(results, [(0, 0)])
-                self.assertIn(0, storage.verified)
             finally:
                 storage.close()
 

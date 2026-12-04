@@ -80,12 +80,12 @@ against the pure-Python cipher and the RFC 6229 vectors.
 
 On Windows, `cbcore.dll` uses Winsock2 (`ws2_32`) for socket I/O and overlapped
 Win32/NT file handles for concurrent positional storage I/O and reparse-point
-checks. Because Windows's default `ProactorEventLoop` lacks `add_reader` and
-`add_writer`, `cbtorrent/native.py` attaches a lightweight `_SocketPoller`
-readiness bridge automatically; `SelectorEventLoop` and POSIX loops register
-directly. The reactor thread, native create hashing, and the async writer still
-need POSIX self-pipes, so Windows falls back to the per-socket poller, the
-Python create hasher, and synchronous verify-and-write. Platform wheels
+checks. The reactor thread waits with `WSAPoll`, create hashing walks and reads
+files through Win32 handles, and the async write pool wakes Python through a
+loopback socket pair. Because Windows's default `ProactorEventLoop` lacks
+`add_reader` and `add_writer`, `cbtorrent/native.py` attaches a lightweight
+`_SocketPoller` readiness bridge for the reactor's wake socket;
+`SelectorEventLoop` and POSIX loops register directly. Platform wheels
 (`py3-none-win_amd64`, `py3-none-win_arm64`, and POSIX targets) can be built or
 cross-compiled from any host with Zig 0.15 via
 `python -m cbtorrent.native wheel --target windows`.

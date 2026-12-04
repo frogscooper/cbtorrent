@@ -28,7 +28,6 @@ pub const E_LINKS: i32 = -100_004;
 const E_NOMEM: i32 = if (is_windows) -14 else -@as(i32, @intFromEnum(posix.E.NOMEM));
 const E_INVAL: i32 = if (is_windows) -87 else -@as(i32, @intFromEnum(posix.E.INVAL));
 const E_BADF: i32 = if (is_windows) -6 else -@as(i32, @intFromEnum(posix.E.BADF));
-const E_NOT_SUPPORTED: i32 = if (is_windows) -50 else -@as(i32, @intFromEnum(posix.E.OPNOTSUPP));
 
 const FILE_TYPE_DISK: u32 = 0x0001;
 
@@ -116,29 +115,102 @@ fn setNonblockCloexec(fd: posix.fd_t) i32 {
     return 0;
 }
 
-/// The async writer wakes Python through a pipe fd registered with the event
-/// loop. Windows has no portable equivalent here, so writes fall back to the
-/// synchronous verify-and-write path in native.py.
-const AsyncWriter = if (is_windows) struct {
-    notify_r: i32 = -1,
+/// The async writer wakes Python through a readable fd registered with the
+/// event loop: a pipe on POSIX and a loopback UDP socket pair on Windows (the
+/// Proactor loop only watches sockets).
+pub const NotifyFd = if (is_windows) std.os.windows.ws2_32.SOCKET else posix.fd_t;
+pub const INVALID_NOTIFY: NotifyFd = if (is_windows) std.os.windows.ws2_32.INVALID_SOCKET else -1;
 
-    fn create(_: *Store, _: u32) !*AsyncWriter {
-        return error.Unsupported;
+pub fn notifyToInt(fd: NotifyFd) i64 {
+    if (comptime is_windows) return @intCast(@intFromPtr(fd));
+    return @intCast(fd);
+}
+
+pub fn closeNotify(fd: NotifyFd) void {
+    if (comptime is_windows) {
+        _ = std.os.windows.ws2_32.closesocket(fd);
+    } else {
+        _ = sys.close(fd);
     }
+}
 
-    fn shutdown(_: *AsyncWriter) void {}
-
-    fn submit(_: *AsyncWriter, _: u32, _: [*]const u8, _: usize, _: u64) i32 {
-        return E_NOT_SUPPORTED;
+pub fn writeNotify(fd: NotifyFd) void {
+    const b = [_]u8{1};
+    if (comptime is_windows) {
+        _ = std.os.windows.ws2_32.send(fd, &b, 1, 0);
+    } else {
+        _ = sys.write(fd, &b, 1);
     }
+}
 
-    fn poll(_: *AsyncWriter, _: [*]WriteCompletion, _: u32) u32 {
-        return 0;
+pub fn drainNotify(fd: NotifyFd) void {
+    var buf: [64]u8 = undefined;
+    while (true) {
+        const r: isize = if (comptime is_windows)
+            std.os.windows.ws2_32.recv(fd, &buf, buf.len, 0)
+        else
+            sys.read(fd, &buf, buf.len);
+        if (r <= 0) break;
     }
-} else struct {
+}
+
+/// A reliable, non-blocking loopback pair on Windows: a TCP listener with
+/// one connect/accept, the same shape as Python's socket.socketpair().
+fn winSocketPair() ![2]std.os.windows.ws2_32.SOCKET {
+    const ws2 = std.os.windows.ws2_32;
+    var wsa: ws2.WSADATA = undefined;
+    if (ws2.WSAStartup(0x0202, &wsa) != 0) return error.SocketFailed;
+
+    const listener = ws2.socket(ws2.AF.INET, ws2.SOCK.STREAM, ws2.IPPROTO.TCP);
+    if (listener == ws2.INVALID_SOCKET) return error.SocketFailed;
+    defer _ = ws2.closesocket(listener);
+
+    var addr = std.mem.zeroes(ws2.sockaddr.in);
+    addr.family = ws2.AF.INET;
+    addr.addr = std.mem.nativeToBig(u32, 0x7f000001);
+    if (ws2.bind(listener, @ptrCast(&addr), @sizeOf(ws2.sockaddr.in)) == ws2.SOCKET_ERROR)
+        return error.BindFailed;
+    if (ws2.listen(listener, 1) == ws2.SOCKET_ERROR) return error.ListenFailed;
+    var bound_len: c_int = @sizeOf(ws2.sockaddr.in);
+    if (ws2.getsockname(listener, @ptrCast(&addr), &bound_len) == ws2.SOCKET_ERROR)
+        return error.GetsocknameFailed;
+
+    const client = ws2.socket(ws2.AF.INET, ws2.SOCK.STREAM, ws2.IPPROTO.TCP);
+    if (client == ws2.INVALID_SOCKET) return error.SocketFailed;
+    errdefer _ = ws2.closesocket(client);
+    if (ws2.connect(client, @ptrCast(&addr), @sizeOf(ws2.sockaddr.in)) == ws2.SOCKET_ERROR)
+        return error.ConnectFailed;
+    const server = ws2.accept(listener, null, null);
+    if (server == ws2.INVALID_SOCKET) return error.AcceptFailed;
+    errdefer _ = ws2.closesocket(server);
+
+    var nonblock: c_ulong = 1;
+    if (ws2.ioctlsocket(client, ws2.FIONBIO, &nonblock) == ws2.SOCKET_ERROR)
+        return error.Unexpected;
+    if (ws2.ioctlsocket(server, ws2.FIONBIO, &nonblock) == ws2.SOCKET_ERROR)
+        return error.Unexpected;
+    var nodelay: c_int = 1;
+    _ = ws2.setsockopt(client, ws2.IPPROTO.TCP, ws2.TCP.NODELAY, @ptrCast(&nodelay), @sizeOf(c_int));
+    _ = ws2.setsockopt(server, ws2.IPPROTO.TCP, ws2.TCP.NODELAY, @ptrCast(&nodelay), @sizeOf(c_int));
+    return .{ server, client };
+}
+
+pub fn notifyPair() ![2]NotifyFd {
+    if (comptime is_windows) return winSocketPair();
+    const fds = try posix.pipe();
+    errdefer {
+        _ = sys.close(fds[0]);
+        _ = sys.close(fds[1]);
+    }
+    if (setNonblockCloexec(fds[0]) != 0 or setNonblockCloexec(fds[1]) != 0)
+        return error.Unexpected;
+    return fds;
+}
+
+const AsyncWriter = struct {
     store: *Store,
-    notify_r: posix.fd_t,
-    notify_w: posix.fd_t,
+    notify_r: NotifyFd,
+    notify_w: NotifyFd,
     mutex: std.Thread.Mutex = .{},
     cond: std.Thread.Condition = .{},
     jobs: std.ArrayListUnmanaged(WriteJob) = .{},
@@ -150,13 +222,11 @@ const AsyncWriter = if (is_windows) struct {
     threads: []std.Thread = &.{},
 
     fn create(store: *Store, nthreads: u32) !*AsyncWriter {
-        const fds = try posix.pipe();
+        const fds = try notifyPair();
         errdefer {
-            _ = sys.close(fds[0]);
-            _ = sys.close(fds[1]);
+            closeNotify(fds[0]);
+            closeNotify(fds[1]);
         }
-        if (setNonblockCloexec(fds[0]) != 0 or setNonblockCloexec(fds[1]) != 0)
-            return error.Unexpected;
         const self = try alloc.create(AsyncWriter);
         errdefer alloc.destroy(self);
         self.* = .{
@@ -217,10 +287,7 @@ const AsyncWriter = if (is_windows) struct {
             const wake = !self.notified;
             if (wake) self.notified = true;
             self.mutex.unlock();
-            if (wake) {
-                const b = [_]u8{1};
-                _ = sys.write(self.notify_w, &b, 1);
-            }
+            if (wake) writeNotify(self.notify_w);
         }
     }
 
@@ -235,11 +302,7 @@ const AsyncWriter = if (is_windows) struct {
     }
 
     fn poll(self: *AsyncWriter, out: [*]WriteCompletion, max: u32) u32 {
-        var drain_buf: [64]u8 = undefined;
-        while (true) {
-            const r = sys.read(self.notify_r, &drain_buf, drain_buf.len);
-            if (r <= 0) break;
-        }
+        drainNotify(self.notify_r);
         self.mutex.lock();
         const avail = self.done.items.len - self.done_head;
         const take: usize = @min(avail, @as(usize, max));
@@ -257,10 +320,7 @@ const AsyncWriter = if (is_windows) struct {
             rewoke = true;
         }
         self.mutex.unlock();
-        if (rewoke) {
-            const b = [_]u8{1};
-            _ = sys.write(self.notify_w, &b, 1);
-        }
+        if (rewoke) writeNotify(self.notify_w);
         return @intCast(take);
     }
 
@@ -273,8 +333,8 @@ const AsyncWriter = if (is_windows) struct {
         alloc.free(self.threads);
         self.jobs.deinit(alloc);
         self.done.deinit(alloc);
-        _ = sys.close(self.notify_r);
-        _ = sys.close(self.notify_w);
+        closeNotify(self.notify_r);
+        closeNotify(self.notify_w);
         alloc.destroy(self);
     }
 };
@@ -622,14 +682,13 @@ pub const Store = struct {
         return self.io(span.start, @constCast(data), true);
     }
 
-    pub fn asyncStart(self: *Store, threads: u32) i32 {
-        if (comptime is_windows) return E_NOT_SUPPORTED;
-        if (self.closed) return E_CLOSED;
-        if (self.async_writer) |w| return w.notify_r;
+    pub fn asyncStart(self: *Store, threads: u32) i64 {
+        if (self.closed) return @as(i64, E_CLOSED);
+        if (self.async_writer) |w| return notifyToInt(w.notify_r);
         const w = AsyncWriter.create(self, threads) catch
-            return E_NOMEM;
+            return @as(i64, E_NOMEM);
         self.async_writer = w;
-        return w.notify_r;
+        return notifyToInt(w.notify_r);
     }
 
     pub fn asyncSubmit(self: *Store, index: u32, data: [*]const u8, len: usize, tag: u64) i32 {
