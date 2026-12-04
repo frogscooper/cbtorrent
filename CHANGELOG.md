@@ -4,7 +4,7 @@ Versions follow the `version` in `pyproject.toml`. Pull-request numbers link to
 [docs/PR_NOTES.md](docs/PR_NOTES.md) where a short explanation exists. The project
 is pre-1.0 and experimental: minor versions may change CLI flags and report formats.
 
-## Unreleased
+## 0.4.1 - 2026-12-04
 
 ### Added
 
