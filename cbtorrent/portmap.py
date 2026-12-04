@@ -1,4 +1,4 @@
-"""Bounded NAT port mapping (NAT-PMP, RFC 6886, and UPnP IGD) for the TCP listener.
+"""Bounded NAT port mapping (PCP, NAT-PMP, and UPnP IGD) for the TCP listener.
 
 Without a mapping, peers behind a home router cannot open connections to us, so
 we never upload. Mapping is best effort: every step has a deadline and a size
@@ -45,6 +45,7 @@ class Mapping:
     control_url: str = ""
     service_type: str = ""
     internal_client: str = ""
+    nonce: bytes = b""  # PCP only: identifies our mapping for refresh and delete
 
 
 def lan_address(host):
@@ -137,6 +138,78 @@ async def natpmp_request(gateway, internal_port, external_port, lifetime, *,
                     wait = min(wait * 2, 1.0)
     except TimeoutError:
         raise MappingError("NAT-PMP gateway did not reply") from None
+    finally:
+        transport.close()
+
+
+# PCP (RFC 6887) ---------------------------------------------------------------------
+
+PCP_VERSION = 2
+PCP_MAP = 1
+PCP_TCP = 6
+PCP_RESULTS = {1: "unsupported version", 2: "not authorized", 3: "malformed request",
+               4: "unsupported opcode", 5: "unsupported option", 6: "malformed option",
+               7: "network failure", 8: "no resources", 9: "unsupported protocol",
+               10: "user quota exceeded", 11: "cannot provide external address",
+               12: "address mismatch", 13: "excessive remote peers"}
+
+
+def pcp_request_bytes(internal_port, external_port, lifetime, client_ip, nonce):
+    """A MAP request (24-byte header + 36-byte opcode data)."""
+    client = ipaddress.ip_address(client_ip).packed
+    if len(client) == 4:
+        client = b"\0" * 10 + b"\xff\xff" + client  # IPv4-mapped, RFC 6887 section 5
+    return struct.pack("!BBHI16s12sB3xHH16s", PCP_VERSION, PCP_MAP, 0, int(lifetime),
+                       client, nonce, PCP_TCP, internal_port, external_port, bytes(16))
+
+
+def parse_pcp_reply(data, nonce, internal_port):
+    """(external_port, lifetime) for our MAP reply, None for unrelated packets."""
+    if len(data) < 60:
+        return None
+    (version, opcode, _reserved, result, lifetime, _epoch, reply_nonce, _protocol,
+     reply_internal, external, _address) = struct.unpack("!BBBBII12x12sB3xHH16s", data[:60])
+    if version != PCP_VERSION or opcode != 0x80 | PCP_MAP:
+        return None
+    if reply_nonce != nonce or reply_internal != internal_port:
+        return None
+    if result != 0:
+        raise MappingError(f"PCP result code {result} ({PCP_RESULTS.get(result, 'unknown')})")
+    return external, lifetime
+
+
+async def pcp_request(gateway, internal_port, external_port, lifetime, *, nonce=None,
+                      client_ip=None, timeout=2.0, port=NATPMP_PORT):
+    """One TCP MAP request; returns (external_port, lifetime). RFC 6887 section 11.
+
+    A lifetime of 0 with the original nonce deletes the mapping.
+    """
+    if not lan_address(gateway):
+        raise MappingError("PCP gateway is not a private address")
+    client_ip = client_ip or local_address_towards(gateway)
+    nonce = nonce or os.urandom(12)
+    loop = asyncio.get_running_loop()
+    transport, protocol = await loop.create_datagram_endpoint(
+        _Datagram, remote_addr=(gateway, port), family=socket.AF_INET)
+    request = pcp_request_bytes(internal_port, external_port, lifetime, client_ip, nonce)
+    try:
+        async with asyncio.timeout(timeout):
+            wait = 0.25
+            while True:
+                transport.sendto(request)
+                try:
+                    async with asyncio.timeout(wait):
+                        while True:
+                            data, address = await protocol.replies.get()
+                            if address[0] != gateway:
+                                continue
+                            reply = parse_pcp_reply(data, nonce, internal_port)
+                            if reply is not None:
+                                return reply
+                except TimeoutError:
+                    wait = min(wait * 2, 1.0)
+    except TimeoutError:
+        raise MappingError("PCP gateway did not reply") from None
     finally:
         transport.close()
 
@@ -330,13 +403,14 @@ class PortMapper:
     """Map one TCP port, keep the lease fresh, and remove it on close."""
 
     def __init__(self, internal_port, *, lease=3600, timeout=6.0, gateway=None,
-                 ssdp_address=SSDP_ADDRESS, natpmp_port=NATPMP_PORT, use_natpmp=True, use_upnp=True,
-                 on_mapped=None):
+                 ssdp_address=SSDP_ADDRESS, natpmp_port=NATPMP_PORT, use_pcp=True,
+                 use_natpmp=True, use_upnp=True, on_mapped=None):
         if not 1 <= internal_port <= 65535 or not 0 < lease <= 86400 or timeout <= 0:
             raise ValueError("invalid port mapping settings")
         self.internal_port, self.lease, self.timeout = internal_port, lease, timeout
         self.gateway, self.ssdp_address, self.natpmp_port = gateway, ssdp_address, natpmp_port
-        self.use_natpmp, self.use_upnp, self.on_mapped = use_natpmp, use_upnp, on_mapped
+        self.use_pcp, self.use_natpmp, self.use_upnp = use_pcp, use_natpmp, use_upnp
+        self.on_mapped = on_mapped
         self.mapping = None
         self.errors = []
         self._task = None
@@ -362,6 +436,16 @@ class PortMapper:
 
     async def _map(self):
         gateway = self.gateway or await asyncio.to_thread(default_gateway)
+        if self.use_pcp and gateway:
+            try:
+                nonce = os.urandom(12)
+                external, lifetime = await pcp_request(
+                    gateway, self.internal_port, self.internal_port, self.lease,
+                    nonce=nonce, timeout=min(2.0, self.timeout), port=self.natpmp_port)
+                return Mapping("pcp", self.internal_port, external, lifetime,
+                               gateway=gateway, nonce=nonce)
+            except (OSError, MappingError) as error:
+                self._note(f"pcp: {describe_error(error)}")
         if self.use_natpmp:
             if gateway:
                 try:
@@ -422,7 +506,15 @@ class PortMapper:
         while self.mapping.lifetime:
             await asyncio.sleep(max(30, self.mapping.lifetime // 2))
             try:
-                if self.mapping.method == "natpmp":
+                if self.mapping.method == "pcp":
+                    external, lifetime = await pcp_request(
+                        self.mapping.gateway, self.internal_port, self.mapping.external_port,
+                        self.lease, nonce=self.mapping.nonce, timeout=2.0, port=self.natpmp_port)
+                    changed = external != self.mapping.external_port
+                    self.mapping.external_port, self.mapping.lifetime = external, lifetime
+                    if changed and self.on_mapped is not None:
+                        self.on_mapped(self.mapping)
+                elif self.mapping.method == "natpmp":
                     external, lifetime = await natpmp_request(
                         self.mapping.gateway, self.internal_port, self.mapping.external_port,
                         self.lease, timeout=2.0, port=self.natpmp_port)
@@ -456,7 +548,10 @@ class PortMapper:
             return
         try:
             async with asyncio.timeout(2.0):
-                if mapping.method == "natpmp":
+                if mapping.method == "pcp":
+                    await pcp_request(mapping.gateway, self.internal_port, 0, 0,
+                                      nonce=mapping.nonce, timeout=2.0, port=self.natpmp_port)
+                elif mapping.method == "natpmp":
                     await natpmp_request(mapping.gateway, self.internal_port, 0, 0, timeout=2.0,
                                          port=self.natpmp_port)
                 else:
