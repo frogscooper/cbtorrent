@@ -1140,7 +1140,7 @@ use-after-free or stale-fd races.
 -m unittest tests.test_native.NativeReactorTests -v` to verify the direct
 per-fd fallback stays green.
 
-## Windows native Zig dataplane and platform wheels
+## [#50 - Windows native Zig dataplane and platform wheels](https://github.com/frogscooper/cbtorrent/pull/50)
 
 **What changed:** The Zig data plane (`cbcore.dll`) now builds and runs on
 Windows, and `python -m cbtorrent.native wheel --target windows` cross-builds
