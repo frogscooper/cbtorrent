@@ -235,7 +235,14 @@ class UtpStreamTests(unittest.IsolatedAsyncioTestCase):
             try:
                 c_reader, c_writer = await client.connect((dial_host, port), timeout=5)
             except TimeoutError:
+                raw = "no-transport"
+                if client.transport is not None and server.transport is not None:
+                    mark = len(server.received)
+                    client.transport.sendto(b"raw-probe", server.transport.get_extra_info("sockname"))
+                    await asyncio.sleep(0.2)
+                    raw = f"delivered={len(server.received) > mark}"
                 raise AssertionError(
+                    f"raw={raw} "
                     f"uTP connect timed out: port={port} "
                     f"server=[{sockinfo(server)}] client=[{sockinfo(client)}] "
                     f"server_conns={list(server._conns)} client_conns={list(client._conns)} "
