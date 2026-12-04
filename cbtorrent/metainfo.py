@@ -1,7 +1,7 @@
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from hashlib import sha1
+from hashlib import sha1, sha256
 from pathlib import Path
 import errno as errno_mod
 import os
@@ -15,6 +15,7 @@ from .filepaths import component, open_payload, path_key, reject_symlinks
 
 MAX_FILES = 10_000
 MAX_LENGTH = (1 << 63) - 1
+V2_BLOCK = 16 * 1024
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,7 @@ class TorrentFile:
     path: tuple[str, ...]
     length: int
     offset: int
+    padding: bool = False
 
 
 def manifest(entries):
@@ -49,9 +51,87 @@ def manifest(entries):
             raise ValueError("duplicate or conflicting torrent paths")
         targets.add(key)
         directories.update(parents)
-        files.append(TorrentFile(parts, length, offset))
+        files.append(TorrentFile(parts, length, offset, padding=b"p" in attr))
         offset += length
     return tuple(files), offset
+
+
+def _v2_tree(entries, prefix, out, total):
+    """Collect BEP 52 file tree leaves as (path, length, pieces root, padding)."""
+    if not isinstance(entries, dict):
+        raise ValueError("invalid v2 file tree")
+    for name, node in entries.items():
+        if not isinstance(name, bytes) or not name:
+            raise ValueError("invalid v2 file tree")
+        parts = prefix + (component(name),)
+        if len(parts) > 64 + 1:  # the tree may repeat the torrent name as its root
+            raise ValueError("file path requires 1..64 components")
+        if not isinstance(node, dict):
+            raise ValueError("invalid v2 file tree")
+        if b"" not in node:
+            _v2_tree(node, parts, out, total)
+            continue
+        if len(node) != 1:
+            raise ValueError("invalid v2 file entry")
+        entry = node[b""]
+        if not isinstance(entry, dict):
+            raise ValueError("invalid v2 file entry")
+        length = entry.get(b"length")
+        attr = entry.get(b"attr", b"")
+        pieces_root = entry.get(b"pieces root")
+        if type(length) is not int or not 0 <= length <= MAX_LENGTH - total[0]:
+            raise ValueError("invalid v2 file length")
+        if not isinstance(attr, bytes):
+            raise ValueError("invalid v2 file attributes")
+        if b"l" in attr:
+            raise ValueError("symlink entries are not supported")
+        if pieces_root is not None and (not isinstance(pieces_root, bytes) or len(pieces_root) != 32):
+            raise ValueError("invalid v2 pieces root")
+        if length and pieces_root is None:
+            raise ValueError("v2 file requires a pieces root")
+        if b"p" in attr and pieces_root is not None:
+            raise ValueError("v2 padding file must not have a pieces root")
+        if len(out) >= MAX_FILES:
+            raise ValueError("torrent requires 1..10000 files")
+        total[0] += length
+        out.append((parts, length, pieces_root, b"p" in attr))
+
+
+def _v2_manifest(tree):
+    entries, total = [], [0]
+    _v2_tree(tree, (), entries, total)
+    targets, directories = set(), set()
+    for parts, *_rest in entries:
+        key = path_key(parts)
+        parents = {key[:n] for n in range(1, len(key))}
+        if key in targets or key in directories or parents & targets:
+            raise ValueError("duplicate or conflicting torrent paths")
+        targets.add(key)
+        directories.update(parents)
+    return tuple(entries), total[0]
+
+
+def _check_piece_layers(root, files, piece_length):
+    """Validate BEP 52 piece layers against the file tree when the torrent has them."""
+    layers = root.get(b"piece layers")
+    if layers is None:
+        return
+    if not isinstance(layers, dict) or len(layers) > MAX_FILES:
+        raise ValueError("invalid piece layers")
+    roots = {}
+    for _path, length, pieces_root, _padding in files:
+        if pieces_root is not None and length > piece_length:
+            roots[pieces_root] = length
+    for key, value in layers.items():
+        if not isinstance(key, bytes) or len(key) != 32 or not isinstance(value, bytes):
+            raise ValueError("invalid piece layers")
+        length = roots.get(key)
+        if length is None:
+            raise ValueError("piece layers do not match any pieces root")
+        if len(value) != -(-length // piece_length) * 32:
+            raise ValueError("piece layers hash count does not match file length")
+    if len(layers) != len(roots):
+        raise ValueError("piece layers missing for a file")
 
 
 @dataclass(frozen=True)
@@ -67,10 +147,17 @@ class Torrent:
     files: tuple[TorrentFile, ...] = ()
     info_bytes: bytes = b""
     webseeds: tuple[str, ...] = ()
+    meta_version: int = 1
+    # Full SHA-256 info hash for v2/hybrid torrents; the v1 SHA-1 stays in info_hash.
+    v2_info_hash: bytes = b""
 
     @property
     def multi_file(self):
         return bool(self.files)
+
+    @property
+    def hybrid(self):
+        return self.meta_version == 2
 
     @classmethod
     def from_bytes(cls, data: bytes):
@@ -78,8 +165,18 @@ class Torrent:
         info = root.get(b"info") if isinstance(root, dict) else None
         if not isinstance(info, dict):
             raise ValueError("torrent requires an info dictionary")
-        if b"meta version" in info:
-            raise ValueError("only BitTorrent v1 is supported")
+        meta_version = info.get(b"meta version", 1)
+        if type(meta_version) is not int or meta_version not in (1, 2):
+            raise ValueError(f"unsupported BitTorrent meta version {meta_version!r}")
+        v2 = meta_version == 2
+        if v2 and b"file tree" not in info:
+            raise ValueError("v2 torrent requires a file tree")
+        if not v2 and b"file tree" in info:
+            raise ValueError("file tree requires meta version 2")
+        if not v2 and b"piece layers" in root:
+            raise ValueError("piece layers require meta version 2")
+        if v2 and b"pieces" not in info:
+            raise ValueError("v2-only torrents are not supported yet; use a hybrid torrent")
         if (b"files" in info) == (b"length" in info):
             raise ValueError("torrent requires exactly one of length or files")
         length, piece_length = info.get(b"length"), info.get(b"piece length")
@@ -95,6 +192,22 @@ class Torrent:
         if not isinstance(hashes, bytes) or len(hashes) != count * 20:
             raise ValueError("piece hash count does not match file length")
         safe_name = component(name)
+        v2_hash = b""
+        if v2:
+            if piece_length < V2_BLOCK or piece_length & (piece_length - 1):
+                raise ValueError("v2 piece length must be a power of two of at least 16 KiB")
+            v2_files, v2_total = _v2_manifest(info[b"file tree"])
+            _check_piece_layers(root, v2_files, piece_length)
+            real = ([(f.path, f.length) for f in files if not f.padding] if files
+                    else [((safe_name,), length)])
+            v2_real = [(path, size) for path, size, _r, pad in v2_files if not pad]
+            padding = sum(f.length for f in files if f.padding)
+            rooted = [((safe_name,) + path, size) for path, size in real]
+            if (v2_real not in (real, rooted)
+                    or v2_total + padding != length
+                    or any(f.offset % piece_length for f in files if not f.padding and f.length)):
+                raise ValueError("v1 and v2 file trees describe different content")
+            v2_hash = sha256(encode(info)).digest()
         private = info.get(b"private", 0)
         if type(private) is not int or private not in (0, 1):
             raise ValueError("private flag must be 0 or 1")
@@ -144,7 +257,8 @@ class Torrent:
                    tuple(hashes[i:i + 20] for i in range(0, len(hashes), 20)),
                    sha1(encode(info)).digest(), tuple(dict.fromkeys(trackers)),
                    private=bool(private), nodes=tuple(dict.fromkeys(contacts)), files=files,
-                   info_bytes=encode(info), webseeds=tuple(webseeds))
+                   info_bytes=encode(info), webseeds=tuple(webseeds),
+                   meta_version=meta_version, v2_info_hash=v2_hash)
 
     @classmethod
     def load(cls, path: Path):
