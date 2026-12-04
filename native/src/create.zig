@@ -8,6 +8,7 @@
 //! O_DIRECTORY), files must be regular, and each file's size must still match
 //! the manifest, as in store.zig; a short read means the source changed.
 const std = @import("std");
+const builtin = @import("builtin");
 const sha1 = @import("sha1.zig");
 const store = @import("store.zig");
 
@@ -15,9 +16,38 @@ const posix = std.posix;
 const sys = posix.system;
 const alloc = std.heap.c_allocator;
 
+const is_windows = builtin.os.tag == .windows;
+const windows = std.os.windows;
+
+const Fd = if (is_windows) windows.HANDLE else posix.fd_t;
+const INVALID_FD: Fd = if (is_windows) windows.INVALID_HANDLE_VALUE else -1;
+
 pub const E_SHORT = store.E_SHORT;
 pub const E_NOTREG = store.E_NOTREG;
 pub const E_BOUNDS = store.E_BOUNDS;
+
+const E_INVAL: i32 = if (is_windows) -87 else -@as(i32, @intFromEnum(posix.E.INVAL));
+const E_NOMEM: i32 = if (is_windows) -14 else -@as(i32, @intFromEnum(posix.E.NOMEM));
+
+const win_api = if (is_windows) struct {
+    extern "kernel32" fn GetFileInformationByHandle(
+        hFile: windows.HANDLE,
+        lpFileInformation: *windows.BY_HANDLE_FILE_INFORMATION,
+    ) callconv(.winapi) windows.BOOL;
+} else struct {};
+
+fn closeFd(fd: Fd) void {
+    if (comptime is_windows) {
+        windows.CloseHandle(fd);
+    } else {
+        _ = sys.close(fd);
+    }
+}
+
+fn winErr() i32 {
+    const code = @intFromEnum(windows.GetLastError());
+    return if (code == 0) -5 else -@as(i32, @intCast(code));
+}
 
 /// Target bytes per work unit; a unit always holds at least one whole piece.
 pub const CHUNK: u64 = 8 * 1024 * 1024;
@@ -28,11 +58,16 @@ fn errnoOf(rc: anytype) i32 {
 }
 
 fn einval() i32 {
-    return -@as(i32, @intFromEnum(posix.E.INVAL));
+    return E_INVAL;
 }
 
 /// Open `rel` ('/'-separated) below `root` without following any link.
-fn openRel(root: posix.fd_t, rel: []const u8) i32 {
+fn openRel(root: Fd, rel: []const u8, out: *Fd) i32 {
+    if (comptime is_windows) return openRelWindows(root, rel, out);
+    return openRelPosix(root, rel, out);
+}
+
+fn openRelPosix(root: posix.fd_t, rel: []const u8, out: *Fd) i32 {
     var dir = root;
     var owned = false;
     defer if (owned) {
@@ -52,7 +87,10 @@ fn openRel(root: posix.fd_t, rel: []const u8) i32 {
             .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
         const rc = sys.openat(dir, name, flags, @as(posix.mode_t, 0));
         if (posix.errno(rc) != .SUCCESS) return errnoOf(rc);
-        if (last) return @intCast(rc);
+        if (last) {
+            out.* = @intCast(rc);
+            return 0;
+        }
         if (owned) _ = sys.close(dir);
         dir = @intCast(rc);
         owned = true;
@@ -60,8 +98,71 @@ fn openRel(root: posix.fd_t, rel: []const u8) i32 {
     return einval();
 }
 
+/// Win32 counterpart of openRelPosix: every component is opened without
+/// following reparse points and checked to be a directory (or a regular file
+/// for the last one), like the storage backend.
+fn openRelWindows(root: Fd, rel: []const u8, out: *Fd) i32 {
+    var dir = root;
+    var owned_dir = false;
+    defer if (owned_dir) closeFd(dir);
+
+    const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE;
+    var it = std.mem.splitScalar(u8, rel, '/');
+    var wbuf: [260]u16 = undefined;
+    while (it.next()) |comp| {
+        if (comp.len == 0 or std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) return E_INVAL;
+        if (std.mem.indexOfAny(u8, comp, "\\:") != null) return E_INVAL;
+        const wlen = std.unicode.utf8ToUtf16Le(&wbuf, comp) catch return E_INVAL;
+        const last = it.peek() == null;
+        const access: windows.ULONG = if (!last)
+            windows.FILE_LIST_DIRECTORY | windows.FILE_READ_ATTRIBUTES
+        else
+            windows.FILE_READ_DATA | windows.FILE_READ_ATTRIBUTES;
+
+        const h = windows.OpenFile(wbuf[0..wlen], .{
+            .dir = dir,
+            .access_mask = access,
+            .creation = windows.FILE_OPEN,
+            .share_access = share,
+            .filter = if (last) .file_only else .dir_only,
+            .follow_symlinks = false,
+        }) catch |e| return switch (e) {
+            error.FileNotFound => -2,
+            error.AccessDenied => -5,
+            error.IsDir => -5,
+            error.NotDir => -267,
+            error.BadPathName, error.NameTooLong => E_INVAL,
+            else => -5,
+        };
+
+        if (!last) {
+            var info: windows.BY_HANDLE_FILE_INFORMATION = undefined;
+            if (win_api.GetFileInformationByHandle(h, &info) == 0) {
+                const ec = winErr();
+                closeFd(h);
+                return ec;
+            }
+            if ((info.dwFileAttributes & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                closeFd(h);
+                return -1920; // ERROR_CANT_ACCESS_FILE
+            }
+            if ((info.dwFileAttributes & windows.FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                closeFd(h);
+                return -267; // ERROR_DIRECTORY
+            }
+            if (owned_dir) closeFd(dir);
+            dir = h;
+            owned_dir = true;
+        } else {
+            out.* = h;
+            return 0;
+        }
+    }
+    return E_INVAL;
+}
+
 const Job = struct {
-    root: posix.fd_t,
+    root: Fd,
     rels: []const []const u8,
     offsets: []const u64, // start of each file in the payload
     lengths: []const u64,
@@ -93,37 +194,86 @@ const Job = struct {
 /// usually continues the same file.
 const Cursor = struct {
     idx: usize = std.math.maxInt(usize),
-    fd: posix.fd_t = -1,
+    fd: Fd = INVALID_FD,
 
     fn get(self: *Cursor, job: *const Job, idx: usize) i32 {
-        if (self.idx == idx) return self.fd;
+        if (self.idx == idx) return checkSize(self.fd, job.lengths[idx]);
         self.close();
-        const fd = openRel(job.root, job.rels[idx]);
-        if (fd < 0) return fd;
-        var st: posix.Stat = undefined;
-        const rc = sys.fstat(fd, &st);
-        const code: i32 = if (posix.errno(rc) != .SUCCESS)
-            errnoOf(rc)
-        else if (!posix.S.ISREG(@intCast(st.mode)))
-            E_NOTREG
-        else if (@as(u64, @intCast(st.size)) != job.lengths[idx])
-            E_SHORT
-        else
-            0;
+        var fd: Fd = INVALID_FD;
+        const rc = openRel(job.root, job.rels[idx], &fd);
+        if (rc != 0) return rc;
+        const code = checkSize(fd, job.lengths[idx]);
         if (code != 0) {
-            _ = sys.close(fd);
+            closeFd(fd);
             return code;
         }
         self.idx = idx;
         self.fd = fd;
-        return fd;
+        return 0;
     }
 
     fn close(self: *Cursor) void {
-        if (self.fd >= 0) _ = sys.close(self.fd);
+        if (isOpen(self.fd)) closeFd(self.fd);
         self.* = .{};
     }
 };
+
+fn isOpen(fd: Fd) bool {
+    return fd != INVALID_FD;
+}
+
+/// The opened file must still be a regular file of the manifest's size.
+fn checkSize(fd: Fd, want: u64) i32 {
+    if (comptime is_windows) {
+        var info: windows.BY_HANDLE_FILE_INFORMATION = undefined;
+        if (win_api.GetFileInformationByHandle(fd, &info) == 0) return winErr();
+        if ((info.dwFileAttributes & windows.FILE_ATTRIBUTE_DIRECTORY) != 0) return E_NOTREG;
+        const size: u64 = (@as(u64, info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+        if (size != want) return E_SHORT;
+        return 0;
+    }
+    var st: posix.Stat = undefined;
+    const rc = sys.fstat(fd, &st);
+    if (posix.errno(rc) != .SUCCESS) return errnoOf(rc);
+    if (!posix.S.ISREG(@intCast(st.mode))) return E_NOTREG;
+    if (@as(u64, @intCast(st.size)) != want) return E_SHORT;
+    return 0;
+}
+
+/// Positional read; returns bytes read, 0 on EOF, or a negative error code.
+fn readAt(fd: Fd, ptr: [*]u8, len: usize, off: i64) isize {
+    if (comptime is_windows) {
+        const ev = windows.kernel32.CreateEventExW(
+            null, null, windows.CREATE_EVENT_MANUAL_RESET, windows.EVENT_ALL_ACCESS,
+        ) orelse return winErr();
+        defer windows.CloseHandle(ev);
+        var ov = std.mem.zeroes(windows.OVERLAPPED);
+        ov.DUMMYUNIONNAME.DUMMYSTRUCTNAME.Offset = @truncate(@as(u64, @intCast(off)));
+        ov.DUMMYUNIONNAME.DUMMYSTRUCTNAME.OffsetHigh = @truncate(@as(u64, @intCast(off)) >> 32);
+        ov.hEvent = ev;
+        const chunk: windows.DWORD = @intCast(@min(len, 0x4000_0000));
+        if (windows.kernel32.ReadFile(fd, ptr, chunk, null, &ov) == 0) {
+            const err = windows.GetLastError();
+            if (err == .HANDLE_EOF) return 0;
+            if (err != .IO_PENDING) return -@as(isize, @intCast(@intFromEnum(err)));
+        }
+        var transferred: windows.DWORD = 0;
+        if (windows.kernel32.GetOverlappedResult(fd, &ov, &transferred, windows.TRUE) == 0) {
+            const err = windows.GetLastError();
+            if (err == .HANDLE_EOF) return 0;
+            return -@as(isize, @intCast(@intFromEnum(err)));
+        }
+        return @intCast(transferred);
+    }
+    while (true) {
+        const rc = sys.pread(fd, ptr, len, off);
+        switch (posix.errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .INTR => continue,
+            else => |e| return -@as(isize, @intCast(@intFromEnum(e))),
+        }
+    }
+}
 
 fn readSpan(job: *const Job, cur: *Cursor, start_in: u64, buf: []u8) i32 {
     var start = start_in;
@@ -133,20 +283,15 @@ fn readSpan(job: *const Job, cur: *Cursor, start_in: u64, buf: []u8) i32 {
         const end = job.offsets[idx] + job.lengths[idx];
         const take: usize = @intCast(@min(@as(u64, buf.len - pos), end - start));
         if (take == 0) continue;
-        const fd = cur.get(job, idx);
-        if (fd < 0) return fd;
+        const rc = cur.get(job, idx);
+        if (rc != 0) return rc;
         var done: usize = 0;
         while (done < take) {
             const off: i64 = @intCast(start - job.offsets[idx] + done);
-            const rc = sys.pread(fd, buf[pos + done ..].ptr, take - done, off);
-            switch (posix.errno(rc)) {
-                .SUCCESS => {},
-                .INTR => continue,
-                else => return errnoOf(rc),
-            }
-            const n: usize = @intCast(rc);
+            const n = readAt(cur.fd, buf[pos + done ..].ptr, take - done, off);
+            if (n < 0) return @intCast(n);
             if (n == 0) return E_SHORT;
-            done += n;
+            done += @intCast(n);
         }
         pos += take;
         start += take;
@@ -157,7 +302,7 @@ fn readSpan(job: *const Job, cur: *Cursor, start_in: u64, buf: []u8) i32 {
 fn worker(job: *Job) void {
     const chunk_bytes = job.pieces_per_chunk * job.piece_length;
     const buf = alloc.alloc(u8, @intCast(@min(chunk_bytes, job.total))) catch {
-        job.fail(-@as(i32, @intFromEnum(posix.E.NOMEM)));
+        job.fail(E_NOMEM);
         return;
     };
     defer alloc.free(buf);
@@ -184,7 +329,7 @@ fn worker(job: *Job) void {
 /// below the directory `root` into out[0 .. npieces*20]. Returns the piece
 /// count, or a negative errno / E_* code. `out` must hold ceil(total/piece_length)*20 bytes.
 pub fn hashFiles(
-    root: posix.fd_t,
+    root: Fd,
     rels: []const []const u8,
     lengths: []const u64,
     piece_length: u64,
@@ -192,7 +337,7 @@ pub fn hashFiles(
     out: [*]u8,
 ) i64 {
     if (rels.len == 0 or rels.len != lengths.len or piece_length == 0) return E_BOUNDS;
-    const offsets = alloc.alloc(u64, rels.len) catch return -@as(i32, @intFromEnum(posix.E.NOMEM));
+    const offsets = alloc.alloc(u64, rels.len) catch return E_NOMEM;
     defer alloc.free(offsets);
     var total: u64 = 0;
     for (lengths, 0..) |len, i| {
@@ -233,12 +378,42 @@ pub fn hashFilesAt(
     threads: u32,
     out: [*]u8,
 ) i64 {
-    const dflags: posix.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
-    const rc = sys.openat(posix.AT.FDCWD, root, dflags, @as(posix.mode_t, 0));
-    if (posix.errno(rc) != .SUCCESS) return errnoOf(rc);
-    const root_fd: posix.fd_t = @intCast(rc);
-    defer _ = sys.close(root_fd);
-    const slices = alloc.alloc([]const u8, nfiles) catch return -@as(i32, @intFromEnum(posix.E.NOMEM));
+    var root_fd: Fd = INVALID_FD;
+    if (comptime is_windows) {
+        const root_w = std.unicode.utf8ToUtf16LeAllocZ(alloc, std.mem.span(root)) catch return E_INVAL;
+        defer alloc.free(root_w);
+        const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE;
+        const h = windows.kernel32.CreateFileW(
+            root_w.ptr,
+            windows.FILE_LIST_DIRECTORY | windows.FILE_READ_ATTRIBUTES,
+            share,
+            null,
+            windows.OPEN_EXISTING,
+            windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OPEN_REPARSE_POINT,
+            null,
+        );
+        if (h == windows.INVALID_HANDLE_VALUE) return winErr();
+        var info: windows.BY_HANDLE_FILE_INFORMATION = undefined;
+        if (win_api.GetFileInformationByHandle(h, &info) == 0) {
+            const ec = winErr();
+            closeFd(h);
+            return ec;
+        }
+        if ((info.dwFileAttributes & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 or
+            (info.dwFileAttributes & windows.FILE_ATTRIBUTE_DIRECTORY) == 0)
+        {
+            closeFd(h);
+            return -1920; // ERROR_CANT_ACCESS_FILE
+        }
+        root_fd = h;
+    } else {
+        const dflags: posix.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+        const rc = sys.openat(posix.AT.FDCWD, root, dflags, @as(posix.mode_t, 0));
+        if (posix.errno(rc) != .SUCCESS) return errnoOf(rc);
+        root_fd = @intCast(rc);
+    }
+    defer closeFd(root_fd);
+    const slices = alloc.alloc([]const u8, nfiles) catch return E_NOMEM;
     defer alloc.free(slices);
     for (slices, 0..) |*s, i| s.* = std.mem.span(rels[i]);
     return hashFiles(root_fd, slices, lengths[0..nfiles], piece_length, threads, out);

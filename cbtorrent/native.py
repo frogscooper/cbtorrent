@@ -29,7 +29,7 @@ import threading
 import weakref
 from pathlib import Path
 
-ABI_VERSION = 12
+ABI_VERSION = 13
 BLOCK = 16 * 1024
 READ_LOW_WATER = 1024 * 1024
 WRITE_HIGH_WATER = 1024 * 1024
@@ -132,7 +132,7 @@ _SIGNATURES = {
     "cb_store_read": (_i32, [_vp, _u64, _vp, _sz]),
     "cb_store_rehash": (_i64, [_vp, _u32, _vp, _i32, _c.POINTER(_u32)]),
     "cb_store_close": (_i32, [_vp, _i32]),
-    "cb_store_async_start": (_i32, [_vp, _u32]),
+    "cb_store_async_start": (_i64, [_vp, _u32]),
     "cb_store_submit_write": (_i32, [_vp, _u32, _vp, _sz, _u64]),
     "cb_store_poll_writes": (_u32, [_vp, _c.POINTER(WriteCompletion), _u32]),
     "cb_write_completion_size": (_u32, []),
@@ -191,7 +191,8 @@ _SIGNATURES = {
     "cb_flownet_update_hazard": (_f64, [_vp, _vp, _i32]),
     "cb_reactor_new": (_vp, []),
     "cb_reactor_free": (None, [_vp]),
-    "cb_reactor_fd": (_i32, [_vp]),
+    "cb_reactor_fd": (_i64, [_vp]),
+    "cb_reactor_drain_wake": (None, [_vp]),
     "cb_reactor_add": (_i64, [_vp, _vp, _u64]),
     "cb_reactor_del": (None, [_vp, _vp]),
     "cb_reactor_set_want": (None, [_vp, _vp, _u64]),
@@ -257,12 +258,6 @@ if _MODE not in ("0", "off", "false", "no"):
             raise ImportError(f"CBTORRENT_NATIVE={_MODE} but the native core is unavailable: {error}") from error
 
 _enabled = lib is not None
-# Create hashing walks files with POSIX openat/fstat; Windows uses the Python
-# hasher in metainfo.py until that path grows a Win32 backend.
-supports_create = os.name != "nt"
-# The async writer wakes asyncio through a pipe fd, which ProactorEventLoop
-# cannot watch. Windows verifies and writes pieces synchronously instead.
-supports_async_store = os.name != "nt"
 # Dedicated Zig I/O reactor thread: CBTORRENT_REACTOR=off keeps the old
 # per-connection asyncio reader (useful for A/B measurements and fallback).
 _REACTOR_MODE = os.environ.get("CBTORRENT_REACTOR", "auto").strip().lower() not in (
@@ -508,6 +503,7 @@ class NativeStore:
         self.piece_length = piece_length
         self.total = sum(lengths)
         self._async_loop = None
+        self._async_io = None
         self._async_fd = -1
         self._async_tag = 0
         self._async_inflight = {}
@@ -515,9 +511,6 @@ class NativeStore:
 
     def _start_async(self, loop):
         if self._async_fd >= 0:
-            return
-        if not supports_async_store:
-            self._async_fd = -2  # verified synchronously in submit_write
             return
         if not self._h:
             raise OSError("storage is closed")
@@ -527,7 +520,8 @@ class NativeStore:
             raise error_for(fd)
         self._async_fd = fd
         self._async_loop = loop
-        loop.add_reader(fd, self._on_async_ready)
+        self._async_io = _io_watcher(loop)
+        self._async_io.add_reader(fd, self._on_async_ready)
 
     def _on_async_ready(self):
         handle = self._h
@@ -551,10 +545,6 @@ class NativeStore:
             raise OSError("storage is closed")
         if self._async_fd < 0:
             self._start_async(asyncio.get_running_loop())
-        if self._async_fd == -2:
-            arg, keep = _address(data)
-            callback(index, lib.cb_store_verify_write(self._h, index, arg, len(data)))
-            return
         arg, keep = _address(data)
         self._async_tag += 1
         tag = self._async_tag
@@ -602,12 +592,13 @@ class NativeStore:
         return self._h
 
     def close(self, *, sync=False):
-        if self._async_fd >= 0 and self._async_loop is not None:
+        if self._async_fd >= 0 and self._async_io is not None:
             try:
-                self._async_loop.remove_reader(self._async_fd)
+                self._async_io.remove_reader(self._async_fd)
             except Exception:
                 pass
             self._async_fd = -1
+            self._async_io = None
             self._async_loop = None
         handle, self._h = self._h, None
         if handle:
@@ -646,7 +637,8 @@ class _Reactor:
         self._in_callback = False
         self._close_pending = False
         self._closed = False
-        loop.add_reader(self._fd, self._on_readable)
+        self._io = _io_watcher(loop)
+        self._io.add_reader(self._fd, self._on_readable)
 
     def add(self, conn):
         rid = lib.cb_reactor_add(self._h, conn._h, conn._read_want)
@@ -671,13 +663,7 @@ class _Reactor:
     def _on_readable(self):
         if self._closed:
             return
-        try:
-            while os.read(self._fd, 4096):
-                pass
-        except (BlockingIOError, InterruptedError):
-            pass
-        except OSError:
-            return
+        lib.cb_reactor_drain_wake(self._h)
         self._in_callback = True
         try:
             while self._h is not None:
@@ -710,7 +696,7 @@ class _Reactor:
         self._closed = True
         self._close_pending = False
         try:
-            self._loop.remove_reader(self._fd)
+            self._io.remove_reader(self._fd)
         except (ValueError, OSError, RuntimeError):
             pass
         handle, self._h = self._h, None

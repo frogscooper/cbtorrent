@@ -4,6 +4,17 @@ Versions follow the `version` in `pyproject.toml`. Pull-request numbers link to
 [docs/PR_NOTES.md](docs/PR_NOTES.md) where a short explanation exists. The project
 is pre-1.0 and experimental: minor versions may change CLI flags and report formats.
 
+## Unreleased
+
+### Added
+
+- Windows parity for the native data plane: the dedicated reactor thread now
+  runs on Windows (`WSAPoll` over sockets, wake/control channels from loopback
+  socket pairs), native create hashing uses the Win32 file walk and overlapped
+  positional reads, and the async verify-and-write pool wakes Python through a
+  socket pair registered with the event loop. `cb_store_async_start` and
+  `cb_reactor_fd` return 64-bit handles (ABI 13).
+
 ## 0.4.0 - 2026-12-04
 
 ### Added

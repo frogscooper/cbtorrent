@@ -294,7 +294,7 @@ def piece_hashes(root, inputs, piece_length, *, threads=None):
     if not sum(length for _, length in inputs):
         return b""
     threads = _hash_threads() if threads is None else max(1, threads)
-    if native.active() and native.supports_create:
+    if native.active():
         return _native_hashes(root, inputs, piece_length, threads)
     try:
         return _python_hashes(root, inputs, piece_length, threads)

@@ -1111,7 +1111,7 @@ fn testPiece(size: u32, data: []u8, rb: []u8, fb: []u8) PieceState {
     return .{ .data = data.ptr, .recv_bits = rb.ptr, .inflight_bits = fb.ptr, .received_bytes = 0, .last_progress = 0, .size = size, .nblocks = nb, .recv_count = 0, .inflight_count = 0, .raced = 0, ._pad = 0 };
 }
 
-fn testClose(s: Socket) void {
+pub fn testClose(s: Socket) void {
     if (comptime is_windows) {
         _ = ws2.closesocket(s);
     } else {
@@ -1119,7 +1119,7 @@ fn testClose(s: Socket) void {
     }
 }
 
-fn testSocketPair() ![2]Socket {
+pub fn testSocketPair() ![2]Socket {
     if (comptime is_windows) {
         var wsa: ws2.WSADATA = undefined;
         _ = ws2.WSAStartup(0x0202, &wsa);
@@ -1163,7 +1163,7 @@ fn testSocketPair() ![2]Socket {
     return fds;
 }
 
-fn testWrite(s: Socket, data: []const u8) isize {
+pub fn testWrite(s: Socket, data: []const u8) isize {
     if (comptime is_windows) {
         const rc = ws2.send(s, @ptrCast(data.ptr), @intCast(data.len), 0);
         return if (rc == ws2.SOCKET_ERROR) -1 else @intCast(rc);
@@ -1171,7 +1171,7 @@ fn testWrite(s: Socket, data: []const u8) isize {
     return sys.write(s, data.ptr, data.len);
 }
 
-fn testWriteAll(s: Socket, data: []const u8) usize {
+pub fn testWriteAll(s: Socket, data: []const u8) usize {
     var sent: usize = 0;
     var spins: usize = 0;
     while (sent < data.len and spins < 1000) : (spins += 1) {
@@ -1185,7 +1185,7 @@ fn testWriteAll(s: Socket, data: []const u8) usize {
     return sent;
 }
 
-fn testReadExact(s: Socket, out: []u8) usize {
+pub fn testReadExact(s: Socket, out: []u8) usize {
     var got: usize = 0;
     var spins: usize = 0;
     while (got < out.len and spins < 1000) : (spins += 1) {

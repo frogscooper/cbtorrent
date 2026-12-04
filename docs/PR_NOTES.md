@@ -1168,3 +1168,23 @@ per-socket poller, Python create hashing, and synchronous verify-and-write.
 **Try yourself:** Run `python -m cbtorrent.native wheel --target windows` and
 inspect `dist/cbtorrent-*-py3-none-win_amd64.whl` to verify `cbcore.dll` and
 its `RECORD` hashes.
+
+## Windows parity for the native data plane
+
+**What changed:** The three native services that still fell back to Python on
+Windows - the reactor thread, create hashing, and the async write pool - now
+run natively there too.
+
+**How it works:** `store.zig` gains a `NotifyFd` abstraction: pipes on POSIX,
+non-blocking loopback TCP socket pairs on Windows, since the Proactor loop only
+watches sockets. `reactor.zig` waits with `WSAPoll` (same shape as `poll`) and
+drains its wake/control channels through that abstraction. `create.zig` reuses
+the storage backend's Win32 path walk and overlapped `ReadFile` for positional
+reads. `cb_store_async_start` and `cb_reactor_fd` now return 64-bit handles
+(ABI 13), and Python registers the wake socket with `_SocketPoller`.
+
+**Read first:** `notifyPair` and `winSocketPair` in `native/src/store.zig`,
+`runWSAPoll` in `native/src/reactor.zig`, and `readAt` in `native/src/create.zig`.
+
+**Try yourself:** On Windows, run `python -m cbtorrent.native` and start a
+download; `CBTORRENT_REACTOR=off` should still work as the fallback.

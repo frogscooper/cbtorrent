@@ -8,64 +8,15 @@ const conn = @import("conn.zig");
 const rc4 = @import("rc4.zig");
 const flownet = @import("flownet.zig");
 
-const is_windows = builtin.os.tag == .windows;
-const E_NOT_SUPPORTED: i32 = if (is_windows) -50 else -@as(i32, @intFromEnum(std.posix.E.OPNOTSUPP));
-
-/// Create hashing walks files with POSIX openat/fstat. Windows keeps the
-/// pure-Python hasher (metainfo.py) until that path grows a Win32 backend.
-const create = if (is_windows) struct {
-    pub fn hashFilesAt(
-        _: [*:0]const u8,
-        _: u32,
-        _: [*]const [*:0]const u8,
-        _: [*]const u64,
-        _: u64,
-        _: u32,
-        _: [*]u8,
-    ) i64 {
-        return E_NOT_SUPPORTED;
-    }
-} else @import("create.zig");
-
-/// The reactor thread uses self-pipes and poll/epoll. On Windows, Python uses
-/// the per-socket `_SocketPoller` bridge instead, so these exports are stubs.
-const reactor = if (is_windows) struct {
-    pub const Reactor = struct {
-        pub const Event = extern struct {
-            id: u64,
-            result: i64,
-        };
-
-        wake: [2]i32 = .{ -1, -1 },
-
-        pub fn create() ?*Reactor {
-            return null;
-        }
-
-        pub fn destroy(_: *Reactor) void {}
-
-        pub fn add(_: *Reactor, _: *Conn, _: usize) i64 {
-            return -1;
-        }
-
-        pub fn remove(_: *Reactor, _: *Conn) void {}
-
-        pub fn setWant(_: *Reactor, _: *Conn, _: usize) void {}
-
-        pub fn poll(_: *Reactor, _: []Reactor.Event) usize {
-            return 0;
-        }
-    };
-
-    pub const Event = Reactor.Event;
-} else @import("reactor.zig");
+const create = @import("create.zig");
+const reactor = @import("reactor.zig");
 
 const Store = store.Store;
 const Conn = conn.Conn;
 const PieceState = conn.PieceState;
 const Event = conn.Event;
 
-pub const ABI_VERSION: u32 = 12;
+pub const ABI_VERSION: u32 = 13;
 
 const E_NOMEM: i32 = if (builtin.os.tag == .windows) -14 else -@as(i32, @intFromEnum(std.posix.E.NOMEM));
 
@@ -164,7 +115,7 @@ export fn cb_store_close(s: *Store, sync: i32) i32 {
     return s.syncClose(sync != 0);
 }
 
-export fn cb_store_async_start(s: *Store, threads: u32) i32 {
+export fn cb_store_async_start(s: *Store, threads: u32) i64 {
     return s.asyncStart(threads);
 }
 
@@ -465,9 +416,15 @@ export fn cb_reactor_free(r: *reactor.Reactor) void {
     r.destroy();
 }
 
-/// Read end of the self-pipe Python registers with its event loop.
-export fn cb_reactor_fd(r: *reactor.Reactor) i32 {
-    return r.wake[0];
+/// Read end of the wake channel Python registers with its event loop
+/// (a pipe fd on POSIX, a UDP socket handle on Windows).
+export fn cb_reactor_fd(r: *reactor.Reactor) i64 {
+    return r.wakeFd();
+}
+
+/// Discard pending wake bytes; Python calls this when the wake fd is readable.
+export fn cb_reactor_drain_wake(r: *reactor.Reactor) void {
+    r.drainWake();
 }
 
 export fn cb_reactor_add(r: *reactor.Reactor, c: *Conn, want: u64) i64 {
