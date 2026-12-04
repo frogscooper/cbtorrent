@@ -271,7 +271,8 @@ def _python_hashes(root, inputs, piece_length, threads):
 def _source_error(error):
     """Map an OSError from reopening a payload file to the create() error, or None."""
     code = getattr(error, "errno", None)
-    if code == errno_mod.ELOOP:
+    # ELOOP on POSIX; ERROR_CANT_ACCESS_FILE when the Win32 walk hits a reparse point.
+    if code == errno_mod.ELOOP or getattr(error, "winerror", None) == 1920:
         return ValueError("payload path must not be a symbolic link")
     if code in (errno_mod.ENOTDIR, errno_mod.ENOENT) or str(error) == native.SHORT_ERROR:
         return ValueError("source changed while creating torrent")
