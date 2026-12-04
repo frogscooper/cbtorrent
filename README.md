@@ -46,12 +46,14 @@ python -m pip install -e .
 cbtorrent --help
 ```
 
-Optional native data plane (needs [Zig 0.15](https://ziglang.org/download/); Linux
-and other POSIX systems):
+Optional native data plane (needs [Zig 0.15.x](https://ziglang.org/download/); the
+build is pinned there and Zig 0.16 is not supported yet. Supported on Linux,
+macOS, and Windows):
 
 ```bash
-python -m cbtorrent.native build   # zig build -Doptimize=ReleaseFast, copied into cbtorrent/_native/
-python -m cbtorrent.native         # shows whether it loaded and whether SHA-NI is in use
+python -m cbtorrent.native build                       # zig build -Doptimize=ReleaseFast, copied into cbtorrent/_native/
+python -m cbtorrent.native                             # shows whether it loaded and whether SHA-NI is in use
+python -m cbtorrent.native wheel --target windows      # cross-builds py3-none-win_amd64 and win_arm64 wheels into dist/
 ```
 
 ## Native core (Zig)
@@ -75,6 +77,18 @@ stale (it checks an ABI version); `CBTORRENT_NATIVE_LIB` points at a specific
 build. MSE-encrypted and uTP connections use the Python transport and framing;
 encrypted connections still get the native RC4 cipher, tested byte for byte
 against the pure-Python cipher and the RFC 6229 vectors.
+
+On Windows, `cbcore.dll` uses Winsock2 (`ws2_32`) for socket I/O and overlapped
+Win32/NT file handles for concurrent positional storage I/O and reparse-point
+checks. Because Windows's default `ProactorEventLoop` lacks `add_reader` and
+`add_writer`, `cbtorrent/native.py` attaches a lightweight `_SocketPoller`
+readiness bridge automatically; `SelectorEventLoop` and POSIX loops register
+directly. The reactor thread, native create hashing, and the async writer still
+need POSIX self-pipes, so Windows falls back to the per-socket poller, the
+Python create hasher, and synchronous verify-and-write. Platform wheels
+(`py3-none-win_amd64`, `py3-none-win_arm64`, and POSIX targets) can be built or
+cross-compiled from any host with Zig 0.15 via
+`python -m cbtorrent.native wheel --target windows`.
 
 Safety rules match the Python path: nothing is written before its SHA-1 matches;
 files below the storage root are opened component by component with `O_NOFOLLOW`

@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from cbtorrent import native
 from cbtorrent.client import download
@@ -189,7 +190,12 @@ class NativeStorageTests(unittest.TestCase):
             for child in sub.iterdir():
                 child.unlink()
             sub.rmdir()
-            sub.symlink_to(outside, target_is_directory=True)
+            try:
+                sub.symlink_to(outside, target_is_directory=True)
+            except OSError as error:
+                if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+                    self.skipTest("Windows symlink privilege not enabled")
+                raise
             index = (70_000 + 10) // torrent.piece_length + 1  # lies inside sub/b.bin
             with self.assertRaises(OSError):
                 store.write(index, self._piece(torrent, payload, index))
@@ -207,6 +213,15 @@ class NativeStorageTests(unittest.TestCase):
                 store.write(0, self._piece(torrent, payload, 0))
         finally:
             store.close()
+
+    def test_create_falls_back_to_python_hashing(self):
+        folder = self.root / "payload"
+        folder.mkdir()
+        (folder / "a.bin").write_bytes(random.Random(4).randbytes(100_000))
+        native_torrent = create(folder, self.root / "native.torrent", piece_length=32768)
+        with mock.patch.object(native, "supports_create", False):
+            python_torrent = create(folder, self.root / "python.torrent", piece_length=32768)
+        self.assertEqual(native_torrent.hashes, python_torrent.hashes)
 
     def test_file_source_reports_lowest_corrupt_piece(self):
         src = self.root / "seed.bin"
@@ -458,6 +473,23 @@ class NativeConnectionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(results[1], 1)
                 self.assertIn(0, storage.verified)
                 self.assertNotIn(1, storage.verified)
+            finally:
+                storage.close()
+
+    async def test_async_store_falls_back_to_sync_without_writer(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            src = root / "src.bin"
+            payload = b"A" * 32768
+            src.write_bytes(payload)
+            torrent = create(src, root / "t.torrent", piece_length=32768)
+            storage = Storage(torrent, root / "out.bin")
+            try:
+                results = []
+                with mock.patch.object(native, "supports_async_store", False):
+                    storage.submit_native_write(0, payload, lambda idx, rc: results.append((idx, rc)))
+                self.assertEqual(results, [(0, 0)])
+                self.assertIn(0, storage.verified)
             finally:
                 storage.close()
 
@@ -1128,6 +1160,39 @@ class _null:
         return False
 
 
+@NEEDS_NATIVE
+class NativeSocketPollerTests(unittest.IsolatedAsyncioTestCase):
+    """Exercise the _SocketPoller readiness bridge used on Windows ProactorEventLoop."""
+
+    async def test_download_through_socket_poller_bridge(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = random.Random(42).randbytes(256 * 1024 + 321)
+            src = root / "poller.bin"
+            src.write_bytes(payload)
+            torrent = create(src, root / "poller.torrent", piece_length=32768)
+            loop = asyncio.get_running_loop()
+            poller = native._SocketPoller(loop)
+            with mock.patch.object(native, "_io_watcher", return_value=poller):
+                source = FileSource(torrent, src)
+                server = SeedServer(torrent, source)
+                port = await server.start()
+                try:
+                    out = root / "out.bin"
+                    report = await download(
+                        torrent, [("127.0.0.1", port)], out,
+                        concurrency=2, max_connections=2, timeout=10.0,
+                    )
+                    self.assertTrue(report["complete"])
+                    self.assertTrue(report["native_core"])
+                    self.assertEqual(out.read_bytes(), payload)
+                finally:
+                    await server.close()
+                    source.close()
+
+
 class NativeLoaderTests(unittest.TestCase):
     def test_status_reports_mode(self):
         status = native.status()
@@ -1136,6 +1201,46 @@ class NativeLoaderTests(unittest.TestCase):
             self.assertTrue(status["active"])
         with native.disabled():
             self.assertFalse(native.active())
+
+    def test_wheel_builder_packs_windows_dll_and_valid_record(self):
+        import base64
+        import zipfile
+        from unittest import mock
+
+        fake_dll = b"MZ" + b"\x00" * 62
+
+        def fake_run(cmd, cwd=None, check=False):
+            prefix = Path(cmd[cmd.index("--prefix") + 1])
+            (prefix / "bin").mkdir(parents=True, exist_ok=True)
+            (prefix / "bin" / "cbcore.dll").write_bytes(fake_dll)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(native, "_find_zig", return_value="zig"), \
+                 mock.patch.object(native.subprocess, "run", side_effect=fake_run):
+                whl = native.build_wheel("win_amd64", out_dir=tmp)
+            self.assertTrue(whl.name.endswith("-py3-none-win_amd64.whl"))
+            with zipfile.ZipFile(whl) as zf:
+                names = set(zf.namelist())
+                self.assertIn("cbtorrent/_native/cbcore.dll", names)
+                self.assertEqual(zf.read("cbtorrent/_native/cbcore.dll"), fake_dll)
+                self.assertFalse(any(n.endswith((".so", ".dylib")) for n in names))
+                wheel_files = [n for n in names if n.endswith(".dist-info/WHEEL")]
+                self.assertEqual(len(wheel_files), 1)
+                wheel_text = zf.read(wheel_files[0]).decode("utf-8")
+                self.assertIn("Tag: py3-none-win_amd64", wheel_text)
+                self.assertIn("Root-Is-Purelib: false", wheel_text)
+                record_path = wheel_files[0].replace("/WHEEL", "/RECORD")
+                for line in zf.read(record_path).decode("utf-8").splitlines():
+                    arcname, digest_field, size_field = line.split(",")
+                    if arcname == record_path:
+                        self.assertEqual((digest_field, size_field), ("", ""))
+                        continue
+                    raw = zf.read(arcname)
+                    expected = "sha256=" + base64.urlsafe_b64encode(
+                        hashlib.sha256(raw).digest()
+                    ).rstrip(b"=").decode("ascii")
+                    self.assertEqual(digest_field, expected, arcname)
+                    self.assertEqual(int(size_field), len(raw), arcname)
 
 
 if __name__ == "__main__":

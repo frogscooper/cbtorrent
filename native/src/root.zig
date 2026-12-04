@@ -1,20 +1,73 @@
 //! C ABI of libcbcore. Python binds these through ctypes in cbtorrent/native.py.
 //! Bump ABI_VERSION whenever a signature or a shared struct layout changes.
 const std = @import("std");
+const builtin = @import("builtin");
 const sha1 = @import("sha1.zig");
 const store = @import("store.zig");
 const conn = @import("conn.zig");
 const rc4 = @import("rc4.zig");
-const create = @import("create.zig");
 const flownet = @import("flownet.zig");
-const reactor = @import("reactor.zig");
+
+const is_windows = builtin.os.tag == .windows;
+const E_NOT_SUPPORTED: i32 = if (is_windows) -50 else -@as(i32, @intFromEnum(std.posix.E.OPNOTSUPP));
+
+/// Create hashing walks files with POSIX openat/fstat. Windows keeps the
+/// pure-Python hasher (metainfo.py) until that path grows a Win32 backend.
+const create = if (is_windows) struct {
+    pub fn hashFilesAt(
+        _: [*:0]const u8,
+        _: u32,
+        _: [*]const [*:0]const u8,
+        _: [*]const u64,
+        _: u64,
+        _: u32,
+        _: [*]u8,
+    ) i64 {
+        return E_NOT_SUPPORTED;
+    }
+} else @import("create.zig");
+
+/// The reactor thread uses self-pipes and poll/epoll. On Windows, Python uses
+/// the per-socket `_SocketPoller` bridge instead, so these exports are stubs.
+const reactor = if (is_windows) struct {
+    pub const Reactor = struct {
+        pub const Event = extern struct {
+            id: u64,
+            result: i64,
+        };
+
+        wake: [2]i32 = .{ -1, -1 },
+
+        pub fn create() ?*Reactor {
+            return null;
+        }
+
+        pub fn destroy(_: *Reactor) void {}
+
+        pub fn add(_: *Reactor, _: *Conn, _: usize) i64 {
+            return -1;
+        }
+
+        pub fn remove(_: *Reactor, _: *Conn) void {}
+
+        pub fn setWant(_: *Reactor, _: *Conn, _: usize) void {}
+
+        pub fn poll(_: *Reactor, _: []Reactor.Event) usize {
+            return 0;
+        }
+    };
+
+    pub const Event = Reactor.Event;
+} else @import("reactor.zig");
 
 const Store = store.Store;
 const Conn = conn.Conn;
 const PieceState = conn.PieceState;
 const Event = conn.Event;
 
-pub const ABI_VERSION: u32 = 11;
+pub const ABI_VERSION: u32 = 12;
+
+const E_NOMEM: i32 = if (builtin.os.tag == .windows) -14 else -@as(i32, @intFromEnum(std.posix.E.NOMEM));
 
 export fn cb_abi_version() u32 {
     return ABI_VERSION;
@@ -129,8 +182,8 @@ export fn cb_write_completion_size() u32 {
 
 // ------------------------------------------------------------------- conn
 
-export fn cb_conn_new(fd: i32, frame_limit: u32) ?*Conn {
-    return Conn.create(fd, frame_limit);
+export fn cb_conn_new(fd: i64, frame_limit: u32) ?*Conn {
+    return Conn.create(conn.socketFromInt(fd), frame_limit);
 }
 
 export fn cb_conn_free(c: *Conn) void {
@@ -185,7 +238,7 @@ export fn cb_conn_set_ciphers(c: *Conn, rx: ?*const rc4.Rc4, tx: ?*const rc4.Rc4
 
 /// Prepend plaintext in front of the unread receive buffer. 0 or -ENOMEM.
 export fn cb_conn_unread(c: *Conn, data: [*]const u8, len: usize) i32 {
-    return if (c.unread(data[0..len])) 0 else -@as(i32, @intFromEnum(std.posix.E.NOMEM));
+    return if (c.unread(data[0..len])) 0 else E_NOMEM;
 }
 
 export fn cb_conn_write(c: *Conn, data: [*]const u8, len: usize) i64 {
@@ -224,7 +277,7 @@ export fn cb_conn_pending_get(c: *Conn, index: u32, offset: u32) i64 {
 }
 
 export fn cb_conn_pending_put(c: *Conn, index: u32, offset: u32, len: u32, sent: f64) i32 {
-    c.pending.put(std.heap.c_allocator, (@as(u64, index) << 32) | offset, .{ .len = len, .sent = sent }) catch return -12;
+    c.pending.put(std.heap.c_allocator, (@as(u64, index) << 32) | offset, .{ .len = len, .sent = sent }) catch return E_NOMEM;
     return 0;
 }
 

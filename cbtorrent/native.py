@@ -19,6 +19,7 @@ import ctypes
 import errno as errno_mod
 import math
 import os
+import select
 import shutil
 import socket
 import struct
@@ -28,7 +29,7 @@ import threading
 import weakref
 from pathlib import Path
 
-ABI_VERSION = 11
+ABI_VERSION = 12
 BLOCK = 16 * 1024
 READ_LOW_WATER = 1024 * 1024
 WRITE_HIGH_WATER = 1024 * 1024
@@ -46,7 +47,7 @@ SERVE_ALL = 0xFFFF_FFFF
 SERVE_BUDGET_FRAMES = 256
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
-_LIB_NAMES = ("libcbcore.so", "libcbcore.dylib")
+_LIB_NAMES = ("cbcore.dll",) if os.name == "nt" else ("libcbcore.so", "libcbcore.dylib")
 
 _c = ctypes
 _u32, _u64, _i32, _i64, _f64 = _c.c_uint32, _c.c_uint64, _c.c_int32, _c.c_int64, _c.c_double
@@ -135,7 +136,7 @@ _SIGNATURES = {
     "cb_store_submit_write": (_i32, [_vp, _u32, _vp, _sz, _u64]),
     "cb_store_poll_writes": (_u32, [_vp, _c.POINTER(WriteCompletion), _u32]),
     "cb_write_completion_size": (_u32, []),
-    "cb_conn_new": (_vp, [_i32, _u32]),
+    "cb_conn_new": (_vp, [_i64, _u32]),
     "cb_conn_free": (None, [_vp]),
     "cb_conn_mark_closed": (None, [_vp]),
     "cb_conn_set_frame_limit": (None, [_vp, _u32]),
@@ -205,13 +206,12 @@ def _candidates():
         return
     for name in _LIB_NAMES:
         yield _PACKAGE_DIR / "_native" / name
+    out_sub = "bin" if os.name == "nt" else "lib"
     for name in _LIB_NAMES:
-        yield _PACKAGE_DIR.parent / "zig-out" / "lib" / name
+        yield _PACKAGE_DIR.parent / "zig-out" / out_sub / name
 
 
 def _load():
-    if os.name != "posix":
-        raise OSError("the native core needs a POSIX selector event loop")
     tried = []
     for path in _candidates():
         if not path.is_file():
@@ -257,6 +257,12 @@ if _MODE not in ("0", "off", "false", "no"):
             raise ImportError(f"CBTORRENT_NATIVE={_MODE} but the native core is unavailable: {error}") from error
 
 _enabled = lib is not None
+# Create hashing walks files with POSIX openat/fstat; Windows uses the Python
+# hasher in metainfo.py until that path grows a Win32 backend.
+supports_create = os.name != "nt"
+# The async writer wakes asyncio through a pipe fd, which ProactorEventLoop
+# cannot watch. Windows verifies and writes pieces synchronously instead.
+supports_async_store = os.name != "nt"
 # Dedicated Zig I/O reactor thread: CBTORRENT_REACTOR=off keeps the old
 # per-connection asyncio reader (useful for A/B measurements and fallback).
 _REACTOR_MODE = os.environ.get("CBTORRENT_REACTOR", "auto").strip().lower() not in (
@@ -313,6 +319,10 @@ def error_for(code: int, filename=None) -> Exception:
         kind, text = known
         return kind(text)
     number = -code
+    if os.name == "nt":
+        if filename is None:
+            return ctypes.WinError(number)
+        return OSError(0, ctypes.FormatError(number), str(filename), number)
     error = OSError(number, os.strerror(number))  # maps to ConnectionResetError etc.
     if filename is not None:
         error.filename = str(filename)
@@ -506,6 +516,9 @@ class NativeStore:
     def _start_async(self, loop):
         if self._async_fd >= 0:
             return
+        if not supports_async_store:
+            self._async_fd = -2  # verified synchronously in submit_write
+            return
         if not self._h:
             raise OSError("storage is closed")
         threads = min(4, max(2, os.cpu_count() or 2))
@@ -538,6 +551,10 @@ class NativeStore:
             raise OSError("storage is closed")
         if self._async_fd < 0:
             self._start_async(asyncio.get_running_loop())
+        if self._async_fd == -2:
+            arg, keep = _address(data)
+            callback(index, lib.cb_store_verify_write(self._h, index, arg, len(data)))
+            return
         arg, keep = _address(data)
         self._async_tag += 1
         tag = self._async_tag
@@ -712,6 +729,226 @@ def _reactor_for(loop):
 
 # -------------------------------------------------------------- connection
 
+_POLLERS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _SocketPoller]" = weakref.WeakKeyDictionary()
+
+
+class _SocketPoller:
+    """Readiness bridge for event loops without add_reader/add_writer (Windows ProactorEventLoop).
+
+    Watches registered socket handles on one background thread with select()
+    and schedules callbacks onto the owning loop via call_soon_threadsafe().
+    Each ready handle is disarmed while its callback is pending so select()
+    never busy-spins, and the thread exits once no handles remain.
+    """
+
+    def __init__(self, loop):
+        self._loop = loop
+        self._lock = threading.Lock()
+        self._readers = {}
+        self._writers = {}
+        self._pending_r = set()
+        self._pending_w = set()
+        self._gen = 0
+        self._wake_r = None
+        self._wake_w = None
+        self._thread = None
+
+    def _ensure_started_locked(self):
+        if self._thread is not None and self._thread.is_alive():
+            return
+        r_sock, w_sock = socket.socketpair()
+        r_sock.setblocking(False)
+        w_sock.setblocking(False)
+        self._wake_r, self._wake_w = r_sock, w_sock
+        thread = threading.Thread(target=self._run, name="cbcore-poller", daemon=True)
+        self._thread = thread
+        thread.start()
+
+    def _teardown_locked(self):
+        for sock in (self._wake_r, self._wake_w):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        self._wake_r = None
+        self._wake_w = None
+        self._thread = None
+
+    def _poke_locked(self):
+        sock = self._wake_w
+        if sock is not None:
+            try:
+                sock.send(b"\x00")
+            except OSError:
+                pass
+
+    def add_reader(self, fd, callback):
+        with self._lock:
+            self._gen += 1
+            self._readers[fd] = (callback, self._gen)
+            self._pending_r.discard(fd)
+            self._ensure_started_locked()
+            self._poke_locked()
+
+    def remove_reader(self, fd):
+        with self._lock:
+            removed = self._readers.pop(fd, None) is not None
+            self._pending_r.discard(fd)
+            if removed:
+                self._poke_locked()
+            return removed
+
+    def add_writer(self, fd, callback):
+        with self._lock:
+            self._gen += 1
+            self._writers[fd] = (callback, self._gen)
+            self._pending_w.discard(fd)
+            self._ensure_started_locked()
+            self._poke_locked()
+
+    def remove_writer(self, fd):
+        with self._lock:
+            removed = self._writers.pop(fd, None) is not None
+            self._pending_w.discard(fd)
+            if removed:
+                self._poke_locked()
+            return removed
+
+    def _dispatch_read(self, fd, callback, gen):
+        with self._lock:
+            entry = self._readers.get(fd)
+            if entry is None or entry[1] != gen:
+                self._pending_r.discard(fd)
+                return
+        try:
+            callback()
+        finally:
+            with self._lock:
+                self._pending_r.discard(fd)
+                if fd in self._readers:
+                    self._poke_locked()
+
+    def _dispatch_write(self, fd, callback, gen):
+        with self._lock:
+            entry = self._writers.get(fd)
+            if entry is None or entry[1] != gen:
+                self._pending_w.discard(fd)
+                return
+        try:
+            callback()
+        finally:
+            with self._lock:
+                self._pending_w.discard(fd)
+                if fd in self._writers:
+                    self._poke_locked()
+
+    def _probe_bad_fds(self):
+        with self._lock:
+            r_items = list(self._readers.items())
+            w_items = list(self._writers.items())
+        for fd, (cb, gen) in r_items:
+            try:
+                select.select([fd], [], [], 0)
+            except OSError:
+                with self._lock:
+                    if self._readers.get(fd) == (cb, gen):
+                        self._pending_r.add(fd)
+                        self._readers.pop(fd, None)
+                try:
+                    self._loop.call_soon_threadsafe(cb)
+                except RuntimeError:
+                    return
+        for fd, (cb, gen) in w_items:
+            try:
+                select.select([], [fd], [], 0)
+            except OSError:
+                with self._lock:
+                    if self._writers.get(fd) == (cb, gen):
+                        self._pending_w.add(fd)
+                        self._writers.pop(fd, None)
+                try:
+                    self._loop.call_soon_threadsafe(cb)
+                except RuntimeError:
+                    return
+
+    def _run(self):
+        idle_rounds = 0
+        while True:
+            with self._lock:
+                if self._loop.is_closed() or self._wake_r is None:
+                    self._teardown_locked()
+                    return
+                wake_r = self._wake_r
+                wake_fd = wake_r.fileno()
+                rlist = [wake_fd] + [fd for fd in self._readers if fd not in self._pending_r]
+                wlist = [fd for fd in self._writers if fd not in self._pending_w]
+                xlist = wlist
+                idle = not self._readers and not self._writers
+            try:
+                readable, writable, exceptional = select.select(rlist, wlist, xlist, 0.1 if idle else 0.5)
+            except OSError:
+                self._probe_bad_fds()
+                continue
+            if wake_fd in readable:
+                try:
+                    while wake_r.recv(4096):
+                        pass
+                except OSError:
+                    pass
+            if not readable and not writable and not exceptional:
+                with self._lock:
+                    if self._loop.is_closed() or (not self._readers and not self._writers and idle_rounds >= 1):
+                        self._teardown_locked()
+                        return
+                    if not self._readers and not self._writers:
+                        idle_rounds += 1
+                continue
+            idle_rounds = 0
+            to_fire_r = []
+            to_fire_w = []
+            with self._lock:
+                if self._loop.is_closed():
+                    self._teardown_locked()
+                    return
+                for fd in readable:
+                    if fd == wake_fd:
+                        continue
+                    entry = self._readers.get(fd)
+                    if entry is not None and fd not in self._pending_r:
+                        self._pending_r.add(fd)
+                        to_fire_r.append((fd, entry[0], entry[1]))
+                for fd in set(writable) | set(exceptional):
+                    entry = self._writers.get(fd)
+                    if entry is not None and fd not in self._pending_w:
+                        self._pending_w.add(fd)
+                        to_fire_w.append((fd, entry[0], entry[1]))
+            for fd, cb, gen in to_fire_r:
+                try:
+                    self._loop.call_soon_threadsafe(self._dispatch_read, fd, cb, gen)
+                except RuntimeError:
+                    with self._lock:
+                        self._teardown_locked()
+                    return
+            for fd, cb, gen in to_fire_w:
+                try:
+                    self._loop.call_soon_threadsafe(self._dispatch_write, fd, cb, gen)
+                except RuntimeError:
+                    with self._lock:
+                        self._teardown_locked()
+                    return
+
+
+def _io_watcher(loop):
+    if isinstance(loop, asyncio.SelectorEventLoop) or (os.name == "posix" and hasattr(loop, "add_reader")):
+        return loop
+    poller = _POLLERS.get(loop)
+    if poller is None:
+        poller = _SocketPoller(loop)
+        _POLLERS[loop] = poller
+    return poller
+
+
 class NativeConnection:
     """A TCP connection whose bytes live in the Zig core.
 
@@ -725,6 +962,7 @@ class NativeConnection:
             raise MemoryError("cannot allocate native connection")
         self._h = handle
         self._loop = loop
+        self._io = _io_watcher(loop)
         self._sock = sock
         self._fd = sock.fileno()
         self._eof = False
@@ -786,7 +1024,7 @@ class NativeConnection:
                     self._reactor = reactor
                     self._reading = True
                     return
-            self._loop.add_reader(self._fd, self._on_readable)
+            self._io.add_reader(self._fd, self._on_readable)
             self._reading = True
 
     def _stop_reading(self):
@@ -796,7 +1034,7 @@ class NativeConnection:
             if reactor is not None:
                 reactor.remove(self)
             else:
-                self._loop.remove_reader(self._fd)
+                self._io.remove_reader(self._fd)
 
     def _wake_reader(self):
         waiter = self._read_waiter
@@ -879,13 +1117,13 @@ class NativeConnection:
             return
         if queued > 0:
             if not self._writing and not self._finalized:
-                self._loop.add_writer(self._fd, self._on_writable)
+                self._io.add_writer(self._fd, self._on_writable)
                 self._writing = True
             if queued > WRITE_HIGH_WATER:
                 self.write_paused = True
         else:
             if self._writing:
-                self._loop.remove_writer(self._fd)
+                self._io.remove_writer(self._fd)
                 self._writing = False
             if self._closing:
                 self._finalize()
@@ -907,7 +1145,7 @@ class NativeConnection:
         self.on_data = None
         self._stop_reading()
         if self._writing:
-            self._loop.remove_writer(self._fd)
+            self._io.remove_writer(self._fd)
             self._writing = False
         if self._close_timer is not None:
             self._close_timer.cancel()
@@ -1352,9 +1590,10 @@ class NativeServer:
 
     def __init__(self, loop, sock, callback):
         self._loop, self._sock, self._callback = loop, sock, callback
+        self._io = _io_watcher(loop)
         self.sockets = (sock,)
         self._open = True
-        loop.add_reader(sock.fileno(), self._on_accept)
+        self._io.add_reader(sock.fileno(), self._on_accept)
 
     def _on_accept(self):
         for _ in range(64):
@@ -1381,7 +1620,7 @@ class NativeServer:
     def close(self):
         if self._open:
             self._open = False
-            self._loop.remove_reader(self._sock.fileno())
+            self._io.remove_reader(self._sock.fileno())
             self._sock.close()
 
     async def wait_closed(self):
@@ -1410,33 +1649,197 @@ async def start_server(callback, host, port):
 
 # ------------------------------------------------------------------- build
 
-def build(optimize="ReleaseFast", zig=None) -> Path:
-    """Build libcbcore with Zig and copy it into cbtorrent/_native/."""
-    zig = zig or os.environ.get("ZIG") or shutil.which("zig")
-    if not zig:
+WHEEL_TARGETS = {
+    "win_amd64": ("x86_64-windows-gnu", "bin", "cbcore.dll"),
+    "win_arm64": ("aarch64-windows-gnu", "bin", "cbcore.dll"),
+    "manylinux_2_17_x86_64": ("x86_64-linux-gnu.2.17", "lib", "libcbcore.so"),
+    "manylinux_2_17_aarch64": ("aarch64-linux-gnu.2.17", "lib", "libcbcore.so"),
+    "macosx_11_0_arm64": ("aarch64-macos", "lib", "libcbcore.dylib"),
+    "macosx_10_15_x86_64": ("x86_64-macos", "lib", "libcbcore.dylib"),
+}
+
+
+def _find_zig(zig=None) -> str:
+    found = zig or os.environ.get("ZIG") or shutil.which("zig")
+    if not found:
         raise SystemExit("zig not found; put Zig 0.15 on PATH or set ZIG=/path/to/zig")
+    return found
+
+
+def _host_wheel_target() -> str:
+    import platform
+    machine = platform.machine().lower()
+    if sys.platform == "win32":
+        return "win_arm64" if machine in ("arm64", "aarch64") else "win_amd64"
+    if sys.platform == "darwin":
+        return "macosx_11_0_arm64" if machine in ("arm64", "aarch64") else "macosx_10_15_x86_64"
+    if sys.platform.startswith("linux"):
+        return "manylinux_2_17_aarch64" if machine in ("arm64", "aarch64") else "manylinux_2_17_x86_64"
+    raise SystemExit(f"unsupported host platform for wheel build: {sys.platform}/{machine}")
+
+
+def build(optimize="ReleaseFast", zig=None, target=None) -> Path:
+    """Build libcbcore/cbcore.dll with Zig and copy it into cbtorrent/_native/."""
+    zig = _find_zig(zig)
     root = _PACKAGE_DIR.parent
     if not (root / "build.zig").is_file():
         raise SystemExit(f"build.zig not found next to the package ({root})")
-    subprocess.run([zig, "build", f"-Doptimize={optimize}"], cwd=root, check=True)
-    built = next((root / "zig-out" / "lib" / n for n in _LIB_NAMES
-                  if (root / "zig-out" / "lib" / n).is_file()), None)
+    cmd = [zig, "build", f"-Doptimize={optimize}"]
+    if target:
+        cmd.append(f"-Dtarget={target}")
+    subprocess.run(cmd, cwd=root, check=True)
+    is_win_target = (target is not None and "windows" in target) or (target is None and os.name == "nt")
+    search = (("bin", "cbcore.dll"),) if is_win_target else (("lib", "libcbcore.so"), ("lib", "libcbcore.dylib"))
+    built = next((root / "zig-out" / sub / name for sub, name in search
+                  if (root / "zig-out" / sub / name).is_file()), None)
     if built is None:
-        raise SystemExit("zig build finished but libcbcore was not produced")
+        raise SystemExit("zig build finished but cbcore library was not produced")
     target_dir = _PACKAGE_DIR / "_native"
     target_dir.mkdir(exist_ok=True)
-    target = target_dir / built.name
-    tmp = target.with_suffix(target.suffix + ".tmp")
+    dest = target_dir / built.name
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
     shutil.copyfile(built, tmp)
-    os.replace(tmp, target)
-    return target
+    os.replace(tmp, dest)
+    return dest
+
+
+def build_wheel(platform_tag=None, out_dir="dist", optimize="ReleaseFast", zig=None) -> Path:
+    """Cross-build a PEP 427 py3-none-<platform_tag> wheel bundling the Zig data plane."""
+    import base64
+    import hashlib
+    import tempfile
+    import tomllib
+    import zipfile
+
+    plat = platform_tag or _host_wheel_target()
+    if plat not in WHEEL_TARGETS:
+        choices = ", ".join(sorted(WHEEL_TARGETS))
+        raise SystemExit(f"unknown wheel target {plat!r}; choose from: {choices}")
+    zig_target, out_sub, lib_name = WHEEL_TARGETS[plat]
+    zig = _find_zig(zig)
+    root = _PACKAGE_DIR.parent
+    pyproject_path = root / "pyproject.toml"
+    if not (root / "build.zig").is_file() or not pyproject_path.is_file():
+        raise SystemExit(f"build.zig and pyproject.toml must live next to the package ({root})")
+
+    meta = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    project = meta["project"]
+    dist_name = project["name"]
+    version = project["version"]
+    dist_info = f"{dist_name}-{version}.dist-info"
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    wheel_path = out_path / f"{dist_name}-{version}-py3-none-{plat}.whl"
+
+    with tempfile.TemporaryDirectory(prefix="cbtorrent-wheel-") as prefix:
+        subprocess.run(
+            [zig, "build", f"-Doptimize={optimize}", f"-Dtarget={zig_target}", "--prefix", prefix],
+            cwd=root,
+            check=True,
+        )
+        built_lib = Path(prefix) / out_sub / lib_name
+        if not built_lib.is_file():
+            raise SystemExit(f"zig build succeeded but {built_lib} was not produced")
+        lib_bytes = built_lib.read_bytes()
+
+    readme_text = (root / project["readme"]).read_text(encoding="utf-8") if "readme" in project else ""
+    license_meta = project.get("license")
+    license_str = license_meta.get("text", "") if isinstance(license_meta, dict) else str(license_meta or "")
+    metadata_lines = [
+        "Metadata-Version: 2.1",
+        f"Name: {dist_name}",
+        f"Version: {version}",
+        f"Summary: {project.get('description', '')}",
+    ]
+    if license_str:
+        metadata_lines.append(f"License: {license_str}")
+    if project.get("requires-python"):
+        metadata_lines.append(f"Requires-Python: {project['requires-python']}")
+    if readme_text:
+        metadata_lines.append("Description-Content-Type: text/markdown")
+    metadata_bytes = ("\n".join(metadata_lines) + "\n\n" + readme_text).encode("utf-8")
+
+    wheel_meta = (
+        "Wheel-Version: 1.0\n"
+        "Generator: cbtorrent.native\n"
+        "Root-Is-Purelib: false\n"
+        f"Tag: py3-none-{plat}\n"
+    ).encode("utf-8")
+
+    scripts = project.get("scripts") or {}
+    entry_points_lines = ["[console_scripts]"] + [f"{k} = {v}" for k, v in sorted(scripts.items())]
+    entry_points_bytes = ("\n".join(entry_points_lines) + "\n").encode("utf-8") if scripts else None
+
+    records = []
+
+    def add_bytes(zf: zipfile.ZipFile, arcname: str, data: bytes, executable: bool = False):
+        info = zipfile.ZipInfo(arcname, date_time=(2026, 1, 1, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_DEFLATED
+        mode = 0o100755 if executable else 0o100644
+        info.external_attr = mode << 16
+        zf.writestr(info, data)
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+        records.append(f"{arcname},sha256={digest},{len(data)}")
+
+    tmp_wheel = wheel_path.with_suffix(".whl.tmp")
+    try:
+        with zipfile.ZipFile(tmp_wheel, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            pkg_root = root / "cbtorrent"
+            for path in sorted(pkg_root.rglob("*")):
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(root)
+                parts = rel.parts
+                if "__pycache__" in parts or "_native" in parts or path.suffix in (".pyc", ".pyo"):
+                    continue
+                add_bytes(zf, rel.as_posix(), path.read_bytes())
+
+            add_bytes(zf, f"cbtorrent/_native/{lib_name}", lib_bytes, executable=True)
+            add_bytes(zf, f"{dist_info}/METADATA", metadata_bytes)
+            add_bytes(zf, f"{dist_info}/WHEEL", wheel_meta)
+            if entry_points_bytes is not None:
+                add_bytes(zf, f"{dist_info}/entry_points.txt", entry_points_bytes)
+            license_file = root / "LICENSE"
+            if license_file.is_file():
+                add_bytes(zf, f"{dist_info}/LICENSE", license_file.read_bytes())
+
+            records.append(f"{dist_info}/RECORD,,")
+            record_info = zipfile.ZipInfo(f"{dist_info}/RECORD", date_time=(2026, 1, 1, 0, 0, 0))
+            record_info.compress_type = zipfile.ZIP_DEFLATED
+            record_info.external_attr = 0o100644 << 16
+            zf.writestr(record_info, ("\n".join(records) + "\n").encode("utf-8"))
+        os.replace(tmp_wheel, wheel_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_wheel.unlink()
+        raise
+    return wheel_path
 
 
 def main(argv=None):
+    import argparse
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["build"]:
         optimize = argv[1] if len(argv) > 1 else "ReleaseFast"
         print(build(optimize))
+        return 0
+    if argv[:1] == ["wheel"]:
+        parser = argparse.ArgumentParser(prog="python -m cbtorrent.native wheel")
+        parser.add_argument("--target", action="append", dest="targets",
+                            help=f"Platform tag ({', '.join(sorted(WHEEL_TARGETS))}, or 'windows'). Repeatable.")
+        parser.add_argument("--out", default="dist", help="Output directory (default: dist)")
+        parser.add_argument("--optimize", default="ReleaseFast", help="Zig optimize mode (default: ReleaseFast)")
+        args = parser.parse_args(argv[1:])
+        raw_targets = args.targets or [_host_wheel_target()]
+        expanded = []
+        for item in raw_targets:
+            if item == "windows":
+                expanded.extend(("win_amd64", "win_arm64"))
+            else:
+                expanded.append(item)
+        for plat in expanded:
+            print(build_wheel(plat, out_dir=args.out, optimize=args.optimize))
         return 0
     for key, value in status().items():
         print(f"{key}: {value}")

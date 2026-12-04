@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cbtorrent"
-version = "0.3.1"
+version = "0.4.0"
 description = "An instrumented Python BitTorrent research client"
 requires-python = ">=3.11"
 dependencies = []
@@ -18,6 +18,6 @@ cbtorrent = "cbtorrent.__main__:main"
 include = ["cbtorrent*"]
 
 [tool.setuptools.package-data]
-# _native/ holds libcbcore when built with `python -m cbtorrent.native build`;
+# _native/ holds libcbcore / cbcore.dll when built with `python -m cbtorrent.native build`;
 # without it the package runs the pure-Python data plane.
-cbtorrent = ["assets/*", "_native/*.so", "_native/*.dylib"]
+cbtorrent = ["assets/*", "_native/*.so", "_native/*.dylib", "_native/*.dll"]

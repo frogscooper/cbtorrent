@@ -1139,3 +1139,32 @@ use-after-free or stale-fd races.
 **Try yourself:** Run `CBTORRENT_REACTOR=off CBTORRENT_NATIVE=require python3
 -m unittest tests.test_native.NativeReactorTests -v` to verify the direct
 per-fd fallback stays green.
+
+## Windows native Zig dataplane and platform wheels
+
+**What changed:** The Zig data plane (`cbcore.dll`) now builds and runs on
+Windows, and `python -m cbtorrent.native wheel --target windows` cross-builds
+self-contained `py3-none-win_amd64` and `py3-none-win_arm64` wheels with zero
+third-party runtime DLLs.
+
+**How it works:** `native/src/conn.zig` uses Winsock2 (`ws2_32`) and widens
+`cb_conn_new`'s socket handle to `i64` (bumping `ABI_VERSION` to 12).
+`native/src/store.zig` walks directories with `FILE_OPEN_REPARSE_POINT`, checks
+`GetFileInformationByHandle` for reparse points and hard-link counts, and uses
+overlapped `ReadFile`/`WriteFile` for concurrent thread-safe positional I/O. On
+Windows's default `ProactorEventLoop`, `_SocketPoller` in `cbtorrent/native.py`
+bridges `select()` readiness onto the loop via `call_soon_threadsafe()`.
+
+**Tradeoff:** `_SocketPoller` disarms each handle while its callback is queued
+to prevent busy-spinning, at the cost of one background thread per Proactor
+loop while sockets are active. The reactor thread, native create hashing, and
+the async writer still depend on POSIX self-pipes, so Windows falls back to the
+per-socket poller, Python create hashing, and synchronous verify-and-write.
+
+**Read first:** `openRelWindows` and `io` in `native/src/store.zig`,
+`_SocketPoller` and `build_wheel` in `cbtorrent/native.py`, and
+`NativeSocketPollerTests` in `tests/test_native.py`.
+
+**Try yourself:** Run `python -m cbtorrent.native wheel --target windows` and
+inspect `dist/cbtorrent-*-py3-none-win_amd64.whl` to verify `cbcore.dll` and
+its `RECORD` hashes.
