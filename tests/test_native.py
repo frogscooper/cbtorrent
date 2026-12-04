@@ -26,7 +26,8 @@ from cbtorrent.storage import Storage
 from cbtorrent.wire import BLOCK_SIZE, NativePieceBuffer, Peer, PyPieceBuffer, message
 
 NEEDS_NATIVE = unittest.skipUnless(native.lib is not None, f"native core unavailable: {native.LOAD_ERROR}")
-NEEDS_REACTOR = unittest.skipUnless(native._REACTOR_MODE, "native I/O reactor disabled")
+NEEDS_REACTOR = unittest.skipUnless(
+    native._REACTOR_MODE and os.name != "nt", "native I/O reactor unavailable")
 
 
 def piece_frame(index, offset, block):
@@ -930,7 +931,11 @@ class NativeMseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(nr, conn)
                 self.assertIs(nw, conn)
                 self.assertEqual(len(tails), 1)
-                self.assertGreater(sum(tails[0]), 0)  # bytes were read ahead / buffered at attach
+                if os.name != "nt":
+                    # Windows loopback often delivers the handshake response and
+                    # the payload in separate segments, so read-ahead is timing
+                    # dependent there; the exchange below still checks the result.
+                    self.assertGreater(sum(tails[0]), 0)  # bytes read ahead at attach
                 await self._exchange(conn, r, w, payload)
 
     async def _initiator_with_ia(self, reader, writer, ia: bytes, extra: bytes, provide):
@@ -1117,6 +1122,7 @@ class NativeMseDownloadTests(unittest.IsolatedAsyncioTestCase):
         from cbtorrent.benchmark import UnreliableSource
         spy = _NativeCipherSpy(self)
         source = FileSource(self.torrent, self.src)
+        self.addCleanup(source.close)
         # The corrupting seeder has no native store: its blocks go through write().
         bad = await self._native_seeder("require", UnreliableSource(source))
         good = SeedServer(self.torrent, source, rate=4 * 1024 * 1024, encryption="require")
