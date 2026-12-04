@@ -8,6 +8,14 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 
 ### Added
 
+- V2 magnets (BEP 52): `xt=urn:btmh:` parsing, SHA-256 metadata verification,
+  the v2 reserved-bit handshake, and core messages 21/22/23 (hash request,
+  hashes, hash reject) with strict bounds. Seeders answer leaf and piece-layer
+  requests with Merkle proofs from verified payload; a magnet fetches each
+  file's leaf hashes in power-of-two ranges, verifies every range against the
+  pieces root, rebuilds the piece layers, and only then hands the torrent to
+  the downloader.
+
 - V2-only torrents (BEP 52) from a metainfo file: files map into the piece
   address space with alignment gaps kept as non-written padding, piece hashes
   come from `piece layers` (or the Merkle root for files within one piece), and

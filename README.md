@@ -1150,8 +1150,8 @@ MSE-over-uTP interop still passes
 - V1 magnets, BEP 10 extension negotiation, and hash-verified BEP 9 metadata exchange
 - Hybrid (v1+v2, BEP 52) metainfo: the v2 file tree, piece layers and info hash are validated
   against the v1 layout, then the torrent downloads through its v1 pieces and swarm
-- V2-only torrents (BEP 52) with a metainfo file: piece-aligned per-file layout, Merkle piece
-  verification, and padding that is never written to disk (v2 magnets still need hash requests)
+- V2-only torrents (BEP 52): piece-aligned per-file layout, Merkle piece verification, padding
+  that is never written to disk, and `btmh` magnets that fetch leaf hashes with BEP 52 hash requests
 - JSON metrics and per-peer observations
 - Desktop GUI as the default launch path with multi-torrent queue and session persistence; headless subcommands for scripts and CI
 
