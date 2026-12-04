@@ -1256,3 +1256,24 @@ pinholes are not used yet.
 **Try yourself:** Start `python -m cbtorrent download ... --port 6881` behind
 your router and check the report's `port_mapping.method` - `pcp`, `natpmp` or
 `upnp` tells you which protocol your gateway answered.
+## [#54 - Support uTP over IPv6 and dual-stack sockets](https://github.com/frogscooper/cbtorrent/pull/54)
+
+**What changed:** uTP no longer forces an IPv4 socket. With IPv6 enabled, the
+downloader and the seeder listener bind `::` and serve both families from one
+UDP socket.
+
+**How it works:** `UtpEndpoint` remembers the socket family, sets
+`IPV6_V6ONLY=0` on IPv6, maps IPv4 peers to `::ffff:a.b.c.d` before `sendto`,
+and strips that prefix from received addresses so the rest of the client keeps
+plain IPv4 identities. The old "address family mismatch" check now only
+rejects IPv6 peers when the socket really is IPv4-only.
+
+**Tradeoff:** a platform that refuses to disable `V6ONLY` (or the Windows
+Proactor fallback socket) may stay IPv6-only for uTP; TCP still covers IPv4
+there.
+
+**Read first:** `_peer_address` and `_socket_address` in `cbtorrent/utp.py`,
+then the two new tests at the top of `UtpStreamTests` in `tests/test_utp.py`.
+
+**Try yourself:** Run the IPv6 test with `--no-ipv6` in a small download and
+compare the uTP socket's `sockname` (`0.0.0.0` vs `::`).
