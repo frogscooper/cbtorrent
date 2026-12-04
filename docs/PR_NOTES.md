@@ -1300,3 +1300,25 @@ then `v2_torrent` in `tests/test_v2.py`.
 
 **Try yourself:** Change one byte of a piece in `test_single_file_v2_only_loads_and_verifies`
 and watch `matches_piece` reject it.
+
+## [#56 - Run the test suite on macOS in CI](https://github.com/frogscooper/cbtorrent/pull/56)
+
+**What changed:** macOS joins Linux and Windows in the CI matrix, so the last
+supported platform without automated coverage now has some.
+
+**How it works:** `test` runs the full suite on macOS with Python 3.11 and
+3.13. The macOS step does not set `CBTORRENT_REQUIRE_GUI_TESTS`, because macOS
+runners have no virtual display - GUI cases skip themselves when Tk cannot open
+a window. The qBittorrent interop job stays Linux-only.
+
+**Tradeoff:** two more runners per PR, and macOS failures can only be debugged
+through CI. Keeping GUI tests non-required avoids red runs that are only about
+a missing display. The native core is left out of the macOS matrix for now:
+Zig 0.15.2 fails to link its build runner against the current macOS SDK
+(undefined libSystem symbols), so it needs a Zig upgrade or SDK workaround
+first.
+
+**Read first:** `.github/workflows/tests.yml`.
+
+**Try yourself:** Compare the skip counts in the macOS and Linux job logs -
+the difference should be exactly the GUI and xvfb-dependent cases.

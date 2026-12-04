@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
         python: ['3.11', '3.13']
     runs-on: ${{ matrix.os }}
     steps:
@@ -28,6 +28,9 @@ jobs:
         env:
           CBTORRENT_REQUIRE_GUI_TESTS: '1'
         run: python -m unittest discover -s tests -v
+      - name: macOS tests
+        if: runner.os == 'macOS'
+        run: python -m unittest discover -s tests -v
       - run: cbtorrent --help
   native-core:
     # The Zig data plane is optional at runtime; this job makes sure it builds,
@@ -36,6 +39,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # macOS is covered by the Python `test` job. The native core cannot
+        # link there yet: Zig 0.15.2 leaves libSystem symbols undefined when
+        # linking its build runner against the current macOS SDK.
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
