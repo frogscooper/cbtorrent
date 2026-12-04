@@ -921,19 +921,24 @@ class UtpEndpoint:
                     sock.setsockopt(socket.SOL_SOCKET, opt, SOCKET_BUFFER)
                 except OSError:
                     pass
-            if family == socket.AF_INET6:
+            if family == socket.AF_INET6 and host in ("", "::", "0.0.0.0"):
                 try:
+                    # One socket for both families; Windows defaults to v6-only.
                     sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
                 except OSError:
                     pass
             sock.bind(addr)
             loop.add_reader(sock.fileno(), self._read_ready)
         except NotImplementedError:
-            # No add_reader (Windows Proactor): let asyncio create its own socket,
-            # since a pre-built IPv6 socket passed with sock= gets no replies there.
-            sock.close()
-            self.transport, _ = await loop.create_datagram_endpoint(
-                lambda: _UtpProtocol(self), local_addr=(host, port))
+            # No add_reader (Windows Proactor). Keep our socket so the family
+            # and V6ONLY choice above survives; asyncio's own socket is v6-only.
+            try:
+                self.transport, _ = await loop.create_datagram_endpoint(
+                    lambda: _UtpProtocol(self), sock=sock)
+            except OSError:
+                sock.close()
+                self.transport, _ = await loop.create_datagram_endpoint(
+                    lambda: _UtpProtocol(self), local_addr=(host, port))
             self.sockname = self.transport.get_extra_info("sockname")
         except BaseException:
             sock.close()
@@ -960,10 +965,16 @@ class UtpEndpoint:
         return host, port
 
     def _socket_address(self, addr: tuple) -> tuple:
-        """Map IPv4 peers onto a dual-stack IPv6 socket."""
+        """A full sockaddr for the endpoint's family.
+
+        IPv4 peers are mapped onto a dual-stack IPv6 socket, and IPv6 addresses
+        always carry flowinfo/scopeid: Windows silently drops 2-tuple sends.
+        """
         host, port = addr[0], addr[1]
-        if self._family == socket.AF_INET6 and ":" not in host:
-            return f"::ffff:{host}", port
+        if self._family == socket.AF_INET6:
+            if ":" not in host:
+                host = f"::ffff:{host}"
+            return host, port, 0, 0
         return host, port
 
     async def _tick_loop(self) -> None:
