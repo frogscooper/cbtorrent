@@ -1322,3 +1322,28 @@ first.
 
 **Try yourself:** Compare the skip counts in the macOS and Linux job logs -
 the difference should be exactly the GUI and xvfb-dependent cases.
+
+## ut_holepunch mediation over uTP
+
+**What changed:** `download(..., holepunch=True)` (and `SeedServer`) now
+advertises the BEP 10 `ut_holepunch` extension over uTP, so a connected peer
+can mediate a UDP punch for our endpoint.
+
+**How it works:** `cbtorrent/holepunch.py` encodes the small bencoded
+connect/rendezvous messages (`msg`, a compact IPv4+port `addr`, optional
+`port` and `peer_id`) and parses them strictly within a fixed size bound. On
+connect, the mediator checks that the claimed IP is the address it already
+observes for that peer and that the address is non-public, sends three
+one-byte datagrams from the same uTP socket, then replies with the observed
+address. The target resolves its pending request on rendezvous and makes one
+short best-effort connect back.
+
+**Tradeoff:** IPv4 compact addresses only, and only non-public observed
+addresses are punched, so public-NAT traversal stays unvalidated; the option
+is off by default. Punches are rate-limited per address and globally.
+
+**Read first:** `HolepunchSession.on_message` and `_mediate` in
+`cbtorrent/holepunch.py`, then `tests/test_holepunch.py`.
+
+**Try yourself:** Change `PUNCH_COUNT` or `MIN_PUNCH_INTERVAL` and rerun the
+mediator tests; watch the fake endpoint's recorded datagrams change.

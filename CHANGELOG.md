@@ -26,6 +26,16 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   keeps the plain IPv4 identity the rest of the client uses. Listener and
   downloader no longer force an IPv4-only uTP socket.
 
+- Opt-in `ut_holepunch` (BEP 10) mediation over uTP: peers exchange bounded
+  bencoded connect/rendezvous messages, a mediator sends a few one-byte UDP
+  datagrams to the peer's observed address to hold the NAT mapping open, and
+  the target makes one short connect attempt to the address it learns.
+  `download(..., holepunch=True)` enables it (uTP only, default off because
+  public-NAT behavior is unproven). The mediator never punches public
+  addresses or anything other than the peer's own observed address, and
+  punches are rate-limited per address and globally. IPv4 compact addresses
+  only; IPv6 peers are ignored.
+
 - Persistent peer bans: permanent bans (corrupt pieces, protocol violations)
   are remembered for 7 days in `~/.cbtorrent/bans.json`, bounded to 1000 peers,
   written atomically, and shared by the CLI and GUI. Banned peers are never
