@@ -1188,3 +1188,26 @@ reads. `cb_store_async_start` and `cb_reactor_fd` now return 64-bit handles
 
 **Try yourself:** On Windows, run `python -m cbtorrent.native` and start a
 download; `CBTORRENT_REACTOR=off` should still work as the fallback.
+
+## [#52 - Accept hybrid v1+v2 metainfo (BEP 52)](https://github.com/frogscooper/cbtorrent/pull/52)
+
+**What changed:** Hybrid torrents now load instead of being rejected. The v2
+file tree, piece layers and info hash are validated against the v1 layout, and
+the download still runs over the v1 pieces and swarm.
+
+**How it works:** `Torrent.from_bytes` checks `meta version` first, walks the
+`file tree` with the same portable path rules as v1, and requires a 32-byte
+Merkle root on every non-empty file. For hybrid torrents it compares the v2
+files, in tree order, with the v1 files (BEP 47 padding excluded), checks the
+totals and that every real file starts on a piece boundary. `Torrent` gains
+`meta_version`, `hybrid` and `v2_info_hash`; `info_hash` stays the v1 SHA-1 so
+trackers, DHT and the metadata cache are untouched.
+
+**Tradeoff:** v2-only torrents are still refused. Padding files are marked on
+`TorrentFile` but storage still writes them as ordinary files.
+
+**Read first:** `from_bytes` and `_v2_manifest` in `cbtorrent/metainfo.py`,
+then `tests/test_v2.py`.
+
+**Try yourself:** Take a hybrid `.torrent`, delete one of its `.pad` entries
+from `files`, and watch loading fail on the piece-alignment check.
