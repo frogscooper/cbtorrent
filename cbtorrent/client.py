@@ -1407,8 +1407,9 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         local_port = port
         if transport in ("auto", "utp"):
             utp_endpoint = UtpEndpoint(max_connections=max_connections)
-            # uTP is IPv4-only for now.
-            await utp_endpoint.start("0.0.0.0" if listen_host in ("", "::", None) else listen_host, 0)
+            wildcard = listen_host in ("", "::", None)
+            await utp_endpoint.start(
+                ("::" if ipv6 else "0.0.0.0") if wildcard else listen_host, 0)
         if port_mapping and not loopback_host(listen_host):
             def mapped(mapping):
                 nonlocal port

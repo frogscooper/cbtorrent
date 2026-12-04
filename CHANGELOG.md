@@ -11,6 +11,12 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 - PCP (RFC 6887) port mapping: tried before NAT-PMP on port 5351, with the
   same lease refresh and delete-on-close as the other methods. Reports name
   `pcp` as the method. IPv6 pinholes are still not supported.
+
+- IPv6 uTP: the endpoint binds the requested family (dual-stack `::` by
+  default when IPv6 is enabled), maps IPv4 peers onto a dual-stack socket, and
+  keeps the plain IPv4 identity the rest of the client uses. Listener and
+  downloader no longer force an IPv4-only uTP socket.
+
 - Persistent peer bans: permanent bans (corrupt pieces, protocol violations)
   are remembered for 7 days in `~/.cbtorrent/bans.json`, bounded to 1000 peers,
   written atomically, and shared by the CLI and GUI. Banned peers are never

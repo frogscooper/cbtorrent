@@ -179,6 +179,77 @@ class LedbatTests(unittest.TestCase):
 
 
 class UtpStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def _ipv6_pair(self, server_host, client_host, dial_host):
+        loop = asyncio.get_running_loop()
+        accepted = loop.create_future()
+
+        def on_accept(reader, writer):
+            if not accepted.done():
+                accepted.set_result((reader, writer))
+
+        server = UtpEndpoint(on_accept=on_accept)
+        client = UtpEndpoint()
+        try:
+            port = await server.start(server_host, 0)
+            await client.start(client_host, 0)
+            c_reader, c_writer = await client.connect((dial_host, port), timeout=5)
+            s_reader, s_writer = await asyncio.wait_for(accepted, 5)
+            return server, client, (c_reader, c_writer), (s_reader, s_writer)
+        except BaseException:
+            await client.close()
+            await server.close()
+            raise
+
+    @staticmethod
+    def _has_ipv6_loopback():
+        import socket
+        if not socket.has_ipv6:
+            return False
+        try:
+            probe = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            try:
+                probe.bind(("::1", 0))
+            finally:
+                probe.close()
+            return True
+        except OSError:
+            return False
+
+    async def test_ipv6_loopback_transfer(self):
+        if not self._has_ipv6_loopback():
+            self.skipTest("IPv6 loopback unavailable")
+        up, down = _payload(200_000, 5), _payload(150_000, 6)
+        server, client, c, s = await self._ipv6_pair("::1", "::1", "::1")
+        try:
+            got_down, got_up = await asyncio.gather(
+                _transfer(c[1], s[0], up), _transfer(s[1], c[0], down))
+            self.assertEqual(got_down, up)
+            self.assertEqual(got_up, down)
+            c[1].close()
+            self.assertEqual(await s[0].read(), b"")
+        finally:
+            await client.close()
+            await server.close()
+
+    async def test_ipv4_peer_on_a_dual_stack_socket(self):
+        if not self._has_ipv6_loopback():
+            self.skipTest("IPv6 loopback unavailable")
+        try:
+            server, client, c, s = await self._ipv6_pair("::", "127.0.0.1", "127.0.0.1")
+        except OSError:
+            self.skipTest("dual-stack sockets unavailable")
+        try:
+            data = _payload(100_000, 7)
+            got_c, got_s = await asyncio.gather(
+                _transfer(c[1], s[0], data), _transfer(s[1], c[0], data))
+            self.assertEqual(got_c, data)
+            self.assertEqual(got_s, data)
+            # The accepted peer keeps the plain IPv4 identity the rest of the app uses.
+            self.assertIn("127.0.0.1", {conn.remote[0] for conn in server._conns.values()})
+        finally:
+            await client.close()
+            await server.close()
+
     async def test_clean_transfer_both_directions_and_close(self):
         up, down = _payload(600_000, 1), _payload(300_000, 2)
         async with UtpPair() as p:
