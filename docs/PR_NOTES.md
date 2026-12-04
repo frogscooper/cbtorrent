@@ -1169,7 +1169,7 @@ per-socket poller, Python create hashing, and synchronous verify-and-write.
 inspect `dist/cbtorrent-*-py3-none-win_amd64.whl` to verify `cbcore.dll` and
 its `RECORD` hashes.
 
-## Windows parity for the native data plane
+## [#51 - Windows parity for the native data plane](https://github.com/frogscooper/cbtorrent/pull/51)
 
 **What changed:** The three native services that still fell back to Python on
 Windows - the reactor thread, create hashing, and the async write pool - now
