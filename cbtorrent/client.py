@@ -165,7 +165,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                    endgame=True, endgame_delay=1.0, endgame_budget=2 * 1024 * 1024,
                    use_pex=True, use_lsd=False, lsd_options=None, port_mapping=False,
                    encryption="off", transport="tcp",
-                   use_webseeds=False, allow_local_webseeds=False, ipv6=True):
+                   use_webseeds=False, allow_local_webseeds=False, ipv6=True, bans=None):
     """Each task owns one connection. Endgame can share one piece assembly.
 
     Piece SHA-1 verification and disk writes run on a single serialized I/O
@@ -174,9 +174,13 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     BEP 14 Local Service Discovery (`use_lsd`) is opt-in here and never runs
     for private torrents; `lsd_options` is passed to LsdDiscovery (tests).
     Optional MSE/PE encryption (`encryption`: off|auto|prefer|require) and
-    BEP 29 uTP transport (`transport`: tcp|auto|utp) are supported.
+    BEP 29 uTP transport (`transport`: tcp|auto|utp) are supported. `bans` is
+    an optional PeerBans: banned peers are never dialed, and permanent bans
+    (protocol violations) are recorded there for later runs.
     """
     peers = list(dict.fromkeys(peers))
+    if bans is not None:
+        peers = [address for address in peers if not bans.is_banned(address)]
     if len(peers) > 500:
         raise ValueError("provide at most 500 distinct peers")
     if encryption not in ("off", "auto", "prefer", "require"):
@@ -293,6 +297,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     untried = UntriedPeers(peers, observations)
 
     def add_peer(address, source):
+        if bans is not None and bans.is_banned(address):
+            return
         peers.append(address)
         known.add(address)
         untried.add(address)
@@ -599,6 +605,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             retry_at.pop(address, None)
             if permanent:
                 metrics.peers_banned += 1
+                if bans is not None:
+                    bans.ban(address)
         else:
             retry_at[address] = perf_counter() + min(30, retry_delay * 2 ** (failures[address] - 1))
         if len(peer_errors) < 30:

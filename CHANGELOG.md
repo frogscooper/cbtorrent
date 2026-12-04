@@ -8,6 +8,11 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
 
 ### Added
 
+- Persistent peer bans: permanent bans (corrupt pieces, protocol violations)
+  are remembered for 7 days in `~/.cbtorrent/bans.json`, bounded to 1000 peers,
+  written atomically, and shared by the CLI and GUI. Banned peers are never
+  dialed, across restarts. Timeouts and ordinary network errors are not saved.
+
 - Hybrid (v1+v2, BEP 52) metainfo support: `Torrent.from_bytes` accepts torrents
   carrying both `pieces` and a v2 `file tree`, validates the v2 tree (paths,
   Merkle roots, padding), `piece layers` and infohash against the v1 layout and
