@@ -1333,14 +1333,14 @@ can mediate a UDP punch for our endpoint.
 connect/rendezvous messages (`msg`, a compact IPv4+port `addr`, optional
 `port` and `peer_id`) and parses them strictly within a fixed size bound. On
 connect, the mediator checks that the claimed IP is the address it already
-observes for that peer and that the address is non-public, sends three
-one-byte datagrams from the same uTP socket, then replies with the observed
-address. The target resolves its pending request on rendezvous and makes one
+observes for that peer, sends three one-byte datagrams from the same uTP
+socket, then replies with the observed address. The target resolves its pending request on rendezvous and makes one
 short best-effort connect back.
 
-**Tradeoff:** IPv4 compact addresses only, and only non-public observed
-addresses are punched, so public-NAT traversal stays unvalidated; the option
-is off by default. Punches are rate-limited per address and globally.
+**Tradeoff:** IPv4 compact addresses only. The target connects back to its
+own external address, which needs NAT hairpinning, so cross-NAT traversal
+between two NATed peers stays unvalidated; the option is off by default.
+Punches are rate-limited per address and globally.
 
 **Read first:** `HolepunchSession.on_message` and `_mediate` in
 `cbtorrent/holepunch.py`, then `tests/test_holepunch.py`.

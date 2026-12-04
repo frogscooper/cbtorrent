@@ -146,10 +146,11 @@ class CodecTests(unittest.TestCase):
         self.assertEqual(negotiate(body), 3)
         self.assertNotIn(b"ut_holepunch", decode(extension_handshake()[6:])[b"m"])
 
-    def test_punchable_is_private_only(self):
-        for host in ("127.0.0.1", "10.1.2.3", "192.168.1.2", "172.16.0.1", "169.254.1.1"):
+    def test_punchable_addresses(self):
+        for host in ("127.0.0.1", "10.1.2.3", "192.168.1.2", "172.16.0.1",
+                     "169.254.1.1", "8.8.8.8", "1.1.1.1"):
             self.assertTrue(is_punchable(host), host)
-        for host in ("8.8.8.8", "1.1.1.1", "0.0.0.0", "224.0.0.1", "not-an-ip"):
+        for host in ("0.0.0.0", "224.0.0.1", "255.255.255.255", "not-an-ip"):
             self.assertFalse(is_punchable(host), host)
 
 
@@ -193,16 +194,17 @@ class MediatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(peer.sent, [])
         self.assertEqual(session.stats["rejected"], 1)
 
-    async def test_never_punches_public_observed_address(self):
+    async def test_punches_public_observed_address(self):
+        # A NATed peer is observed at its public mapping; that is what to punch.
         endpoint = FakeEndpoint()
         session = self.session(endpoint)
         peer = FakePeer(remote=("8.8.8.8", 5000))
         await session.on_message(
             peer, encode_message(MSG_CONNECT, ("8.8.8.8", 5000)),
             peer.remote, 9)
-        self.assertEqual(endpoint.sent, [])
-        self.assertEqual(peer.sent, [])
-        self.assertEqual(session.stats["rejected"], 1)
+        self.assertEqual(len(endpoint.sent), PUNCH_COUNT)
+        self.assertTrue(all(addr == peer.remote for _, addr in endpoint.sent))
+        self.assertEqual(session.stats["punches"], 1)
 
     async def test_rate_limits_per_address_and_globally(self):
         endpoint = FakeEndpoint()

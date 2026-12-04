@@ -10,11 +10,12 @@ small bencoded dictionaries:
   mediator; ``port`` is the observed port and ``peer_id`` is echoed.
 
 The mediator only acts when the IP in ``addr`` is exactly the address it
-already observes for that peer and that address is not globally routable.  It
-sends a few one-byte UDP datagrams from the same uTP socket to the observed
-endpoint (keeping the NAT mapping open) and then replies with rendezvous.  The
-target learns its external address from the reply and makes one short,
-best-effort uTP connection back to it.
+already observes for that peer - a peer's real source address cannot be
+spoofed over the established connection, so it is never tricked into punching
+a third party. It sends a few one-byte UDP datagrams from the same uTP socket
+to the observed endpoint (opening or keeping the NAT mapping) and then replies
+with rendezvous. The target learns its external address from the reply and
+makes one short, best-effort uTP connection back to it.
 
 The compact address format is IPv4 only, so IPv6 peers are ignored.  Parsing
 is strict and bounded; unknown dictionary keys are ignored for forward
@@ -75,13 +76,18 @@ def parse_compact_addr(raw: bytes) -> tuple:
 
 
 def is_punchable(host: str) -> bool:
-    """True for non-public addresses a mediator may send UDP datagrams to."""
+    """True for a unicast address a mediator may send UDP datagrams to.
+
+    Public addresses are included: a peer behind a NAT is observed at its
+    public mapping, and that is exactly the endpoint the punch must open.
+    """
     try:
         address = ipaddress.ip_address(host.split("%", 1)[0])
     except ValueError:
         return False
-    return (address.is_private or address.is_link_local) \
-        and not address.is_multicast and not address.is_unspecified
+    if address.is_multicast or address.is_unspecified or address.is_reserved:
+        return False
+    return str(address) != "255.255.255.255"
 
 
 @dataclass(frozen=True)
@@ -228,7 +234,7 @@ class HolepunchSession:
     async def _mediate(self, peer, message: HolepunchMessage, observed: tuple,
                        remote_id: int) -> bool:
         # Only ever punch the address we already see for this peer, and only
-        # when the peer's claim matches that IP and it is not public.
+        # when the peer's claim matches that IP.
         if message.addr[0] != observed[0] or not is_punchable(observed[0]) \
                 or not self._allow_punch(observed):
             self.stats["rejected"] += 1
