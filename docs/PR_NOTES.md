@@ -1322,3 +1322,28 @@ first.
 
 **Try yourself:** Compare the skip counts in the macOS and Linux job logs -
 the difference should be exactly the GUI and xvfb-dependent cases.
+
+## [#58 - Fetch v2 magnet piece hashes with BEP 52 hash requests](https://github.com/frogscooper/cbtorrent/pull/58)
+
+**What changed:** A `btmh` magnet can now finish a v2-only download: after the
+metadata arrives without piece layers, the client asks peers for the file
+Merkle hashes it is missing.
+
+**How it works:** Core messages 21/22/23 carry a pieces root, layer, index,
+range length and proof depth, all strictly bounded. The seeder rebuilds a
+file's Merkle layers from verified payload on demand (bounded LRU cache) and
+returns the requested range plus uncle hashes. The magnet fetches aligned
+power-of-two ranges, folds each answer up with its proof, and compares the
+result to the file's pieces root before accepting any hash; only then does it
+rebuild the piece layers and hand off to `download()`. Metadata is verified
+with SHA-256 when the magnet carries a v2 hash.
+
+**Tradeoff:** Only leaf and piece layers are served, as BEP 52 requires. A
+peer that lies is abandoned, but the fetch is per-file and can be slow on many
+small files.
+
+**Read first:** `parse_hashes` in `cbtorrent/wire.py`, `hash_block` in
+`cbtorrent/seeder.py`, then `fetch_piece_layers` in `cbtorrent/magnet.py`.
+
+**Try yourself:** Run `test_v2_magnet_download_from_a_local_seeder` and log
+each range request - the indexes step through power-of-two blocks.
