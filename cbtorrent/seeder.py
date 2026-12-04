@@ -5,7 +5,6 @@ import os
 import struct
 from bisect import bisect_right
 from collections import OrderedDict, deque
-from hashlib import sha1
 from pathlib import Path
 
 from . import native
@@ -39,6 +38,8 @@ class FileSource:
                 if not self.path.is_dir():
                     raise ValueError("multi-file seed source must be a directory")
                 for file in torrent.files:
+                    if file.padding:
+                        continue  # alignment gaps have no file on disk
                     with open_payload(self.path.joinpath(*file.path)) as stream:
                         if os.fstat(stream.fileno()).st_size != file.length:
                             raise ValueError("seed file size does not match torrent")
@@ -46,12 +47,12 @@ class FileSource:
                 self.stream = self.path.open("rb")
                 if os.fstat(self.stream.fileno()).st_size != torrent.length:
                     raise ValueError("seed file size does not match torrent")
-            if native.active():
+            if native.active() and not torrent.v2_only:
                 self._verify_native()
                 return
-            for index, expected in enumerate(torrent.hashes):
+            for index, _expected in enumerate(torrent.hashes):
                 data = self._read_at(index * torrent.piece_length, torrent.piece_size(index))
-                if sha1(data).digest() != expected:
+                if not torrent.matches_piece(index, data):
                     raise ValueError(f"seed file failed hash check at piece {index}")
                 self.verified.add(index)
         except BaseException:
@@ -122,6 +123,11 @@ class FileSource:
             file = self.torrent.files[index]
             take = min(length - len(data), file.offset + file.length - start)
             if take:
+                if file.padding:
+                    data.extend(bytes(take))
+                    start += take
+                    index += 1
+                    continue
                 with open_payload(self.path.joinpath(*file.path)) as stream:
                     if os.fstat(stream.fileno()).st_size != file.length:
                         raise OSError("seed file changed during transfer")
