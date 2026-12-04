@@ -187,12 +187,40 @@ class UtpStreamTests(unittest.IsolatedAsyncioTestCase):
             if not accepted.done():
                 accepted.set_result((reader, writer))
 
-        server = UtpEndpoint(on_accept=on_accept)
-        client = UtpEndpoint()
+        class Probe(UtpEndpoint):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.received, self.send_errors = [], []
+
+            def _on_datagram(self, data, addr):
+                self.received.append((addr, len(data)))
+                return super()._on_datagram(data, addr)
+
+            def _raw_send(self, data, addr):
+                if self.transport is not None and self._sock is None:
+                    try:
+                        self.transport.sendto(data, self._socket_address(addr))
+                    except OSError as error:
+                        self.send_errors.append((addr, repr(error)))
+                    return
+                return super()._raw_send(data, addr)
+
+        server = Probe(on_accept=on_accept)
+        client = Probe()
         try:
             port = await server.start(server_host, 0)
             await client.start(client_host, 0)
-            c_reader, c_writer = await client.connect((dial_host, port), timeout=5)
+            try:
+                c_reader, c_writer = await client.connect((dial_host, port), timeout=5)
+            except TimeoutError:
+                raise AssertionError(
+                    f"uTP connect timed out: port={port} "
+                    f"server={server.sockname} family={server._family} "
+                    f"client={client.sockname} family={client._family} "
+                    f"server_conns={list(server._conns)} client_conns={list(client._conns)} "
+                    f"server_got={server.received[:4]} client_got={client.received[:4]} "
+                    f"server_send_errors={server.send_errors[:4]} "
+                    f"client_send_errors={client.send_errors[:4]}") from None
             s_reader, s_writer = await asyncio.wait_for(accepted, 5)
             return server, client, (c_reader, c_writer), (s_reader, s_writer)
         except BaseException:
