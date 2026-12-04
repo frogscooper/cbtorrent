@@ -14,12 +14,29 @@
 //! once, in stream order, by appendW / sendBlock; bytes queued earlier were
 //! already encrypted by Python and are left alone.
 const std = @import("std");
+const builtin = @import("builtin");
 const store_mod = @import("store.zig");
 const rc4 = @import("rc4.zig");
 
+const is_windows = builtin.os.tag == .windows;
 const posix = std.posix;
 const sys = posix.system;
+const ws2 = std.os.windows.ws2_32;
 const alloc = std.heap.c_allocator;
+
+pub const Socket = if (is_windows) ws2.SOCKET else posix.fd_t;
+
+pub fn socketFromInt(fd: i64) Socket {
+    if (comptime is_windows) {
+        return @ptrFromInt(@as(usize, @bitCast(@as(isize, @intCast(fd)))));
+    } else {
+        return @intCast(fd);
+    }
+}
+
+const E_NOMEM: i64 = if (is_windows) -14 else -@as(i64, @intFromEnum(posix.E.NOMEM));
+const E_NOBUFS: i64 = if (is_windows) -10055 else -@as(i64, @intFromEnum(posix.E.NOBUFS));
+const E_ALREADY: i64 = if (is_windows) -10037 else -@as(i64, @intFromEnum(posix.E.ALREADY));
 
 pub const BLOCK: u32 = 16 * 1024;
 pub const MAX_SLOTS = 32;
@@ -350,7 +367,7 @@ fn errnoOf(rc: anytype) i64 {
 }
 
 pub const Conn = struct {
-    fd: posix.fd_t,
+    fd: Socket,
     closed: bool = false,
     /// Guards the receive buffer and rx cipher: a reactor thread may pump
     /// bytes in while Python parses them out. Everything else (write queue,
@@ -375,7 +392,7 @@ pub const Conn = struct {
     /// Per-block link telemetry and request-table counters for FlowNet.
     link: LinkState = .{},
 
-    pub fn create(fd: posix.fd_t, frame_limit: u32) ?*Conn {
+    pub fn create(fd: Socket, frame_limit: u32) ?*Conn {
         const self = alloc.create(Conn) catch return null;
         const rbuf = alloc.alloc(u8, MIN_RBUF) catch {
             alloc.destroy(self);
@@ -473,24 +490,43 @@ pub const Conn = struct {
             }
             const room = self.rbuf[self.rend..];
             const want = @min(room.len, RECV_CHUNK);
-            const rc = sys.recvfrom(self.fd, room.ptr, want, 0, null, null);
-            switch (posix.errno(rc)) {
-                .SUCCESS => {},
-                .INTR => {
-                    self.lock.unlock();
-                    continue;
-                },
-                .AGAIN => {
-                    self.lock.unlock();
-                    break;
-                },
-                else => |e| {
+            const n: usize = if (comptime is_windows) blk: {
+                const rc = ws2.recv(self.fd, @ptrCast(room.ptr), @intCast(want), 0);
+                if (rc == ws2.SOCKET_ERROR) {
+                    const e = ws2.WSAGetLastError();
+                    if (e == .WSAEINTR) {
+                        self.lock.unlock();
+                        continue;
+                    }
+                    if (e == .WSAEWOULDBLOCK) {
+                        self.lock.unlock();
+                        break;
+                    }
                     self.lock.unlock();
                     if (total > 0) break; // report data first; the error recurs next pump
                     return -@as(i64, @intCast(@intFromEnum(e)));
-                },
-            }
-            const n: usize = @intCast(rc);
+                }
+                break :blk @intCast(rc);
+            } else blk: {
+                const rc = sys.recvfrom(self.fd, room.ptr, want, 0, null, null);
+                switch (posix.errno(rc)) {
+                    .SUCCESS => {},
+                    .INTR => {
+                        self.lock.unlock();
+                        continue;
+                    },
+                    .AGAIN => {
+                        self.lock.unlock();
+                        break;
+                    },
+                    else => |e| {
+                        self.lock.unlock();
+                        if (total > 0) break; // report data first; the error recurs next pump
+                        return -@as(i64, @intCast(@intFromEnum(e)));
+                    },
+                }
+                break :blk @intCast(rc);
+            };
             if (n == 0) {
                 self.lock.unlock();
                 eof = true;
@@ -580,7 +616,7 @@ pub const Conn = struct {
         self.lock.lock();
         defer self.lock.unlock();
         if ((rx != null and self.rx != null) or (tx != null and self.tx != null))
-            return -@as(i64, @intFromEnum(posix.E.ALREADY));
+            return E_ALREADY;
         if (rx) |r| {
             self.rx = r.*;
             const buf = self.rbuf[self.rstart..self.rend];
@@ -618,13 +654,25 @@ pub const Conn = struct {
 
     fn sendSome(self: *Conn, data: []const u8) i64 {
         while (true) {
-            const flags: u32 = if (@hasDecl(posix.MSG, "NOSIGNAL")) posix.MSG.NOSIGNAL else 0;
-            const rc = sys.sendto(self.fd, data.ptr, data.len, flags, null, 0);
-            switch (posix.errno(rc)) {
-                .SUCCESS => return @intCast(rc),
-                .INTR => continue,
-                .AGAIN => return 0,
-                else => |e| return -@as(i64, @intCast(@intFromEnum(e))),
+            if (comptime is_windows) {
+                const chunk: c_int = @intCast(@min(data.len, 0x4000_0000));
+                const rc = ws2.send(self.fd, @ptrCast(data.ptr), chunk, 0);
+                if (rc == ws2.SOCKET_ERROR) {
+                    const e = ws2.WSAGetLastError();
+                    if (e == .WSAEINTR) continue;
+                    if (e == .WSAEWOULDBLOCK) return 0;
+                    return -@as(i64, @intCast(@intFromEnum(e)));
+                }
+                return @intCast(rc);
+            } else {
+                const flags: u32 = if (@hasDecl(posix.MSG, "NOSIGNAL")) posix.MSG.NOSIGNAL else 0;
+                const rc = sys.sendto(self.fd, data.ptr, data.len, flags, null, 0);
+                switch (posix.errno(rc)) {
+                    .SUCCESS => return @intCast(rc),
+                    .INTR => continue,
+                    .AGAIN => return 0,
+                    else => |e| return -@as(i64, @intCast(@intFromEnum(e))),
+                }
             }
         }
     }
@@ -652,7 +700,7 @@ pub const Conn = struct {
         if (self.closed) return E_CLOSED;
         if (self.tx != null) {
             const was_empty = self.queued() == 0;
-            if (!self.appendW(data)) return -@as(i64, @intFromEnum(posix.E.NOBUFS));
+            if (!self.appendW(data)) return E_NOBUFS;
             return if (was_empty) self.flush() else @intCast(self.queued());
         }
         var rest = data;
@@ -661,7 +709,7 @@ pub const Conn = struct {
             if (n < 0) return n;
             rest = rest[@intCast(n)..];
         }
-        if (rest.len > 0 and !self.appendW(rest)) return -@as(i64, @intFromEnum(posix.E.NOBUFS));
+        if (rest.len > 0 and !self.appendW(rest)) return E_NOBUFS;
         return @intCast(self.queued());
     }
 
@@ -675,7 +723,7 @@ pub const Conn = struct {
     fn queueBlock(self: *Conn, st: *store_mod.Store, index: u32, offset: u32, length: u32, abs: u64, comptime cached: bool) i64 {
         if (self.closed) return E_CLOSED;
         const frame = 13 + @as(usize, length);
-        if (!self.reserveW(frame)) return -@as(i64, @intFromEnum(posix.E.NOBUFS));
+        if (!self.reserveW(frame)) return E_NOBUFS;
         const hdr = self.wbuf[self.wend..][0..13];
         std.mem.writeInt(u32, hdr[0..4], 9 + length, .big);
         hdr[4] = 7;
@@ -812,7 +860,7 @@ pub const Conn = struct {
     pub fn cancel(self: *Conn, index: u32, offset: u32) i64 {
         if (self.closed) return 0;
         const p = self.pending.get(key(index, offset)) orelse return 0;
-        if (!self.appendReq(8, index, offset, p.len)) return -@as(i64, @intFromEnum(posix.E.NOBUFS));
+        if (!self.appendReq(8, index, offset, p.len)) return E_NOBUFS;
         return 17;
     }
 
@@ -876,12 +924,12 @@ pub const Conn = struct {
             const offset = bi * BLOCK;
             const len = st.blockLen(bi);
             self.pending.put(alloc, key(slot.index, offset), .{ .len = len, .sent = sent }) catch
-                return -@as(i64, @intFromEnum(posix.E.NOMEM));
+                return E_NOMEM;
             st.addInflight(bi);
             self.link.requests += 1;
             const depth: u32 = @intCast(self.pending.count());
             if (depth > self.link.max_pending) self.link.max_pending = depth;
-            if (!self.appendReq(6, slot.index, offset, len)) return -@as(i64, @intFromEnum(posix.E.NOBUFS));
+            if (!self.appendReq(6, slot.index, offset, len)) return E_NOBUFS;
             bytes += 17;
         }
         return bytes << 8;
@@ -1063,11 +1111,117 @@ fn testPiece(size: u32, data: []u8, rb: []u8, fb: []u8) PieceState {
     return .{ .data = data.ptr, .recv_bits = rb.ptr, .inflight_bits = fb.ptr, .received_bytes = 0, .last_progress = 0, .size = size, .nblocks = nb, .recv_count = 0, .inflight_count = 0, .raced = 0, ._pad = 0 };
 }
 
-test "refill, drain, complete over a socketpair" {
+fn testClose(s: Socket) void {
+    if (comptime is_windows) {
+        _ = ws2.closesocket(s);
+    } else {
+        _ = sys.close(s);
+    }
+}
+
+fn testSocketPair() ![2]Socket {
+    if (comptime is_windows) {
+        var wsa: ws2.WSADATA = undefined;
+        _ = ws2.WSAStartup(0x0202, &wsa);
+        const listener = ws2.socket(ws2.AF.INET, ws2.SOCK.STREAM, ws2.IPPROTO.TCP);
+        if (listener == ws2.INVALID_SOCKET) return error.SocketFailed;
+        defer _ = ws2.closesocket(listener);
+
+        var addr = std.mem.zeroes(ws2.sockaddr.in);
+        addr.family = ws2.AF.INET;
+        addr.port = 0;
+        addr.addr = std.mem.nativeToBig(u32, 0x7f000001);
+        if (ws2.bind(listener, @ptrCast(&addr), @sizeOf(ws2.sockaddr.in)) == ws2.SOCKET_ERROR)
+            return error.BindFailed;
+        if (ws2.listen(listener, 1) == ws2.SOCKET_ERROR) return error.ListenFailed;
+
+        var bound = std.mem.zeroes(ws2.sockaddr.in);
+        var bound_len: c_int = @sizeOf(ws2.sockaddr.in);
+        if (ws2.getsockname(listener, @ptrCast(&bound), &bound_len) == ws2.SOCKET_ERROR)
+            return error.GetsocknameFailed;
+
+        const client = ws2.socket(ws2.AF.INET, ws2.SOCK.STREAM, ws2.IPPROTO.TCP);
+        if (client == ws2.INVALID_SOCKET) return error.SocketFailed;
+        errdefer _ = ws2.closesocket(client);
+        if (ws2.connect(client, @ptrCast(&bound), @sizeOf(ws2.sockaddr.in)) == ws2.SOCKET_ERROR)
+            return error.ConnectFailed;
+
+        const server = ws2.accept(listener, null, null);
+        if (server == ws2.INVALID_SOCKET) return error.AcceptFailed;
+        errdefer _ = ws2.closesocket(server);
+
+        var nonblock: c_ulong = 1;
+        _ = ws2.ioctlsocket(client, ws2.FIONBIO, &nonblock);
+        _ = ws2.ioctlsocket(server, ws2.FIONBIO, &nonblock);
+        var nodelay: c_int = 1;
+        _ = ws2.setsockopt(client, ws2.IPPROTO.TCP, ws2.TCP.NODELAY, @ptrCast(&nodelay), @sizeOf(c_int));
+        _ = ws2.setsockopt(server, ws2.IPPROTO.TCP, ws2.TCP.NODELAY, @ptrCast(&nodelay), @sizeOf(c_int));
+        return .{ client, server };
+    }
     var fds: [2]i32 = undefined;
     try testing.expect(posix.errno(sys.socketpair(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0, &fds)) == .SUCCESS);
-    defer _ = sys.close(fds[0]);
-    defer _ = sys.close(fds[1]);
+    return fds;
+}
+
+fn testWrite(s: Socket, data: []const u8) isize {
+    if (comptime is_windows) {
+        const rc = ws2.send(s, @ptrCast(data.ptr), @intCast(data.len), 0);
+        return if (rc == ws2.SOCKET_ERROR) -1 else @intCast(rc);
+    }
+    return sys.write(s, data.ptr, data.len);
+}
+
+fn testWriteAll(s: Socket, data: []const u8) usize {
+    var sent: usize = 0;
+    var spins: usize = 0;
+    while (sent < data.len and spins < 1000) : (spins += 1) {
+        const rc = testWrite(s, data[sent..]);
+        if (rc > 0) {
+            sent += @intCast(rc);
+        } else {
+            std.Thread.sleep(std.time.ns_per_ms);
+        }
+    }
+    return sent;
+}
+
+fn testReadExact(s: Socket, out: []u8) usize {
+    var got: usize = 0;
+    var spins: usize = 0;
+    while (got < out.len and spins < 1000) : (spins += 1) {
+        const rc: isize = if (comptime is_windows) blk: {
+            const r = ws2.recv(s, @ptrCast(out[got..].ptr), @intCast(out.len - got), 0);
+            break :blk if (r == ws2.SOCKET_ERROR) -1 else @intCast(r);
+        } else sys.read(s, out[got..].ptr, out.len - got);
+        if (rc > 0) {
+            got += @intCast(rc);
+        } else if (rc == 0) {
+            break;
+        } else {
+            std.Thread.sleep(std.time.ns_per_ms);
+        }
+    }
+    return got;
+}
+
+fn testPumpAtLeast(c: *Conn, want: usize) i64 {
+    var total: i64 = 0;
+    var spins: usize = 0;
+    while (c.buffered() < want and spins < 1000) : (spins += 1) {
+        const pr = c.pump();
+        if (pr < 0) return pr;
+        const n = pr >> 2;
+        total += n;
+        if (c.buffered() >= want or (pr & 1) != 0) break;
+        if (n == 0) std.Thread.sleep(std.time.ns_per_ms);
+    }
+    return total;
+}
+
+test "refill, drain, complete over a socketpair" {
+    const fds = try testSocketPair();
+    defer testClose(fds[0]);
+    defer testClose(fds[1]);
     const c = Conn.create(fds[0], 1 << 20).?;
     defer c.destroy();
 
@@ -1085,7 +1239,7 @@ test "refill, drain, complete over a socketpair" {
     try testing.expectEqual(@as(i64, 0), c.flush());
 
     var got: [51]u8 = undefined;
-    try testing.expectEqual(@as(isize, 51), sys.read(fds[1], &got, got.len));
+    try testing.expectEqual(@as(usize, 51), testReadExact(fds[1], &got));
     try testing.expectEqual(@as(u32, 13), std.mem.readInt(u32, got[0..4], .big));
     try testing.expectEqual(@as(u8, 6), got[4]);
     try testing.expectEqual(@as(u32, 7232), std.mem.readInt(u32, got[47..51], .big));
@@ -1106,9 +1260,9 @@ test "refill, drain, complete over a socketpair" {
             w += 4;
         }
     }
-    try testing.expectEqual(@as(isize, @intCast(w)), sys.write(fds[1], &frames, w));
-    const pr = c.pump();
-    try testing.expectEqual(@as(i64, @intCast(w)), pr >> 2);
+    try testing.expectEqual(w, testWriteAll(fds[1], frames[0..w]));
+    const pumped = testPumpAtLeast(c, w);
+    try testing.expectEqual(@as(i64, @intCast(w)), pumped);
 
     // A keep-alive after a consumed block ends the batch, as in wire.py.
     var evs: [8]Event = undefined;
@@ -1139,16 +1293,15 @@ test "refill, drain, complete over a socketpair" {
     std.mem.writeInt(u32, bad[5..9], 5, .big);
     std.mem.writeInt(u32, bad[9..13], BLOCK, .big);
     @memset(bad[13..], 0);
-    _ = sys.write(fds[1], &bad, bad.len);
+    _ = testWrite(fds[1], &bad);
     _ = c.pump();
     try testing.expectEqual(E_UNSOLICITED, c.drain(8, &evs, 8, 1.5, null, false));
 }
 
 test "drain summary folds accepted blocks into LinkStats" {
-    var fds: [2]i32 = undefined;
-    try testing.expect(posix.errno(sys.socketpair(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0, &fds)) == .SUCCESS);
-    defer _ = sys.close(fds[0]);
-    defer _ = sys.close(fds[1]);
+    const fds = try testSocketPair();
+    defer testClose(fds[0]);
+    defer testClose(fds[1]);
     const c = Conn.create(fds[0], 1 << 20).?;
     defer c.destroy();
 
@@ -1181,7 +1334,7 @@ test "drain summary folds accepted blocks into LinkStats" {
         @memset(frames[w + 13 ..][0..len], @intCast(bi + 1));
         w += 13 + len;
     }
-    try testing.expectEqual(@as(isize, @intCast(w)), sys.write(fds[1], &frames, w));
+    try testing.expectEqual(@as(isize, @intCast(w)), testWrite(fds[1], frames[0..w]));
     _ = c.pump();
     var evs: [8]Event = undefined;
     var stats: LinkStats = undefined;
@@ -1201,7 +1354,7 @@ test "drain summary folds accepted blocks into LinkStats" {
     std.mem.writeInt(u32, frames[5..9], 9, .big);
     std.mem.writeInt(u32, frames[9..13], 2 * BLOCK, .big);
     @memset(frames[13..][0..len], 3);
-    try testing.expectEqual(@as(isize, @intCast(13 + len)), sys.write(fds[1], &frames, 13 + len));
+    try testing.expectEqual(@as(isize, @intCast(13 + len)), testWrite(fds[1], frames[0 .. 13 + len]));
     _ = c.pump();
     const d2 = c.drain(8, &evs, 8, 2.0, &stats, true);
     try testing.expectEqual(@as(i64, 1), d2 & 0xffff);
@@ -1222,23 +1375,28 @@ fn pattern(buf: []u8, seed: u8) void {
     for (buf, 0..) |*x, n| x.* = @truncate(n *% 131 +% seed +% (n >> 9));
 }
 
-/// Read every byte currently available on a non-blocking fd.
-fn readAll(fd: posix.fd_t, out: []u8) usize {
+/// Read every byte currently available on a non-blocking socket.
+fn readAll(fd: Socket, out: []u8) usize {
     var got: usize = 0;
     while (got < out.len) {
-        const rc = sys.read(fd, out[got..].ptr, out.len - got);
-        if (posix.errno(rc) != .SUCCESS) break;
-        if (rc == 0) break;
-        got += @intCast(rc);
+        if (comptime is_windows) {
+            const rc = ws2.recv(fd, @ptrCast(out[got..].ptr), @intCast(out.len - got), 0);
+            if (rc <= 0) break;
+            got += @intCast(rc);
+        } else {
+            const rc = sys.read(fd, out[got..].ptr, out.len - got);
+            if (posix.errno(rc) != .SUCCESS) break;
+            if (rc == 0) break;
+            got += @intCast(rc);
+        }
     }
     return got;
 }
 
 test "rx cipher: attach mid-buffer, unread the read-ahead, then pump through compaction and growth" {
-    var fds: [2]i32 = undefined;
-    try testing.expect(posix.errno(sys.socketpair(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0, &fds)) == .SUCCESS);
-    defer _ = sys.close(fds[0]);
-    defer _ = sys.close(fds[1]);
+    const fds = try testSocketPair();
+    defer testClose(fds[0]);
+    defer testClose(fds[1]);
     const c = Conn.create(fds[0], 1 << 20).?;
     defer c.destroy();
 
@@ -1255,8 +1413,8 @@ test "rx cipher: attach mid-buffer, unread the read-ahead, then pump through com
     enc.crypt(plain[37..], wire[37..]);
 
     var sent: usize = 0;
-    sent += @intCast(sys.write(fds[1], wire.ptr, 5000));
-    try testing.expectEqual(@as(i64, 5000), c.pump() >> 2);
+    sent += testWriteAll(fds[1], wire[0..5000]);
+    try testing.expectEqual(@as(i64, 5000), testPumpAtLeast(c, 5000));
 
     // The handshake consumes 37 bytes and reads 100 more ahead (ciphertext).
     try testing.expectEqualSlices(u8, plain[0..37], c.rbuf[c.rstart..][0..37]);
@@ -1278,12 +1436,16 @@ test "rx cipher: attach mid-buffer, unread the read-ahead, then pump through com
     while (got < total) : (round += 1) {
         if (sent < total) {
             const want = @min(total - sent, 70_001);
-            const rc = sys.write(fds[1], wire[sent..].ptr, want);
-            if (posix.errno(rc) == .SUCCESS) sent += @intCast(rc);
+            const rc = testWrite(fds[1], wire[sent..][0..want]);
+            if (rc > 0) sent += @intCast(rc);
         }
         _ = c.pump();
         // Consume only part of what is buffered so data straddles compaction.
         const avail = c.buffered();
+        if (avail == 0) {
+            std.Thread.sleep(std.time.ns_per_ms);
+            continue;
+        }
         const take = if (round % 3 == 0) avail / 2 else avail;
         @memcpy(out[got..][0..take], c.rbuf[c.rstart..][0..take]);
         c.consume(take);
@@ -1294,14 +1456,13 @@ test "rx cipher: attach mid-buffer, unread the read-ahead, then pump through com
 }
 
 test "unread grows the buffer and keeps order" {
-    var fds: [2]i32 = undefined;
-    try testing.expect(posix.errno(sys.socketpair(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0, &fds)) == .SUCCESS);
-    defer _ = sys.close(fds[0]);
-    defer _ = sys.close(fds[1]);
+    const fds = try testSocketPair();
+    defer testClose(fds[0]);
+    defer testClose(fds[1]);
     const c = Conn.create(fds[0], 1 << 20).?;
     defer c.destroy();
-    _ = sys.write(fds[1], "tail", 4);
-    _ = c.pump();
+    _ = testWriteAll(fds[1], "tail");
+    _ = testPumpAtLeast(c, 4);
     try testing.expect(c.unread("mid-"));
     try testing.expect(c.unread("head-"));
     try testing.expectEqualSlices(u8, "head-mid-tail", c.rbuf[c.rstart..c.rend]);
@@ -1315,10 +1476,9 @@ test "unread grows the buffer and keeps order" {
 }
 
 test "tx cipher: queued, direct-send, request, cancel, and block bytes match one RC4 stream" {
-    var fds: [2]i32 = undefined;
-    try testing.expect(posix.errno(sys.socketpair(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0, &fds)) == .SUCCESS);
-    defer _ = sys.close(fds[0]);
-    defer _ = sys.close(fds[1]);
+    const fds = try testSocketPair();
+    defer testClose(fds[0]);
+    defer testClose(fds[1]);
     const c = Conn.create(fds[0], 1 << 20).?;
     defer c.destroy();
 
@@ -1393,7 +1553,7 @@ test "tx cipher: queued, direct-send, request, cancel, and block bytes match one
     put(&expect, &e, &hdr);
     put(&expect, &e, payload[1000..2500]);
     try testing.expectEqual(@as(i64, 0), c.flush());
-    w += readAll(fds[1], wire[w..]);
+    w += testReadExact(fds[1], wire[w..e]);
 
     try testing.expectEqual(e, w);
     try testing.expectEqualSlices(u8, "PRE-ATTACHED", wire[0..plain_start]);
@@ -1412,10 +1572,9 @@ fn reqFrame(buf: []u8, kind: u8, index: u32, offset: u32, length: u32) void {
 }
 
 test "serve answers allowed requests and stops on everything else" {
-    var fds: [2]i32 = undefined;
-    try testing.expect(posix.errno(sys.socketpair(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0, &fds)) == .SUCCESS);
-    defer _ = sys.close(fds[0]);
-    defer _ = sys.close(fds[1]);
+    const fds = try testSocketPair();
+    defer testClose(fds[0]);
+    defer testClose(fds[1]);
     const c = Conn.create(fds[0], 1 << 20).?;
     defer c.destroy();
 
@@ -1447,7 +1606,7 @@ test "serve answers allowed requests and stops on everything else" {
     reqFrame(frames[17..34], 6, 2, 0, BLOCK);
     reqFrame(frames[34..51], 8, 2, 0, BLOCK);
     reqFrame(frames[51..68], 6, 0, BLOCK, BLOCK + 1);
-    _ = sys.write(fds[1], &frames, frames.len);
+    _ = testWrite(fds[1], &frames);
     _ = c.pump();
     try testing.expectEqual(SERVE_UNKNOWN_PIECE, c.serve(st, 64, 1 << 20, &res));
     try testing.expectEqual(@as(u32, 2), res.index);
@@ -1477,7 +1636,7 @@ test "serve answers allowed requests and stops on everything else" {
     // A request past the last piece's end, and an out-of-range index, stop.
     reqFrame(frames[0..17], 6, 2, BLOCK, 101);
     reqFrame(frames[17..34], 6, 3, 0, BLOCK);
-    _ = sys.write(fds[1], &frames, 34);
+    _ = testWrite(fds[1], frames[0..34]);
     _ = c.pump();
     try testing.expectEqual(SERVE_STOP, c.serve(st, 64, 1 << 20, &res));
     c.consume(17);
@@ -1489,7 +1648,7 @@ test "serve answers allowed requests and stops on everything else" {
     try testing.expect(c.serveAllow(SERVE_ALL, 3));
     var many: [17 * 64]u8 = undefined;
     for (0..64) |i| reqFrame(many[i * 17 ..][0..17], 6, @intCast(i % 2), @intCast((i / 2 % 2) * BLOCK), BLOCK);
-    _ = sys.write(fds[1], &many, many.len);
+    _ = testWrite(fds[1], &many);
     _ = c.pump();
     var served: u64 = 0;
     var full = false;

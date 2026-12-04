@@ -74,10 +74,11 @@ class FastContinueEquivalenceTests(unittest.TestCase):
         self._prime()
         self.assertEqual(self.policy.prefer_abundant(self.peer, ctx),
                          self.policy.prefer_abundant_fast(self.peer))
-        # High predicted hazard: both versions say yes.
+        # High predicted hazard: both versions say yes. Train through the public
+        # API so the native and pure-Python FlowNet heads stay in agreement.
         st = self.policy.peers[self.peer]
         st.pending_phi = [100.0] * self.policy.net.phi_dim
-        self.policy.net.w_hazard = [1.0] * self.policy.net.phi_dim
+        self.policy.net.update_hazard(st.pending_phi, True)
         self.assertGreater(self.policy.net.predict_hazard(st.pending_phi), 0.35)
         self.assertTrue(self.policy.prefer_abundant(self.peer, ctx))
         self.assertTrue(self.policy.prefer_abundant_fast(self.peer))

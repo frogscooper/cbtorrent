@@ -6,18 +6,68 @@
 //! single link. Python still owns creation, exclusive publication, and the
 //! verified set; this module only performs I/O on files Python prepared.
 const std = @import("std");
+const builtin = @import("builtin");
 const sha1 = @import("sha1.zig");
 
+const is_windows = builtin.os.tag == .windows;
 const posix = std.posix;
 const sys = posix.system;
+const windows = std.os.windows;
 const alloc = std.heap.c_allocator;
 
-/// Custom negative codes outside the errno range.
+const Fd = if (is_windows) windows.HANDLE else posix.fd_t;
+const INVALID_FD: Fd = if (is_windows) windows.INVALID_HANDLE_VALUE else -1;
+
+/// Custom negative codes outside the errno / Win32 range.
 pub const E_SHORT: i32 = -100_000; // short read / file changed under us
 pub const E_CLOSED: i32 = -100_001;
 pub const E_BOUNDS: i32 = -100_002;
 pub const E_NOTREG: i32 = -100_003;
 pub const E_LINKS: i32 = -100_004;
+
+const E_NOMEM: i32 = if (is_windows) -14 else -@as(i32, @intFromEnum(posix.E.NOMEM));
+const E_INVAL: i32 = if (is_windows) -87 else -@as(i32, @intFromEnum(posix.E.INVAL));
+const E_BADF: i32 = if (is_windows) -6 else -@as(i32, @intFromEnum(posix.E.BADF));
+const E_NOT_SUPPORTED: i32 = if (is_windows) -50 else -@as(i32, @intFromEnum(posix.E.OPNOTSUPP));
+
+const FILE_TYPE_DISK: u32 = 0x0001;
+
+const win_api = if (is_windows) struct {
+    extern "kernel32" fn GetFileInformationByHandle(
+        hFile: windows.HANDLE,
+        lpFileInformation: *windows.BY_HANDLE_FILE_INFORMATION,
+    ) callconv(.winapi) windows.BOOL;
+
+    extern "kernel32" fn GetFileType(
+        hFile: windows.HANDLE,
+    ) callconv(.winapi) windows.DWORD;
+} else struct {};
+
+inline fn isOpen(fd: Fd) bool {
+    return fd != INVALID_FD;
+}
+
+fn closeFd(fd: Fd) void {
+    if (comptime is_windows) {
+        windows.CloseHandle(fd);
+    } else {
+        _ = sys.close(fd);
+    }
+}
+
+fn winErr() i32 {
+    const code = @intFromEnum(windows.GetLastError());
+    return if (code == 0) -5 else -@as(i32, @intCast(code));
+}
+
+fn fsyncFd(fd: Fd) i32 {
+    if (comptime is_windows) {
+        return if (windows.kernel32.FlushFileBuffers(fd) != 0) 0 else winErr();
+    } else {
+        const rc = sys.fsync(fd);
+        return if (posix.errno(rc) == .SUCCESS) 0 else errnoOf(rc);
+    }
+}
 
 fn errnoOf(rc: anytype) i32 {
     return -@as(i32, @intCast(@intFromEnum(posix.errno(rc))));
@@ -27,7 +77,7 @@ const File = struct {
     rel: [:0]u8,
     offset: u64,
     length: u64,
-    fd: posix.fd_t = -1,
+    fd: Fd = INVALID_FD,
     stamp: u64 = 0,
     dirty: bool = false,
 };
@@ -66,7 +116,26 @@ fn setNonblockCloexec(fd: posix.fd_t) i32 {
     return 0;
 }
 
-const AsyncWriter = struct {
+/// The async writer wakes Python through a pipe fd registered with the event
+/// loop. Windows has no portable equivalent here, so writes fall back to the
+/// synchronous verify-and-write path in native.py.
+const AsyncWriter = if (is_windows) struct {
+    notify_r: i32 = -1,
+
+    fn create(_: *Store, _: u32) !*AsyncWriter {
+        return error.Unsupported;
+    }
+
+    fn shutdown(_: *AsyncWriter) void {}
+
+    fn submit(_: *AsyncWriter, _: u32, _: [*]const u8, _: usize, _: u64) i32 {
+        return E_NOT_SUPPORTED;
+    }
+
+    fn poll(_: *AsyncWriter, _: [*]WriteCompletion, _: u32) u32 {
+        return 0;
+    }
+} else struct {
     store: *Store,
     notify_r: posix.fd_t,
     notify_w: posix.fd_t,
@@ -211,7 +280,7 @@ const AsyncWriter = struct {
 };
 
 pub const Store = struct {
-    root_fd: posix.fd_t,
+    root_fd: Fd,
     writable: bool,
     check_size: bool,
     piece_length: u64,
@@ -241,17 +310,20 @@ pub const Store = struct {
         return .{ .start = start, .size = @min(self.piece_length, self.total - start) };
     }
 
-    fn openRel(self: *Store, rel: [:0]const u8) i32 {
+    fn openRel(self: *Store, rel: [:0]const u8, out_fd: *Fd) i32 {
+        if (comptime is_windows) {
+            return self.openRelWindows(rel, out_fd);
+        }
         // Walk components with O_NOFOLLOW so no link below the root is followed.
         var dir = self.root_fd;
         var owned_dir = false;
         defer if (owned_dir) {
-            _ = sys.close(dir);
+            closeFd(dir);
         };
         var it = std.mem.splitScalar(u8, rel, '/');
         var comp_buf: [256]u8 = undefined;
         while (it.next()) |comp| {
-            if (comp.len == 0 or comp.len >= comp_buf.len) return -@as(i32, @intFromEnum(posix.E.INVAL));
+            if (comp.len == 0 or comp.len >= comp_buf.len) return E_INVAL;
             @memcpy(comp_buf[0..comp.len], comp);
             comp_buf[comp.len] = 0;
             const name: [*:0]const u8 = @ptrCast(&comp_buf);
@@ -260,7 +332,7 @@ pub const Store = struct {
                 const flags: posix.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
                 const rc = sys.openat(dir, name, flags, @as(posix.mode_t, 0));
                 if (posix.errno(rc) != .SUCCESS) return errnoOf(rc);
-                if (owned_dir) _ = sys.close(dir);
+                if (owned_dir) closeFd(dir);
                 dir = @intCast(rc);
                 owned_dir = true;
             } else {
@@ -271,13 +343,87 @@ pub const Store = struct {
                 };
                 const rc = sys.openat(dir, name, flags, @as(posix.mode_t, 0));
                 if (posix.errno(rc) != .SUCCESS) return errnoOf(rc);
-                return @intCast(rc);
+                out_fd.* = @intCast(rc);
+                return 0;
             }
         }
-        return -@as(i32, @intFromEnum(posix.E.INVAL));
+        return E_INVAL;
     }
 
-    fn checkFd(self: *Store, fd: posix.fd_t, file: *const File) i32 {
+    fn openRelWindows(self: *Store, rel: [:0]const u8, out_fd: *Fd) i32 {
+        var dir = self.root_fd;
+        var owned_dir = false;
+        defer if (owned_dir) closeFd(dir);
+
+        const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE;
+        var it = std.mem.splitScalar(u8, rel, '/');
+        var wbuf: [260]u16 = undefined;
+        while (it.next()) |comp| {
+            if (comp.len == 0 or std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) return E_INVAL;
+            if (std.mem.indexOfAny(u8, comp, "\\:") != null) return E_INVAL;
+            const wlen = std.unicode.utf8ToUtf16Le(&wbuf, comp) catch return E_INVAL;
+            const last = it.peek() == null;
+            const access: windows.ULONG = if (!last)
+                windows.FILE_LIST_DIRECTORY | windows.FILE_READ_ATTRIBUTES
+            else if (self.writable)
+                windows.FILE_READ_DATA | windows.FILE_WRITE_DATA | windows.FILE_READ_ATTRIBUTES
+            else
+                windows.FILE_READ_DATA | windows.FILE_READ_ATTRIBUTES;
+
+            const h = windows.OpenFile(wbuf[0..wlen], .{
+                .dir = dir,
+                .access_mask = access,
+                .creation = windows.FILE_OPEN,
+                .share_access = share,
+                .filter = if (last) .file_only else .dir_only,
+                .follow_symlinks = false,
+            }) catch |e| return switch (e) {
+                error.FileNotFound => -2,
+                error.AccessDenied => -5,
+                error.IsDir => -5,
+                error.NotDir => -267,
+                error.BadPathName, error.NameTooLong => E_INVAL,
+                else => -5,
+            };
+
+            if (!last) {
+                var info: windows.BY_HANDLE_FILE_INFORMATION = undefined;
+                if (win_api.GetFileInformationByHandle(h, &info) == 0) {
+                    const ec = winErr();
+                    closeFd(h);
+                    return ec;
+                }
+                if ((info.dwFileAttributes & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                    closeFd(h);
+                    return -1920; // ERROR_CANT_ACCESS_FILE
+                }
+                if ((info.dwFileAttributes & windows.FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    closeFd(h);
+                    return -267; // ERROR_DIRECTORY
+                }
+                if (owned_dir) closeFd(dir);
+                dir = h;
+                owned_dir = true;
+            } else {
+                out_fd.* = h;
+                return 0;
+            }
+        }
+        return E_INVAL;
+    }
+
+    fn checkFd(self: *Store, fd: Fd, file: *const File) i32 {
+        if (comptime is_windows) {
+            if (win_api.GetFileType(fd) != FILE_TYPE_DISK) return E_NOTREG;
+            var info: windows.BY_HANDLE_FILE_INFORMATION = undefined;
+            if (win_api.GetFileInformationByHandle(fd, &info) == 0) return winErr();
+            if ((info.dwFileAttributes & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return -1920;
+            if ((info.dwFileAttributes & windows.FILE_ATTRIBUTE_DIRECTORY) != 0) return E_NOTREG;
+            if (self.writable and info.nNumberOfLinks != 1) return E_LINKS;
+            const size: u64 = (@as(u64, info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+            if (self.check_size and size != file.length) return E_SHORT;
+            return 0;
+        }
         var st: posix.Stat = undefined;
         const rc = sys.fstat(fd, &st);
         if (posix.errno(rc) != .SUCCESS) return errnoOf(rc);
@@ -288,51 +434,54 @@ pub const Store = struct {
     }
 
     /// Caller holds the mutex.
-    fn getFdLocked(self: *Store, idx: usize, for_write: bool) i32 {
+    fn getFdLocked(self: *Store, idx: usize, for_write: bool, out_fd: *Fd) i32 {
         if (self.closed) return E_CLOSED;
         const file = &self.files[idx];
         self.clock += 1;
-        if (file.fd >= 0) {
+        if (isOpen(file.fd)) {
             file.stamp = self.clock;
             if (for_write) file.dirty = true;
-            return file.fd;
+            out_fd.* = file.fd;
+            return 0;
         }
         if (self.open_count >= self.max_open) {
             var victim: ?usize = null;
             for (self.files, 0..) |f, i| {
-                if (f.fd >= 0 and (victim == null or f.stamp < self.files[victim.?].stamp)) victim = i;
+                if (isOpen(f.fd) and (victim == null or f.stamp < self.files[victim.?].stamp)) victim = i;
             }
             if (victim) |v| {
                 const old = &self.files[v];
                 if (old.dirty) {
-                    const rc = sys.fsync(old.fd);
-                    if (posix.errno(rc) != .SUCCESS) return errnoOf(rc);
+                    const rc = fsyncFd(old.fd);
+                    if (rc != 0) return rc;
                     old.dirty = false;
                 }
-                _ = sys.close(old.fd);
-                old.fd = -1;
+                closeFd(old.fd);
+                old.fd = INVALID_FD;
                 self.open_count -= 1;
             }
         }
-        const fd = self.openRel(file.rel);
-        if (fd < 0) return fd;
+        var fd: Fd = INVALID_FD;
+        const open_rc = self.openRel(file.rel, &fd);
+        if (open_rc != 0) return open_rc;
         const chk = self.checkFd(fd, file);
         if (chk != 0) {
-            _ = sys.close(fd);
+            closeFd(fd);
             return chk;
         }
         file.fd = fd;
         file.stamp = self.clock;
         file.dirty = for_write;
         self.open_count += 1;
-        return fd;
+        out_fd.* = fd;
+        return 0;
     }
 
-    fn getFd(self: *Store, idx: usize, for_write: bool) i32 {
-        if (self.locked_io) return self.getFdLocked(idx, for_write);
+    fn getFd(self: *Store, idx: usize, for_write: bool, out_fd: *Fd) i32 {
+        if (self.locked_io) return self.getFdLocked(idx, for_write, out_fd);
         self.mutex.lock();
         defer self.mutex.unlock();
-        return self.getFdLocked(idx, for_write);
+        return self.getFdLocked(idx, for_write, out_fd);
     }
 
     fn firstFile(self: *const Store, start: u64) usize {
@@ -352,6 +501,13 @@ pub const Store = struct {
         if (self.locked_io) self.mutex.lock();
         defer if (self.locked_io) self.mutex.unlock();
         if (self.closed) return E_CLOSED;
+        if (buf.len == 0) return 0;
+
+        const ev: if (is_windows) windows.HANDLE else void = if (comptime is_windows)
+            windows.kernel32.CreateEventExW(null, null, windows.CREATE_EVENT_MANUAL_RESET, windows.EVENT_ALL_ACCESS) orelse return winErr()
+        else {};
+        defer if (comptime is_windows) windows.CloseHandle(ev);
+
         var start = start_in;
         var pos: usize = 0;
         var idx = self.firstFile(start);
@@ -359,23 +515,50 @@ pub const Store = struct {
             const file = &self.files[idx];
             const take: usize = @intCast(@min(@as(u64, buf.len - pos), file.offset + file.length - start));
             if (take == 0) continue;
-            const fd = self.getFd(idx, write);
-            if (fd < 0) return fd;
+            var fd: Fd = INVALID_FD;
+            const fd_rc = self.getFd(idx, write, &fd);
+            if (fd_rc != 0) return fd_rc;
             var done: usize = 0;
             while (done < take) {
-                const off: i64 = @intCast(start - file.offset + done);
-                const rc = if (write)
-                    sys.pwrite(fd, buf[pos + done ..].ptr, take - done, off)
-                else
-                    sys.pread(fd, buf[pos + done ..].ptr, take - done, off);
-                switch (posix.errno(rc)) {
-                    .SUCCESS => {},
-                    .INTR => continue,
-                    else => return errnoOf(rc),
+                if (comptime is_windows) {
+                    const off: u64 = start - file.offset + done;
+                    const chunk: windows.DWORD = @intCast(@min(take - done, 0x4000_0000));
+                    var ov = std.mem.zeroes(windows.OVERLAPPED);
+                    ov.DUMMYUNIONNAME.DUMMYSTRUCTNAME.Offset = @truncate(off);
+                    ov.DUMMYUNIONNAME.DUMMYSTRUCTNAME.OffsetHigh = @truncate(off >> 32);
+                    ov.hEvent = ev;
+                    const ok = if (write)
+                        windows.kernel32.WriteFile(fd, buf[pos + done ..].ptr, chunk, null, &ov)
+                    else
+                        windows.kernel32.ReadFile(fd, buf[pos + done ..].ptr, chunk, null, &ov);
+                    if (ok == 0) {
+                        const err = windows.GetLastError();
+                        if (err == .HANDLE_EOF) return E_SHORT;
+                        if (err != .IO_PENDING) return -@as(i32, @intCast(@intFromEnum(err)));
+                    }
+                    var transferred: windows.DWORD = 0;
+                    if (windows.kernel32.GetOverlappedResult(fd, &ov, &transferred, windows.TRUE) == 0) {
+                        const err = windows.GetLastError();
+                        if (err == .HANDLE_EOF) return E_SHORT;
+                        return -@as(i32, @intCast(@intFromEnum(err)));
+                    }
+                    if (transferred == 0) return E_SHORT;
+                    done += transferred;
+                } else {
+                    const off: i64 = @intCast(start - file.offset + done);
+                    const rc = if (write)
+                        sys.pwrite(fd, buf[pos + done ..].ptr, take - done, off)
+                    else
+                        sys.pread(fd, buf[pos + done ..].ptr, take - done, off);
+                    switch (posix.errno(rc)) {
+                        .SUCCESS => {},
+                        .INTR => continue,
+                        else => return errnoOf(rc),
+                    }
+                    const n: usize = @intCast(rc);
+                    if (n == 0) return E_SHORT;
+                    done += n;
                 }
-                const n: usize = @intCast(rc);
-                if (n == 0) return E_SHORT;
-                done += n;
             }
             pos += take;
             start += take;
@@ -435,15 +618,16 @@ pub const Store = struct {
     pub fn writePiece(self: *Store, index: u32, data: []const u8) i32 {
         const span = self.pieceSpan(index) orelse return E_BOUNDS;
         if (data.len != span.size) return E_BOUNDS;
-        if (!self.writable) return -@as(i32, @intFromEnum(posix.E.BADF));
+        if (!self.writable) return E_BADF;
         return self.io(span.start, @constCast(data), true);
     }
 
     pub fn asyncStart(self: *Store, threads: u32) i32 {
+        if (comptime is_windows) return E_NOT_SUPPORTED;
         if (self.closed) return E_CLOSED;
         if (self.async_writer) |w| return w.notify_r;
         const w = AsyncWriter.create(self, threads) catch
-            return -@as(i32, @intFromEnum(posix.E.NOMEM));
+            return E_NOMEM;
         self.async_writer = w;
         return w.notify_r;
     }
@@ -468,19 +652,19 @@ pub const Store = struct {
         defer self.mutex.unlock();
         var first: i32 = 0;
         for (self.files) |*f| {
-            if (f.fd < 0) continue;
+            if (!isOpen(f.fd)) continue;
             if (sync and f.dirty) {
-                const rc = sys.fsync(f.fd);
-                if (posix.errno(rc) != .SUCCESS and first == 0) first = errnoOf(rc);
+                const rc = fsyncFd(f.fd);
+                if (rc != 0 and first == 0) first = rc;
             }
-            _ = sys.close(f.fd);
-            f.fd = -1;
+            closeFd(f.fd);
+            f.fd = INVALID_FD;
             f.dirty = false;
         }
         self.open_count = 0;
-        if (self.root_fd >= 0) {
-            _ = sys.close(self.root_fd);
-            self.root_fd = -1;
+        if (isOpen(self.root_fd)) {
+            closeFd(self.root_fd);
+            self.root_fd = INVALID_FD;
         }
         self.closed = true;
         return first;
@@ -496,6 +680,54 @@ pub const Store = struct {
         alloc.destroy(self);
     }
 };
+
+fn openRootDir(root: [*:0]const u8, err: *i32) ?Fd {
+    if (comptime is_windows) {
+        const root_w = std.unicode.utf8ToUtf16LeAllocZ(alloc, std.mem.span(root)) catch {
+            err.* = E_INVAL;
+            return null;
+        };
+        defer alloc.free(root_w);
+        const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE;
+        const h = windows.kernel32.CreateFileW(
+            root_w.ptr,
+            windows.FILE_LIST_DIRECTORY | windows.FILE_READ_ATTRIBUTES,
+            share,
+            null,
+            windows.OPEN_EXISTING,
+            windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OPEN_REPARSE_POINT,
+            null,
+        );
+        if (h == windows.INVALID_HANDLE_VALUE) {
+            err.* = winErr();
+            return null;
+        }
+        var info: windows.BY_HANDLE_FILE_INFORMATION = undefined;
+        if (win_api.GetFileInformationByHandle(h, &info) == 0) {
+            err.* = winErr();
+            closeFd(h);
+            return null;
+        }
+        if ((info.dwFileAttributes & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            closeFd(h);
+            err.* = -1920; // ERROR_CANT_ACCESS_FILE
+            return null;
+        }
+        if ((info.dwFileAttributes & windows.FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            closeFd(h);
+            err.* = -267; // ERROR_DIRECTORY
+            return null;
+        }
+        return h;
+    }
+    const dflags: posix.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+    const rc = sys.openat(posix.AT.FDCWD, root, dflags, @as(posix.mode_t, 0));
+    if (posix.errno(rc) != .SUCCESS) {
+        err.* = errnoOf(rc);
+        return null;
+    }
+    return @intCast(rc);
+}
 
 pub fn open(
     root: [*:0]const u8,
@@ -515,16 +747,10 @@ pub fn open(
         err.* = E_BOUNDS;
         return null;
     }
-    const dflags: posix.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
-    const rc = sys.openat(posix.AT.FDCWD, root, dflags, @as(posix.mode_t, 0));
-    if (posix.errno(rc) != .SUCCESS) {
-        err.* = errnoOf(rc);
-        return null;
-    }
-    const root_fd: posix.fd_t = @intCast(rc);
+    const root_fd = openRootDir(root, err) orelse return null;
     const self = alloc.create(Store) catch {
-        _ = sys.close(root_fd);
-        err.* = -@as(i32, @intFromEnum(posix.E.NOMEM));
+        closeFd(root_fd);
+        err.* = E_NOMEM;
         return null;
     };
     const files = alloc.alloc(File, nfiles) catch null;
@@ -535,8 +761,8 @@ pub fn open(
         if (ends) |e| alloc.free(e);
         if (hcopy) |h| alloc.free(h);
         alloc.destroy(self);
-        _ = sys.close(root_fd);
-        err.* = -@as(i32, @intFromEnum(posix.E.NOMEM));
+        closeFd(root_fd);
+        err.* = E_NOMEM;
         return null;
     }
     @memcpy(hcopy.?, hashes[0 .. @as(usize, npieces) * 20]);
@@ -549,8 +775,8 @@ pub fn open(
             alloc.free(ends.?);
             alloc.free(hcopy.?);
             alloc.destroy(self);
-            _ = sys.close(root_fd);
-            err.* = -@as(i32, @intFromEnum(posix.E.NOMEM));
+            closeFd(root_fd);
+            err.* = E_NOMEM;
             return null;
         };
         files.?[i] = .{ .rel = rel, .offset = offset, .length = lengths[i] };
@@ -586,7 +812,7 @@ const RehashCtx = struct {
 
 fn rehashWorker(ctx: *RehashCtx) void {
     const buf = alloc.alloc(u8, @intCast(ctx.store.piece_length)) catch {
-        ctx.error_code.store(-@as(i32, @intFromEnum(posix.E.NOMEM)), .monotonic);
+        ctx.error_code.store(E_NOMEM, .monotonic);
         return;
     };
     defer alloc.free(buf);

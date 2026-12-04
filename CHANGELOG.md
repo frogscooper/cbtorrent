@@ -4,10 +4,20 @@ Versions follow the `version` in `pyproject.toml`. Pull-request numbers link to
 [docs/PR_NOTES.md](docs/PR_NOTES.md) where a short explanation exists. The project
 is pre-1.0 and experimental: minor versions may change CLI flags and report formats.
 
-## Unreleased
+## 0.4.0 - 2026-12-04
 
 ### Added
 
+- Windows native data plane: `cbcore.dll` uses Winsock2 for socket I/O and
+  overlapped Win32 file handles for positional storage I/O and resume rehash,
+  with reparse-point and hard-link checks matching the POSIX path.
+  `cbtorrent/native.py` bridges readiness onto the default
+  `ProactorEventLoop` through `_SocketPoller`, and
+  `python -m cbtorrent.native wheel --target windows` cross-builds
+  `py3-none-win_amd64` / `py3-none-win_arm64` wheels with no third-party runtime
+  DLLs. The reactor thread, native create hashing, and the async writer stay
+  POSIX-only; Windows uses the per-socket poller, the Python hasher, and
+  synchronous verify-and-write instead.
 - Desktop GUI redesign: a queue list above a detail pane (dotted progress meter,
   Overview/Files/Peers/Details tabs), one contextual action button (Start, Pause,
   Retry, Check files), menu bar, right-click menu, and keyboard shortcuts.

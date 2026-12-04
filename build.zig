@@ -46,6 +46,9 @@ fn coreModule(
         .link_libc = true,
         .pic = true,
     });
+    if (target.result.os.tag == .windows) {
+        mod.linkSystemLibrary("ws2_32", .{});
+    }
     if (target.result.cpu.arch == .x86_64) {
         var query = target.query;
         const x86 = std.Target.x86.Feature;
