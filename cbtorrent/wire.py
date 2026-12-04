@@ -13,7 +13,8 @@ from time import perf_counter
 
 from . import native
 from .metrics import Metrics
-from .extensions import MAX_EXTENDED, RESERVED, MetadataServer, handshake as extension_handshake
+from .extensions import (MAX_EXTENDED, MetadataServer, handshake as extension_handshake,
+                         reserved)
 
 PROTOCOL = b"\x13BitTorrent protocol"
 BLOCK_SIZE = 16 * 1024
@@ -23,6 +24,10 @@ _TCP_LOW_WATER = 1024 * 1024
 _UNPACK_U32 = struct.Struct("!I").unpack_from
 _UNPACK_PIECE_HDR = struct.Struct("!II").unpack_from
 _PACK_REQ_FRAME = struct.Struct("!IBIII").pack
+HASH_FIELDS = struct.Struct("!32sIIII")  # BEP 52 pieces root, base, index, length, proof layers
+MAX_HASH_LENGTH = 512
+MAX_PROOF_LAYERS = 32
+MAX_HASH_MESSAGE = 1 + HASH_FIELDS.size + MAX_HASH_LENGTH * 32 + MAX_PROOF_LAYERS * 32
 _BIT_REVERSE = bytes(int(f"{b:08b}"[::-1], 2) for b in range(256))
 _BLOCK_LAYOUTS: dict[int, tuple[tuple[int, int], ...]] = {}
 
@@ -460,6 +465,79 @@ def message(kind: int, payload: bytes = b"") -> bytes:
     return struct.pack("!IB", 1 + len(payload), kind) + payload
 
 
+def _check_hash_fields(root, base, index, length, proof_layers):
+    if not isinstance(root, bytes) or len(root) != 32:
+        raise ValueError("hash message requires a 32-byte pieces root")
+    if type(base) is not int or base < 0 or type(index) is not int or index < 0:
+        raise ValueError("invalid hash layer or index")
+    if (type(length) is not int or length < 2 or length > MAX_HASH_LENGTH
+            or length & (length - 1)):
+        raise ValueError("hash length must be a power of two in 2..512")
+    if index % length:
+        raise ValueError("hash index must be a multiple of length")
+    if type(proof_layers) is not int or not 0 <= proof_layers <= MAX_PROOF_LAYERS:
+        raise ValueError("invalid hash proof layers")
+
+
+def hash_request(root, base, index, length, proof_layers) -> bytes:
+    """BEP 52 hash request payload (message 21)."""
+    _check_hash_fields(root, base, index, length, proof_layers)
+    return HASH_FIELDS.pack(root, base, index, length, proof_layers)
+
+
+def parse_hash_request(payload):
+    """Validated (root, base, index, length, proof layers) from a request or reject."""
+    if len(payload) != HASH_FIELDS.size:
+        raise ValueError("invalid hash request size")
+    fields = HASH_FIELDS.unpack(payload)
+    _check_hash_fields(*fields)
+    return fields
+
+
+def hash_reject(root, base, index, length, proof_layers) -> bytes:
+    """BEP 52 hash reject payload (message 23); it repeats the request fields."""
+    return hash_request(root, base, index, length, proof_layers)
+
+
+def parse_hash_reject(payload):
+    """Validated fields of a BEP 52 hash reject message."""
+    return parse_hash_request(payload)
+
+
+def _proof_count(length, proof_layers):
+    """BEP 52 proof hashes: layers implied by the range are counted but omitted."""
+    return max(0, proof_layers - (length.bit_length() - 1) + 1)
+
+
+def hashes_message(root, base, index, length, proof_layers, hashes, proof) -> bytes:
+    """BEP 52 hashes payload (message 22): request fields, hashes, then proof."""
+    _check_hash_fields(root, base, index, length, proof_layers)
+    hashes, proof = tuple(hashes), tuple(proof)
+    if len(hashes) != length or any(len(value) != 32 for value in hashes):
+        raise ValueError("hash response has the wrong number of hashes")
+    if len(proof) != _proof_count(length, proof_layers) or any(len(value) != 32 for value in proof):
+        raise ValueError("hash response has the wrong number of proof hashes")
+    return HASH_FIELDS.pack(root, base, index, length, proof_layers) + b"".join(hashes) + b"".join(proof)
+
+
+def parse_hashes(payload):
+    """Validated (fields, hashes, proof) from a BEP 52 hashes message."""
+    if len(payload) < HASH_FIELDS.size:
+        raise ValueError("invalid hashes message")
+    fields = HASH_FIELDS.unpack_from(payload)
+    _check_hash_fields(*fields)
+    _root, _base, _index, length, proof_layers = fields
+    expected = HASH_FIELDS.size + length * 32 + _proof_count(length, proof_layers) * 32
+    if len(payload) != expected:
+        raise ValueError("invalid hashes message size")
+    body = payload[HASH_FIELDS.size:]
+    hashes = tuple(body[i:i + 32] for i in range(0, length * 32, 32))
+    start = length * 32
+    proof = tuple(body[start + i:start + i + 32]
+                  for i in range(0, len(body) - start, 32))
+    return fields, hashes, proof
+
+
 class Peer:
     def __init__(self, reader, writer, torrent, metrics: Metrics, timeout: float, *,
                  pex=None, upload_source=None, on_upload_interest=None):
@@ -469,6 +547,7 @@ class Peer:
         self.allowed_fast_mask = 0
         self.suggested = set()
         self.fast_ext = False
+        self.v2_ext = False
         self.remote_reqq = None
         self.choked = True
         self.peer_interested = False
@@ -497,7 +576,7 @@ class Peer:
         self._nc = reader if native.lib is not None and isinstance(reader, native.NativeConnection) else None
         if self._nc is not None:
             hashes = getattr(torrent, "hashes", ())
-            self._nc.set_frame_limit(max(MAX_EXTENDED + 1, 1 + (len(hashes) + 7) // 8))
+            self._nc.set_frame_limit(max(MAX_EXTENDED + 1, MAX_HASH_MESSAGE, 1 + (len(hashes) + 7) // 8))
             self.pending = native.NativePending(self._nc)
         if upload_source is not None:
             self.enable_serving(upload_source)
@@ -709,13 +788,15 @@ class Peer:
             await self.drain()
 
     async def handshake(self, peer_id):
-        await self.send(PROTOCOL + RESERVED + self.torrent.info_hash + peer_id)
+        v2 = getattr(self.torrent, "meta_version", 1) == 2
+        await self.send(PROTOCOL + reserved(v2) + self.torrent.info_hash + peer_id)
         reply = await self.read(68)
         if reply[:20] != PROTOCOL or reply[28:48] != self.torrent.info_hash:
             raise ValueError("peer handshake does not match torrent")
         if reply[48:] == peer_id:
             raise ValueError("self connection")
         self.fast_ext = bool(reply[27] & 0x04)
+        self.v2_ext = bool(reply[27] & 0x10)
         if reply[25] & 0x10:
             await self.send(extension_handshake(self.extensions.info, pex=self.pex is not None))
         await self.send(message(2))
@@ -741,7 +822,7 @@ class Peer:
         elif (fp := self._fast_proto) is not None:
             # Consume only whole frames so the head of the buffer is always a
             # frame boundary (the seeder's serving callback relies on it).
-            limit = max(MAX_EXTENDED + 1, 1 + (len(self.torrent.hashes) + 7) // 8)
+            limit = max(MAX_EXTENDED + 1, MAX_HASH_MESSAGE, 1 + (len(self.torrent.hashes) + 7) // 8)
             while True:
                 buf, pos = fp._buf, fp._pos
                 avail = len(buf) - pos
@@ -764,7 +845,7 @@ class Peer:
                 return None, b""
         else:
             size = struct.unpack("!I", await self.read(4))[0]
-            limit = max(MAX_EXTENDED + 1, 1 + (len(self.torrent.hashes) + 7) // 8)
+            limit = max(MAX_EXTENDED + 1, MAX_HASH_MESSAGE, 1 + (len(self.torrent.hashes) + 7) // 8)
             if size > limit:
                 raise ValueError("oversized peer message")
             if size == 0:
@@ -859,6 +940,10 @@ class Peer:
                 if not (self.allowed_fast_mask & bit) and self.allowed_fast_mask.bit_count() < MAX_FAST_PIECES:
                     self.allowed_fast_mask |= bit
                 return kind, payload
+        elif kind in (21, 22, 23):
+            # BEP 52 hash exchange: the caller that sent a request validates
+            # the response fields against it.
+            return kind, payload
         elif kind not in (6, 7, 8):
             raise ValueError("unsupported peer message")
         self.seen_message = True
@@ -1203,7 +1288,7 @@ class Peer:
         exhausted = False
         cached_cap = None
         cap_checked_at = 0.0
-        frame_limit = max(MAX_EXTENDED + 1, 1 + (len(self.torrent.hashes) + 7) // 8)
+        frame_limit = max(MAX_EXTENDED + 1, MAX_HASH_MESSAGE, 1 + (len(self.torrent.hashes) + 7) // 8)
         try:
             while True:
                 # Reconcile finished/co-owned entries: if a peer finished scanning

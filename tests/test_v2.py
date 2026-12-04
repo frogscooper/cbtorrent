@@ -301,3 +301,140 @@ class V2OnlyDownloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(report["complete"])
         self.assertEqual(report["hash_failures"], 0)
         self.assertEqual(out.read_bytes(), payload)
+
+
+class HashMessageTests(unittest.TestCase):
+    """BEP 52 hash request/hashes/reject codec bounds."""
+
+    root = b"\x11" * 32
+
+    def test_hash_request_roundtrip(self):
+        from cbtorrent.wire import hash_request, parse_hash_request
+        payload = hash_request(self.root, 0, 128, 64, 3)
+        self.assertEqual(parse_hash_request(payload), (self.root, 0, 128, 64, 3))
+
+    def test_hashes_roundtrip(self):
+        from cbtorrent.wire import hashes_message, parse_hashes
+        hashes = tuple(bytes([i]) * 32 for i in range(4))
+        proof = (b"\xaa" * 32, b"\xbb" * 32)  # 4 hashes imply 2 layers, 3 requested
+        payload = hashes_message(self.root, 0, 4, 4, 3, hashes, proof)
+        fields, got_hashes, got_proof = parse_hashes(payload)
+        self.assertEqual(fields, (self.root, 0, 4, 4, 3))
+        self.assertEqual(got_hashes, hashes)
+        self.assertEqual(got_proof, proof)
+
+    def test_invalid_requests_are_rejected(self):
+        from cbtorrent.wire import hash_request
+        cases = [
+            (self.root, 0, 0, 1, 0),     # length below two
+            (self.root, 0, 0, 3, 0),     # not a power of two
+            (self.root, 0, 1, 2, 0),     # index not a multiple of length
+            (self.root, 0, 0, 1024, 0),  # above the 512 hash limit
+            (self.root, 0, 0, 2, 33),    # too many proof layers
+            (b"short", 0, 0, 2, 0),      # bad pieces root
+        ]
+        for fields in cases:
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                hash_request(*fields)
+
+    def test_malformed_and_mismatched_payloads_are_rejected(self):
+        from cbtorrent.wire import hash_request, hashes_message, parse_hashes, parse_hash_request
+        with self.assertRaises(ValueError):
+            parse_hash_request(b"short")
+        request = hash_request(self.root, 0, 0, 2, 1)
+        with self.assertRaises(ValueError):
+            parse_hashes(request)  # a request is not a hashes message
+        with self.assertRaises(ValueError):
+            hashes_message(self.root, 0, 0, 2, 1, (b"\x00" * 32,), ())  # missing proof
+        with self.assertRaises(ValueError):
+            hashes_message(self.root, 0, 0, 2, 1, (b"\x00" * 32, b"\x00" * 32), (b"\x00" * 31,))
+
+
+class V2HashServingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_seeder_answers_leaf_and_piece_layers(self):
+        from cbtorrent.seeder import FileSource
+        payload = bytes((i * 131 + 11) % 256 for i in range(200_000))
+        torrent = Torrent.from_bytes(v2_torrent(b"data.bin", [((), payload)], piece_length=32768))
+        self.assertTrue(torrent.v2_layers)
+        pieces_root = torrent.v2_files[0][0]
+        src = self.root / "seed.bin"
+        src.write_bytes(payload)
+        source = FileSource(torrent, src)
+        self.addCleanup(source.close)
+        leaves = [sha256(payload[i:i + 16384]).digest() for i in range(0, len(payload), 16384)]
+        leaves += [bytes(32)] * (-len(leaves) % (1 << (len(leaves) - 1).bit_length()))
+        hashes, proof = source.hash_block(pieces_root, 0, 0, 8, 3)
+        self.assertEqual(hashes, tuple(leaves[:8]))
+        self.assertEqual(len(proof), 1)  # the range root's sibling at layer 3
+        piece_layer = (torrent.piece_length // 16384).bit_length() - 1
+        hashes, _proof = source.hash_block(pieces_root, piece_layer, 0, 2, 0)
+        self.assertEqual(b"".join(hashes), torrent.v2_layers[pieces_root][:64])
+        self.assertIsNone(source.hash_block(b"\x99" * 32, 0, 0, 8, 0))
+        self.assertIsNone(source.hash_block(pieces_root, 2, 0, 2, 0))
+        self.assertIsNone(source.hash_block(pieces_root, 0, 8, 512, 0))
+
+
+class V2MagnetTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_reserved_v2_bit(self):
+        from cbtorrent.extensions import reserved
+        self.assertFalse(reserved()[-1] & 0x10)
+        self.assertTrue(reserved(True)[-1] & 0x10)
+        self.assertEqual(reserved(True)[:-1], reserved()[:-1])
+
+    def test_metadata_cache_accepts_v2_digests(self):
+        from cbtorrent.metadata_cache import MetadataCache
+        payload = bytes((i * 131 + 5) % 256 for i in range(40_000))
+        torrent = Torrent.from_bytes(v2_torrent(b"data.bin", [((), payload)], piece_length=16384))
+        cache = MetadataCache(self.root / "metadata")
+        cache.put(torrent)
+        cached = cache.get(torrent.v2_info_hash)
+        self.assertEqual(cached.info_bytes, torrent.info_bytes)
+        self.assertTrue(cached.needs_v2_layers)
+        self.assertIsNone(cache.get(torrent.info_hash))
+
+    def test_btmh_magnet_parses_the_v2_hash(self):
+        from cbtorrent.magnet import Magnet
+        digest = bytes(range(32))
+        magnet = Magnet.parse(f"magnet:?xt=urn:btmh:1220{digest.hex()}&dn=file")
+        self.assertEqual(magnet.v2_info_hash, digest)
+        self.assertEqual(magnet.info_hash, digest[:20])
+        self.assertEqual(magnet.name, "file")
+        for uri in ("magnet:?xt=urn:btmh:1221" + "00" * 32,
+                    "magnet:?xt=urn:btmh:1220" + "00" * 31,
+                    "magnet:?xt=urn:btmh:"):
+            with self.subTest(uri=uri), self.assertRaises(ValueError):
+                Magnet.parse(uri)
+
+    async def test_v2_magnet_download_from_a_local_seeder(self):
+        from cbtorrent.bencode import decode, encode
+        from cbtorrent.magnet import Magnet, download_magnet
+        from cbtorrent.seeder import FileSource, SeedServer
+        payload = bytes((i * 131 + 13) % 256 for i in range(200_000))
+        raw = v2_torrent(b"data.bin", [((), payload)], piece_length=32768)
+        torrent = Torrent.from_bytes(raw)
+        src = self.root / "seed.bin"
+        src.write_bytes(payload)
+        source = FileSource(torrent, src)
+        self.addCleanup(source.close)
+        seeder = SeedServer(torrent, source)
+        port = await seeder.start("127.0.0.1", 0)
+        self.addAsyncCleanup(seeder.close)
+        digest = sha256(encode(decode(raw)[b"info"])).hexdigest()
+        magnet = Magnet.parse(f"magnet:?xt=urn:btmh:1220{digest}&dn=data.bin")
+        out = self.root / "out.bin"
+        report = await download_magnet(
+            magnet, [("127.0.0.1", port)], out, metadata_timeout=10.0, timeout=5.0,
+            piece_timeout=10.0, use_trackers=False, listen_host="127.0.0.1")
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["hash_failures"], 0)
+        self.assertEqual(out.read_bytes(), payload)

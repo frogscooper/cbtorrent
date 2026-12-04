@@ -1,26 +1,28 @@
-"""v1 magnet parsing, bounded metadata discovery, and the normal download handoff."""
+"""v1/v2 magnet parsing, bounded metadata discovery, and the normal download handoff."""
 import asyncio
 import base64
 import math
 import os
 import statistics
 import struct
+from collections import deque
 from dataclasses import dataclass, replace
-from hashlib import sha1
+from hashlib import sha1, sha256
 from time import perf_counter
 from urllib.parse import parse_qsl, urlsplit
 
-from .bencode import encode
+from .bencode import decode, encode
 from .client import DownloadError, download
 from .dht import DEFAULT_BOOTSTRAP, DhtNode
 from .diagnostics import describe_error, install_reset_filter
-from .extensions import (BLOCK, MAX_EXTENDED, METADATA_ID, RESERVED, extended,
-                         handshake, metadata_message, negotiation)
-from .metainfo import Torrent
+from .extensions import (BLOCK, MAX_EXTENDED, METADATA_ID, extended,
+                         handshake, metadata_message, negotiation, reserved)
+from .metainfo import Torrent, V2_BLOCK, merkle_levels
 from .metadata_cache import verified_metadata
 from .metrics import Metrics
 from .tracker import announce
-from .wire import PROTOCOL, Peer
+from .wire import (MAX_HASH_LENGTH, MAX_PROOF_LAYERS, PROTOCOL, Peer, hash_request,
+                   message, parse_hash_request, parse_hashes)
 
 
 def endpoint(value):
@@ -42,6 +44,8 @@ class Magnet:
     name: str
     trackers: tuple[str, ...] = ()
     peers: tuple[tuple[str, int], ...] = ()
+    # Full SHA-256 info hash from xt=urn:btmh (BEP 52); empty for v1-only magnets.
+    v2_info_hash: bytes = b""
     # Pending metadata has no trusted layout. These are display placeholders.
     length: int = 0
     files: tuple = ()
@@ -55,7 +59,7 @@ class Magnet:
         if parsed.scheme.lower() != "magnet" or parsed.netloc or parsed.path or parsed.fragment:
             raise ValueError("invalid magnet URI")
         pairs = parse_qsl(parsed.query, max_num_fields=128, errors="strict")
-        hashes, trackers, peers, name = set(), [], [], None
+        v1_hashes, v2_hashes, trackers, peers, name = set(), set(), [], [], None
         for key, value in pairs:
             if key == "xt" and value.lower().startswith("urn:btih:"):
                 raw = value[9:]
@@ -70,7 +74,16 @@ class Magnet:
                     raise ValueError("invalid v1 magnet info hash") from None
                 if len(digest) != 20:
                     raise ValueError("invalid v1 magnet info hash")
-                hashes.add(digest)
+                v1_hashes.add(digest)
+            elif key == "xt" and value.lower().startswith("urn:btmh:"):
+                raw = value[9:]
+                # Multihash: 0x12 (sha2-256), 0x20 (32-byte digest), then the hash.
+                if len(raw) != 68 or raw[:4].lower() != "1220":
+                    raise ValueError("invalid v2 magnet info hash")
+                try:
+                    v2_hashes.add(bytes.fromhex(raw[4:]))
+                except ValueError:
+                    raise ValueError("invalid v2 magnet info hash") from None
             elif key == "dn" and name is None:
                 name = "".join(c for c in value[:256] if c.isprintable())
             elif key == "tr":
@@ -82,13 +95,16 @@ class Magnet:
                 trackers.append(value)
             elif key == "x.pe":
                 peers.append(endpoint(value))
-        if len(hashes) != 1:
-            raise ValueError("magnet requires one unambiguous v1 (btih) info hash")
+        if len(v1_hashes) > 1 or len(v2_hashes) > 1 or not (v1_hashes or v2_hashes):
+            raise ValueError("magnet requires one unambiguous info hash")
         if len(trackers) > 8 or len(peers) > 50:
             raise ValueError("magnet allows at most 8 trackers and 50 explicit peers")
-        digest = hashes.pop()
+        v2 = v2_hashes.pop() if v2_hashes else b""
+        # A v1 hash identifies the swarm for hybrid torrents; a v2-only magnet
+        # uses the truncated SHA-256 for the handshake and tracker.
+        digest = v1_hashes.pop() if v1_hashes else v2[:20]
         return cls(uri, digest, name or digest.hex(), tuple(dict.fromkeys(trackers)),
-                   tuple(dict.fromkeys(peers)))
+                   tuple(dict.fromkeys(peers)), v2_info_hash=v2)
 
 
 def load_source(source):
@@ -282,7 +298,9 @@ class MetadataAssembler:
     def _verify(self):
         raw = b"".join(self.blocks[p][0] for p in range(self.count))
         contributors = {sender for _, sender in self.blocks.values()}
-        if sha1(raw).digest() != self.magnet.info_hash:
+        digest = self.magnet.v2_info_hash or self.magnet.info_hash
+        actual = sha256(raw).digest() if len(digest) == 32 else sha1(raw).digest()
+        if actual != digest:
             self.hash_failures += 1
             self.metrics.hash_failures += 1
             if len(contributors) == 1:
@@ -295,11 +313,11 @@ class MetadataAssembler:
             self._reset()
             return
         self.contributors = tuple(contributors)
-        for size, piece, digest, sender in self.failed:
-            if size != len(raw) or digest != sha1(raw[piece * BLOCK:(piece + 1) * BLOCK]).digest():
+        for size, piece, block_digest, sender in self.failed:
+            if size != len(raw) or block_digest != sha1(raw[piece * BLOCK:(piece + 1) * BLOCK]).digest():
                 self.ban(sender)  # Proven: it sent bytes that differ from the verified dictionary.
         try:
-            torrent = verified_metadata(raw, self.magnet.info_hash)
+            torrent = verified_metadata(raw, digest, strict_layers=False)
             if torrent.private:
                 raise ValueError("private magnets are unsupported; use the original .torrent file")
         except ValueError as error:
@@ -364,7 +382,7 @@ async def metadata_peer(assembler, conn, *, timeout):
     conn.peer = peer
     try:
         peer_id = b"-CB0002-" + os.urandom(12)
-        await peer.send(PROTOCOL + RESERVED + magnet.info_hash + peer_id)
+        await peer.send(PROTOCOL + reserved(bool(magnet.v2_info_hash)) + magnet.info_hash + peer_id)
         reply = await peer.read(68)
         if reply[:20] != PROTOCOL or reply[28:48] != magnet.info_hash or reply[48:] == peer_id:
             raise ValueError("invalid handshake for this magnet")
@@ -456,6 +474,122 @@ def handoff_order(addresses, conns, banned):
     return tuple(sorted((a for a in addresses if a not in banned), key=rank))
 
 
+HASH_STEP = 512  # hashes per BEP 52 range request (the spec's SHOULD maximum)
+
+
+async def _hash_peer(manifest, address, timeout, metrics):
+    """Handshake with one peer for BEP 52 hash requests."""
+    async with asyncio.timeout(timeout):
+        reader, writer = await asyncio.open_connection(*address, limit=MAX_EXTENDED)
+    peer = Peer(reader, writer, manifest, metrics, timeout)
+    try:
+        await peer.handshake(b"-CB0002-" + os.urandom(12))
+    except BaseException:
+        await peer.close()
+        raise
+    return peer
+
+
+async def _hash_reply(peer, fields):
+    """Read until the hashes or hash reject answering `fields` arrives."""
+    while True:
+        kind, payload = await peer.receive()
+        if kind == 22:
+            reply_fields, hashes, proof = parse_hashes(payload)
+            if reply_fields != fields:
+                raise ValueError("hash response does not match the request")
+            return hashes, proof
+        if kind == 23:
+            if parse_hash_request(payload) != fields:
+                raise ValueError("hash reject does not match the request")
+            raise ValueError("peer rejected hash request")
+        if kind in (None, 0, 1, 2, 3, 4, 5, 6, 7, 8, 13, 14, 15, 16, 17, 20):
+            continue
+        raise ValueError("unexpected message during hash exchange")
+
+
+def _hash_ancestor(index, length, hashes, proof):
+    """The ancestor a leaf range and its uncle hashes prove, one layer per proof."""
+    nodes = list(hashes)
+    for _ in range(length.bit_length() - 1):
+        nodes = [sha256(nodes[i] + nodes[i + 1]).digest() for i in range(0, len(nodes), 2)]
+    current = nodes[0]
+    for layer, uncle in enumerate(proof, length.bit_length() - 1):
+        if (index >> layer) & 1:
+            current = sha256(uncle + current).digest()
+        else:
+            current = sha256(current + uncle).digest()
+    return current
+
+
+async def _fetch_file_leaves(peer, root, length, timeout):
+    """All leaf hashes of one file, zero-padded to a power of two.
+
+    Ranges are aligned power-of-two blocks with proofs, so each answer is
+    checked against the pieces root before it is accepted.
+    """
+    count = max(1, -(-length // V2_BLOCK))
+    padded = 1 << (count - 1).bit_length()
+    if padded == 1:
+        return [root]
+    depth = padded.bit_length() - 1
+    step = min(HASH_STEP, padded)
+    proof_layers = min(MAX_PROOF_LAYERS, depth - 1)
+    leaves = [bytes(32)] * padded
+    for index in range(0, padded, step):
+        fields = (root, 0, index, step, proof_layers)
+        async with asyncio.timeout(timeout):
+            await peer.send(message(21, hash_request(*fields)))
+            hashes, proof = await _hash_reply(peer, fields)
+        ancestor = _hash_ancestor(index, step, hashes, proof)
+        if step.bit_length() - 1 + len(proof) == depth and ancestor != root:
+            raise ValueError("hash proof does not match pieces root")
+        leaves[index:index + step] = hashes
+    return leaves
+
+
+async def fetch_piece_layers(manifest, addresses, *, timeout=10.0, metrics=None):
+    """Fetch BEP 52 leaf hashes and rebuild a v2 magnet's piece layers.
+
+    Every range is verified against its file's pieces root, and each complete
+    tree must reproduce that root, so a lying peer cannot inject piece hashes.
+    A failed peer is abandoned and its remaining files retried on the next one.
+    """
+    files = deque((root, offset, length)
+                  for root, offset, length in manifest.v2_files if length)
+    if not files:
+        raise ValueError("v2 metadata has no files to fetch hashes for")
+    metrics = metrics or Metrics()
+    layers = {}
+    depth = (manifest.piece_length // V2_BLOCK).bit_length() - 1
+    last_error = None
+    for address in addresses:
+        if not files:
+            break
+        peer = None
+        try:
+            peer = await _hash_peer(manifest, address, timeout, metrics)
+            while files:
+                root, _offset, length = files[0]
+                levels = merkle_levels(await _fetch_file_leaves(peer, root, length, timeout))
+                if levels[-1][0] != root:
+                    raise ValueError("hash tree does not match pieces root")
+                if length > manifest.piece_length:
+                    pieces = -(-length // manifest.piece_length)
+                    layers[root] = b"".join(levels[depth][:pieces])
+                files.popleft()
+        except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
+            last_error = error
+        finally:
+            if peer is not None:
+                await peer.close()
+    if files:
+        raise ValueError(f"could not fetch v2 piece layers: {last_error or 'no peers'}")
+    root = {b"info": decode(manifest.info_bytes), b"piece layers": layers}
+    complete = Torrent.from_bytes(encode(root))
+    return replace(complete, trackers=manifest.trackers)
+
+
 async def resolve(magnet, peers=(), *, timeout=60.0, peer_timeout=10.0,
                   use_trackers=True, use_dht=True, dht_bootstrap=None,
                   concurrency=8, listen_host="0.0.0.0", metadata_cache=None,
@@ -500,7 +634,7 @@ async def resolve(magnet, peers=(), *, timeout=60.0, peer_timeout=10.0,
             return None
 
     if metadata_cache is not None:
-        cached = await cache_call(metadata_cache.get, magnet.info_hash)
+        cached = await cache_call(metadata_cache.get, magnet.v2_info_hash or magnet.info_hash)
         if cached is not None:
             report = metrics.report(complete=not cached.private)
             report.update(cache_hit=True, cache_errors=cache_errors,
@@ -510,7 +644,19 @@ async def resolve(magnet, peers=(), *, timeout=60.0, peer_timeout=10.0,
                 raise DownloadError(report["errors"][0], dict(complete=False, completion_seconds=None,
                                     elapsed_seconds=report["elapsed_seconds"], metadata=report))
             addresses = tuple(dict.fromkeys(tuple(peers) + magnet.peers))[:200]
-            return replace(cached, trackers=magnet.trackers), addresses, report
+            if cached.needs_v2_layers:
+                # The cache holds info dictionaries only; piece layers are
+                # outside them and have to come from peers again.
+                try:
+                    async with asyncio.timeout(timeout):
+                        cached = await fetch_piece_layers(cached, addresses, timeout=peer_timeout,
+                                                         metrics=metrics)
+                except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
+                    cache_errors.append(f"cached v2 layers: {describe_error(error)}"[:256])
+                else:
+                    return replace(cached, trackers=magnet.trackers), addresses, report
+            else:
+                return replace(cached, trackers=magnet.trackers), addresses, report
     queue, seen, errors, tasks = asyncio.Queue(maxsize=200), {}, [], []
     loop = asyncio.get_running_loop()
     install_reset_filter(loop)
@@ -655,6 +801,15 @@ async def resolve(magnet, peers=(), *, timeout=60.0, peer_timeout=10.0,
                 deferred.append(asyncio.ensure_future(stopped))
             else:
                 await stopped
+    if torrent is not None and torrent.needs_v2_layers:
+        addresses = handoff_order(seen, conns, assembler.banned)
+        try:
+            async with asyncio.timeout(timeout):
+                torrent = await fetch_piece_layers(torrent, addresses, timeout=peer_timeout,
+                                                   metrics=metrics)
+        except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
+            error_note(f"v2 piece layers: {describe_error(error)}")
+            torrent = None
     if torrent is not None and metadata_cache is not None:
         await cache_call(metadata_cache.put, torrent)
     report = metrics.report(complete=torrent is not None)

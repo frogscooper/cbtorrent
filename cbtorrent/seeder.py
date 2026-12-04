@@ -5,19 +5,24 @@ import os
 import struct
 from bisect import bisect_right
 from collections import OrderedDict, deque
+from hashlib import sha256
 from pathlib import Path
 
 from . import native
 from .diagnostics import describe_error
+from .metainfo import V2_BLOCK, merkle_levels, merkle_proof
 from .metrics import Metrics
 from .mse import accept_stream
 from .filepaths import open_payload, reject_symlinks
 from .utp import UtpEndpoint
-from .wire import BLOCK_SIZE, PROTOCOL, Peer, message, start_fast_server
-from .extensions import RESERVED, handshake as extension_handshake
+from .wire import (BLOCK_SIZE, HASH_FIELDS, PROTOCOL, Peer, hashes_message, message,
+                   parse_hash_request, start_fast_server)
+from .extensions import handshake as extension_handshake, reserved
 
 UPLOAD_BATCH = 16  # queued requests answered per write on the unthrottled path
 PIECE_CACHE_BYTES = 8 << 20  # pure-Python FileSource: recently served whole pieces
+HASH_CACHE_BYTES = 64 << 20  # Merkle layers kept for BEP 52 hash requests
+HASH_READ = 1 << 20  # payload bytes hashed per read when building those layers
 
 
 class FileSource:
@@ -32,6 +37,8 @@ class FileSource:
         # served ones (bounded), instead of one open/seek/read per 16 KiB block.
         self._pieces = OrderedDict()
         self._piece_bytes = 0
+        self._hash_layers = OrderedDict()
+        self._hash_bytes = 0
         try:
             if torrent.multi_file:
                 reject_symlinks(self.path)
@@ -140,9 +147,70 @@ class FileSource:
             index += 1
         return bytes(data)
 
+    def hash_levels(self, root):
+        """BEP 52 Merkle layers of one file, built from verified payload on demand.
+
+        The piece layer, when the metadata has one, is checked against the
+        hashes derived from disk before the layers are cached. The cache is
+        bounded by HASH_CACHE_BYTES and evicts least recently used files.
+        """
+        cached = self._hash_layers.get(root)
+        if cached is not None:
+            self._hash_layers.move_to_end(root)
+            return cached
+        entry = next((item for item in self.torrent.v2_files if item[0] == root), None)
+        if entry is None:
+            raise ValueError("unknown pieces root")
+        _root, offset, length = entry
+        leaves = []
+        for pos in range(0, length, HASH_READ):
+            take = min(HASH_READ, length - pos)
+            data = self._read_at(offset + pos, take)
+            if len(data) != take:
+                raise OSError("seed file changed during transfer")
+            leaves.extend(sha256(data[i:i + V2_BLOCK]).digest()
+                          for i in range(0, len(data), V2_BLOCK))
+        levels = merkle_levels(leaves)
+        piece_layer = (self.torrent.piece_length // V2_BLOCK).bit_length() - 1
+        expected = self.torrent.v2_layers.get(root)
+        if expected is not None and piece_layer < len(levels):
+            count = len(expected) // 32
+            if b"".join(levels[piece_layer][:count]) != expected:
+                raise ValueError("seed data does not match piece layers")
+        size = sum(len(level) * 32 for level in levels)
+        self._hash_layers[root] = levels
+        self._hash_bytes += size
+        while self._hash_bytes > HASH_CACHE_BYTES and len(self._hash_layers) > 1:
+            _, old = self._hash_layers.popitem(last=False)
+            self._hash_bytes -= sum(len(level) * 32 for level in old)
+        return levels
+
+    def hash_block(self, root, base, index, length, proof_layers):
+        """(hashes, proof) for a BEP 52 hash request, or None to reject it.
+
+        Only the leaf and piece layers are served, as BEP 52 requires; a
+        request for any other layer, an unknown file, or a range outside the
+        layer is rejected.
+        """
+        try:
+            levels = self.hash_levels(root)
+        except (OSError, ValueError):
+            return None
+        piece_layer = (self.torrent.piece_length // V2_BLOCK).bit_length() - 1
+        if base not in (0, piece_layer) or base >= len(levels):
+            return None
+        if index + length > len(levels[base]):
+            return None
+        proof = merkle_proof(levels, base, index, length, proof_layers)
+        if proof is None:
+            return None
+        return tuple(levels[base][index:index + length]), proof
+
     def close(self):
         self._pieces.clear()
         self._piece_bytes = 0
+        self._hash_layers.clear()
+        self._hash_bytes = 0
         if self.stream is not None:
             self.stream.close()
         store, self.native_store = self.native_store, None
@@ -244,7 +312,9 @@ class SeedServer:
             if reply[:20] != PROTOCOL or reply[28:48] != self.torrent.info_hash or reply[48:] == self.peer_id:
                 raise ValueError("invalid incoming handshake")
             peer.fast_ext = bool(reply[27] & 0x04)
-            await peer.send(PROTOCOL + RESERVED + self.torrent.info_hash + self.peer_id)
+            peer.v2_ext = bool(reply[27] & 0x10)
+            await peer.send(PROTOCOL + reserved(self.torrent.meta_version == 2)
+                            + self.torrent.info_hash + self.peer_id)
             peer.handshaken = True
             self.metrics.incoming_peers += 1
             if reply[25] & 0x10:
@@ -344,6 +414,23 @@ class SeedServer:
                                 wake.set()
                         elif peer.fast_ext:
                             await peer.send(message(16, payload))
+                    elif kind == 21:
+                        # Answered in order on this connection, so at most one
+                        # hash request per peer is ever in flight.
+                        if len(payload) != HASH_FIELDS.size:
+                            raise ValueError("malformed hash request")
+                        try:
+                            fields = parse_hash_request(payload)
+                            result = self.source.hash_block(*fields)
+                        except ValueError:
+                            result = None
+                        if result is None:
+                            await peer.send(message(23, payload))
+                        else:
+                            hashes, proof = result
+                            await peer.send(message(22, hashes_message(*fields, hashes, proof)))
+                    elif kind in (22, 23):
+                        raise ValueError("unexpected hash response")
                     elif kind == 7:
                         raise ValueError("unsolicited upload to seed")
 
