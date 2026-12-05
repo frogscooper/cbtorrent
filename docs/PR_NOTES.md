@@ -1445,7 +1445,7 @@ healthy fast peers retain Tier 2 streaming SHA-1 and GIL-free reactor auto-step.
 `test_synchronized_moderate_queue_wave_triggers_rfc8382_sbd` to see how
 cross-peer delay correlation separates local ISP bufferbloat from remote stalls.
 
-## Tier 3B native core: Zig BEP 29 uTP, GIL-free upload serving & Windows NTFS preallocation (ABI 16)
+## [#65 — Tier 3B native core: Zig BEP 29 uTP, GIL-free upload serving & Windows NTFS preallocation (ABI 16)](https://github.com/frogscooper/cbtorrent/pull/65)
 
 **What changed:** Moved BEP 29 uTP framing, SACK, RACK fast retransmit, LEDBAT
 congestion control, and batched UDP I/O into `native/src/utp.zig`; added
