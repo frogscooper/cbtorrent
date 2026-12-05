@@ -4,9 +4,37 @@ Versions follow the `version` in `pyproject.toml`. Pull-request numbers link to
 [docs/PR_NOTES.md](docs/PR_NOTES.md) where a short explanation exists. The project
 is pre-1.0 and experimental: minor versions may change CLI flags and report formats.
 
-## Unreleased
+## 0.5.0 - 2026-12-05
 
 ### Added
+
+- Tier 3B native core (`ABI 16`): dedicated Zig BEP 29 uTP engine
+  (`native/src/utp.zig`) with SACK, RACK fast retransmit, LEDBAT congestion
+  control, and batched UDP I/O (`epoll` + `recvmmsg`/`sendmmsg` on Linux,
+  `WSAPoll` on Windows, `poll` on macOS/BSD); GIL-free steady-state upload
+  serving (`Conn.reactorAutoServe`) on the reactor thread backed by the 16 MiB
+  LRU upload cache; and Windows NTFS file preallocation (`cb_file_preallocate`
+  via `SetFileInformationByHandle`) (#65).
+
+- Tier 3A FlowNet scheduling: extent-aligned contiguous piece affinity for
+  proven healthy peers, RFC 8382 cross-peer queuing-delay correlation for
+  shared-bottleneck detection (separating synchronized local bufferbloat from
+  uncorrelated remote peer stalls), and mid-download back-half splitting of
+  stalled large pieces (`>= 512 KiB`) (#63).
+
+- Tier 2 native data plane (`ABI 15`): streaming incremental SHA-1 inside
+  `PieceState` (hashing contiguous 16 KiB blocks while hot in L1/L2 cache),
+  a 16 MiB write-through LRU upload cache in `store.zig`, POSIX
+  `posix_fallocate` preallocation, BDP-scaled async write queues, and GIL-free
+  steady-state `Conn.reactorAutoStep` on the Zig reactor thread (#62).
+
+- FlowNet v2 (`ABI 14`) and Tier 1 WAN speed features: wide-and-deep multi-task
+  `OnlineFlowNet` (12-feature linear skip + 8 nonlinear hidden units,
+  heteroscedastic prior-anchored RLS, 4-step replay buffer, multi-task
+  hazard/window gradients), Happy Eyeballs TCP/uTP racing, reciprocity-aware
+  dynamic upload slots with `TCP_NOTSENT_LOWAT`, magnet-to-download warm peer
+  handoff (`WarmPeer`), FlowNet predictive endgame, and BEP 55 `ut_holepunch`
+  (#60).
 
 - V2-only torrents (BEP 52) from a metainfo file: files map into the piece
   address space with alignment gaps kept as non-written padding, piece hashes
@@ -14,29 +42,43 @@ is pre-1.0 and experimental: minor versions may change CLI flags and report form
   SHA-256 Merkle verification replaces SHA-1 for those pieces. The v2 info hash
   is truncated to 20 bytes for the wire and trackers, storage and seeding skip
   padding files, and the native store stays off for v2-only torrents until it
-  can verify Merkle roots. V2 magnets still need the hash request extension.
-
-
-- PCP (RFC 6887) port mapping: tried before NAT-PMP on port 5351, with the
-  same lease refresh and delete-on-close as the other methods. Reports name
-  `pcp` as the method. IPv6 pinholes are still not supported.
-
-- IPv6 uTP: the endpoint binds the requested family (dual-stack `::` by
-  default when IPv6 is enabled), maps IPv4 peers onto a dual-stack socket, and
-  keeps the plain IPv4 identity the rest of the client uses. Listener and
-  downloader no longer force an IPv4-only uTP socket.
-
-- Persistent peer bans: permanent bans (corrupt pieces, protocol violations)
-  are remembered for 7 days in `~/.cbtorrent/bans.json`, bounded to 1000 peers,
-  written atomically, and shared by the CLI and GUI. Banned peers are never
-  dialed, across restarts. Timeouts and ordinary network errors are not saved.
+  can verify Merkle roots. V2 magnets still need the hash request extension
+  (#57).
 
 - Hybrid (v1+v2, BEP 52) metainfo support: `Torrent.from_bytes` accepts torrents
   carrying both `pieces` and a v2 `file tree`, validates the v2 tree (paths,
   Merkle roots, padding), `piece layers` and infohash against the v1 layout and
   piece alignment, and exposes `meta_version`, `hybrid` and `v2_info_hash`.
   Downloads still use the v1 pieces and swarm. `TorrentFile.padding` marks BEP 47
-  padding files. V2-only torrents are rejected with a clear error for now.
+  padding files (#52).
+
+- PCP (RFC 6887) port mapping: tried before NAT-PMP on port 5351, with the
+  same lease refresh and delete-on-close as the other methods. Reports name
+  `pcp` as the method. IPv6 pinholes are still not supported (#55).
+
+- IPv6 uTP: the endpoint binds the requested family (dual-stack `::` by
+  default when IPv6 is enabled), maps IPv4 peers onto a dual-stack socket, and
+  keeps the plain IPv4 identity the rest of the client uses. Listener and
+  downloader no longer force an IPv4-only uTP socket (#54).
+
+- Persistent peer bans: permanent bans (corrupt pieces, protocol violations)
+  are remembered for 7 days in `~/.cbtorrent/bans.json`, bounded to 1000 peers,
+  written atomically, and shared by the CLI and GUI. Banned peers are never
+  dialed, across restarts. Timeouts and ordinary network errors are not saved
+  (#53).
+
+- macOS coverage in the CI test matrix (Python 3.11 and 3.13) (#56).
+
+### Fixed
+
+- Home-router NAT exhaustion and bufferbloat overload: added WAN `DialPacer`
+  (`10/sec`, burst `4`), adaptive `FlowNetPolicy.dial_concurrency` caps,
+  bounded Happy Eyeballs speculative uTP races (`0.35 s` stagger, max `4`
+  concurrent), paced WAN DHT UDP queries (`12/sec`, `4` in-flight per family),
+  deeper FlowNet congestion backoff (`congestion_scale` down to `0.35`, paused
+  upward window probing, trimmed upload slots), automatic `local_only` guard
+  skipping UPnP/PCP/NAT-PMP and LAN LSD for loopback sessions, and AST-enforced
+  router/WAN isolation across `tests/` and `benchmark.py` (#64).
 
 ## 0.4.1 - 2026-12-04
 
