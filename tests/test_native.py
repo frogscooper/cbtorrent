@@ -339,7 +339,12 @@ class NativeConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(net_py._native)
 
         rng = random.Random(42)
-        for step in range(50):
+        win_init = [rng.uniform(-0.3, 0.3) for _ in range(13)]
+        haz_init = [rng.uniform(-0.3, 0.3) for _ in range(13)]
+        net_zig.set_linear_priors(win_init, haz_init)
+        net_py.set_linear_priors(win_init, haz_init)
+
+        for step in range(100):
             x = [rng.uniform(-1.5, 1.5) for _ in range(12)]
             df_z, phi_z = net_zig.predict_rate_fast(x)
             df_p, phi_p = net_py.predict_rate_fast(x)
@@ -358,14 +363,21 @@ class NativeConnectionTests(unittest.IsolatedAsyncioTestCase):
                                    net_py.predict_hazard(phi_p), places=10)
 
             target = rng.uniform(-1.2, 1.2)
-            self.assertAlmostEqual(net_zig.update_rate(x, target),
-                                   net_py.update_rate(x, target), places=10)
+            weight = rng.uniform(0.25, 4.0)
+            self.assertAlmostEqual(net_zig.update_rate(x, target, weight),
+                                   net_py.update_rate(x, target, weight), places=10)
             qi, util, rg = rng.uniform(0.0, 1.0), rng.uniform(0.0, 1.0), rng.uniform(-0.2, 0.3)
             net_zig.update_window(phi_z, qi, util, rg)
             net_py.update_window(phi_p, qi, util, rg)
             stalled = (step % 7 == 0)
             self.assertAlmostEqual(net_zig.update_hazard(phi_z, stalled),
                                    net_py.update_hazard(phi_p, stalled), places=10)
+        wz, hz = net_zig.get_linear_priors()
+        wp, hp = net_py.get_linear_priors()
+        for a, b in zip(wz, wp):
+            self.assertAlmostEqual(a, b, places=10)
+        for a, b in zip(hz, hp):
+            self.assertAlmostEqual(a, b, places=10)
         self.assertEqual(net_zig.updates, net_py.updates)
         self.assertEqual(net_zig.hazard_updates, net_py.hazard_updates)
         self.assertAlmostEqual(net_zig.ema_abs_error, net_py.ema_abs_error, places=10)

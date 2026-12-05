@@ -17,10 +17,12 @@ def extended(identifier, payload):
     return struct.pack("!I", len(body)) + body
 
 
-def handshake(info=b"", *, pex=False, reqq=DEFAULT_REQQ):
+def handshake(info=b"", *, pex=False, holepunch=False, reqq=DEFAULT_REQQ):
     fields = {b"m": {b"ut_metadata": METADATA_ID}, b"reqq": max(1, min(MAX_REQQ, int(reqq)))}
     if pex:
         fields[b"m"][b"ut_pex"] = 2
+    if holepunch:
+        fields[b"m"][b"ut_holepunch"] = 3
     if info:
         fields[b"metadata_size"] = len(info)
     return extended(0, encode(fields))

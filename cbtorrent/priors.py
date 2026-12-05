@@ -13,6 +13,21 @@ import tempfile
 MAX_PRIOR_BYTES = 8 * 1024
 ALLOWED_SOURCES = frozenset({"explicit", "tracker", "pex", "dht", "unknown"})
 MAX_PRIOR_WEIGHT = 6.0  # Cap prior strength so live swarm evidence always dominates.
+LINEAR_PRIOR_DIM = 13   # 1 bias + 12 canonical dimensionless features
+LINEAR_PRIOR_DAMP = 0.35
+LINEAR_PRIOR_CLAMP = 0.40
+
+
+def _sanitize_linear_prior(values, *, damp: float = 1.0) -> list[float] | None:
+    if not isinstance(values, (list, tuple)) or len(values) != LINEAR_PRIOR_DIM:
+        return None
+    out = []
+    for v in values:
+        if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v):
+            return None
+        clamped = max(-LINEAR_PRIOR_CLAMP, min(LINEAR_PRIOR_CLAMP, float(v) * damp))
+        out.append(round(clamped, 4))
+    return out
 
 
 def default_network_priors_path() -> Path:
@@ -61,11 +76,17 @@ class NetworkPriors:
                         clean[(src, fam == "v6")] = [max(0.5, succ * scale), max(1.0, att * scale)]
             if clean:
                 out["source_yield"] = clean
+        for key in ("win_linear", "hazard_linear"):
+            vec = _sanitize_linear_prior(raw.get(key))
+            if vec is not None:
+                out[key] = vec
         return out
 
     def save(self, *, connect_p90_s: float | None = None,
              accepted_slots: int | None = None,
-             source_yield: dict | None = None) -> bool:
+             source_yield: dict | None = None,
+             win_linear: list[float] | None = None,
+             hazard_linear: list[float] | None = None) -> bool:
         data = {"version": 1}
         if connect_p90_s is not None and math.isfinite(connect_p90_s) and 0.005 <= connect_p90_s <= 10.0:
             data["connect_p90_s"] = round(float(connect_p90_s), 4)
@@ -84,6 +105,14 @@ class NetworkPriors:
                     ]
             if encoded:
                 data["source_yield"] = encoded
+        if win_linear is not None:
+            vec = _sanitize_linear_prior(win_linear, damp=LINEAR_PRIOR_DAMP)
+            if vec is not None:
+                data["win_linear"] = vec
+        if hazard_linear is not None:
+            vec = _sanitize_linear_prior(hazard_linear, damp=LINEAR_PRIOR_DAMP)
+            if vec is not None:
+                data["hazard_linear"] = vec
         if len(data) <= 1:
             return False
         payload = json.dumps(data, separators=(",", ":")).encode("utf-8")

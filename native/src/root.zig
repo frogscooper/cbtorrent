@@ -16,7 +16,7 @@ const Conn = conn.Conn;
 const PieceState = conn.PieceState;
 const Event = conn.Event;
 
-pub const ABI_VERSION: u32 = 13;
+pub const ABI_VERSION: u32 = 14;
 
 const E_NOMEM: i32 = if (builtin.os.tag == .windows) -14 else -@as(i32, @intFromEnum(std.posix.E.NOMEM));
 
@@ -387,8 +387,13 @@ export fn cb_flownet_predict_hazard(f: *const flownet.FlowNet, phi: *const [flow
     return f.predictHazard(phi);
 }
 
-export fn cb_flownet_update_rate(f: *flownet.FlowNet, x: *const [flownet.INPUT_DIM]f64, residual_target: f64) f64 {
-    return f.updateRate(x, residual_target);
+export fn cb_flownet_update_rate(
+    f: *flownet.FlowNet,
+    x: *const [flownet.INPUT_DIM]f64,
+    residual_target: f64,
+    sample_weight: f64,
+) f64 {
+    return f.updateRate(x, residual_target, sample_weight);
 }
 
 export fn cb_flownet_update_window(
@@ -403,6 +408,22 @@ export fn cb_flownet_update_window(
 
 export fn cb_flownet_update_hazard(f: *flownet.FlowNet, phi: *const [flownet.PHI_DIM]f64, stalled: i32) f64 {
     return f.updateHazard(phi, stalled != 0);
+}
+
+export fn cb_flownet_get_linear_priors(
+    f: *const flownet.FlowNet,
+    win_out: *[flownet.LINEAR_DIM]f64,
+    hazard_out: *[flownet.LINEAR_DIM]f64,
+) void {
+    f.getLinearPriors(win_out, hazard_out);
+}
+
+export fn cb_flownet_set_linear_priors(
+    f: *flownet.FlowNet,
+    win_in: ?*const [flownet.LINEAR_DIM]f64,
+    hazard_in: ?*const [flownet.LINEAR_DIM]f64,
+) void {
+    f.setLinearPriors(win_in, hazard_in);
 }
 
 // ---------------------------------------------------------------- reactor
