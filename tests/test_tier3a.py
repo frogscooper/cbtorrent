@@ -251,7 +251,8 @@ class Tier3AEndToEndTests(unittest.IsolatedAsyncioTestCase):
         out = self.root / "out.bin"
         report = await download(
             torrent, peers, out, policy=policy,
-            use_trackers=False, use_dht=False, use_pex=False,
+            use_trackers=False, use_dht=False, use_pex=False, use_lsd=False,
+            port_mapping=False, listen_host="127.0.0.1",
             timeout=5.0, piece_timeout=15.0, concurrency=2, max_connections=4)
         self.assertTrue(report["complete"])
         self.assertEqual(out.read_bytes(), payload)
@@ -294,6 +295,7 @@ class Tier3AEndToEndTests(unittest.IsolatedAsyncioTestCase):
         report = await download(
             torrent, [slow_addr, fast_addr], out,
             policy=policy, use_trackers=False, use_dht=False, use_pex=False,
+            use_lsd=False, port_mapping=False, listen_host="127.0.0.1",
             timeout=5.0, piece_timeout=20.0, concurrency=2, max_connections=4)
         elapsed = time.monotonic() - started
         self.assertTrue(report["complete"])
