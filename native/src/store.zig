@@ -81,11 +81,11 @@ const File = struct {
     dirty: bool = false,
 };
 
-/// Uploads read verified pieces through a few cached windows of this size
-/// (clipped to the piece), so a peer fetching a piece block by block costs one
-/// disk read per window instead of one per 16 KiB block.
+/// Uploads read verified pieces through a bounded LRU window cache (16 MiB,
+/// lazily allocated on the first upload read), so concurrent leechers hit RAM
+/// instead of thrashing disk reads.
 pub const SERVE_WINDOW: usize = 256 * 1024;
-pub const SERVE_SLOTS = 8;
+pub const SERVE_SLOTS = 64;
 
 const CacheSlot = struct { start: u64 = 0, len: usize = 0, stamp: u64 = 0 };
 
@@ -101,6 +101,8 @@ const WriteJob = struct {
     data: [*]const u8,
     len: usize,
     tag: u64,
+    has_digest: bool = false,
+    digest: [20]u8 = @splat(0),
 };
 
 fn setNonblockCloexec(fd: posix.fd_t) i32 {
@@ -277,7 +279,11 @@ const AsyncWriter = struct {
             self.mutex.unlock();
 
             const slice = job.data[0..job.len];
-            const rc: i32 = if (!self.store.verify(job.index, slice))
+            const verified = if (job.has_digest)
+                self.store.verifyDigest(job.index, job.len, &job.digest)
+            else
+                self.store.verify(job.index, slice);
+            const rc: i32 = if (!verified)
                 1
             else
                 self.store.writePiece(job.index, slice);
@@ -291,11 +297,16 @@ const AsyncWriter = struct {
         }
     }
 
-    fn submit(self: *AsyncWriter, index: u32, data: [*]const u8, len: usize, tag: u64) i32 {
+    fn submit(self: *AsyncWriter, index: u32, data: [*]const u8, len: usize, tag: u64, prehashed: ?*const [20]u8) i32 {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.stop) return E_CLOSED;
-        self.jobs.append(alloc, .{ .index = index, .data = data, .len = len, .tag = tag }) catch
+        var job: WriteJob = .{ .index = index, .data = data, .len = len, .tag = tag };
+        if (prehashed) |d| {
+            job.has_digest = true;
+            job.digest = d.*;
+        }
+        self.jobs.append(alloc, job) catch
             return -@as(i32, @intFromEnum(posix.E.NOMEM));
         self.cond.signal();
         return 0;
@@ -675,11 +686,45 @@ pub const Store = struct {
         return std.mem.eql(u8, &digest, self.hashes[@as(usize, index) * 20 ..][0..20]);
     }
 
+    pub fn verifyDigest(self: *const Store, index: u32, len: usize, digest: *const [20]u8) bool {
+        const span = self.pieceSpan(index) orelse return false;
+        if (len != span.size) return false;
+        return std.mem.eql(u8, digest, self.hashes[@as(usize, index) * 20 ..][0..20]);
+    }
+
+    /// Populate already-allocated upload cache windows from a freshly verified piece
+    /// so immediate HAVE->REQUEST uploads hit RAM with zero disk reads.
+    fn cacheWriteThrough(self: *Store, span_start: u64, data: []const u8) void {
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
+        if (self.closed or self.cache_buf.len == 0) return;
+        var off: usize = 0;
+        while (off < data.len) : (off += SERVE_WINDOW) {
+            const win_len: usize = @min(SERVE_WINDOW, data.len - off);
+            const win_start = span_start + off;
+            self.cache_clock += 1;
+            var victim: usize = 0;
+            var hit: ?usize = null;
+            for (&self.cache_slots, 0..) |*slot, i| {
+                if (slot.len == win_len and slot.start == win_start) {
+                    hit = i;
+                    break;
+                }
+                if (slot.stamp < self.cache_slots[victim].stamp) victim = i;
+            }
+            const idx = hit orelse victim;
+            @memcpy(self.cache_buf[idx * SERVE_WINDOW ..][0..win_len], data[off..][0..win_len]);
+            self.cache_slots[idx] = .{ .start = win_start, .len = win_len, .stamp = self.cache_clock };
+        }
+    }
+
     pub fn writePiece(self: *Store, index: u32, data: []const u8) i32 {
         const span = self.pieceSpan(index) orelse return E_BOUNDS;
         if (data.len != span.size) return E_BOUNDS;
         if (!self.writable) return E_BADF;
-        return self.io(span.start, @constCast(data), true);
+        const rc = self.io(span.start, @constCast(data), true);
+        if (rc == 0) self.cacheWriteThrough(span.start, data);
+        return rc;
     }
 
     pub fn asyncStart(self: *Store, threads: u32) i64 {
@@ -691,10 +736,10 @@ pub const Store = struct {
         return notifyToInt(w.notify_r);
     }
 
-    pub fn asyncSubmit(self: *Store, index: u32, data: [*]const u8, len: usize, tag: u64) i32 {
+    pub fn asyncSubmit(self: *Store, index: u32, data: [*]const u8, len: usize, tag: u64, prehashed: ?*const [20]u8) i32 {
         if (self.closed) return E_CLOSED;
         const w = self.async_writer orelse return E_CLOSED;
-        return w.submit(index, data, len, tag);
+        return w.submit(index, data, len, tag, prehashed);
     }
 
     pub fn asyncPoll(self: *Store, out: [*]WriteCompletion, max: u32) u32 {

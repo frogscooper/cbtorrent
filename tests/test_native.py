@@ -1234,5 +1234,117 @@ class NativeLoaderTests(unittest.TestCase):
                     self.assertEqual(int(size_field), len(raw), arcname)
 
 
+@unittest.skipUnless(native.active(), "native core not built")
+class Tier2NativeDataPlaneTests(unittest.IsolatedAsyncioTestCase):
+    async def test_streaming_sha1_out_of_order_reset_and_prehashed_store(self):
+        payload = random.Random(123).randbytes(3 * BLOCK_SIZE + 777)
+        want = hashlib.sha1(payload).digest()
+        buf = NativePieceBuffer(len(payload))
+        # Deliver blocks out of order: 2, 0, 3, 1.
+        for bi in (2, 0, 3, 1):
+            off = bi * BLOCK_SIZE
+            chunk = payload[off:off + BLOCK_SIZE]
+            self.assertTrue(buf.accept(off, chunk))
+        self.assertEqual(buf.state.sha_done, 1)
+        self.assertEqual(buf.state.hashed_blocks, 4)
+        self.assertEqual(bytes(buf.state.digest), want)
+
+        # Submit prehashed valid piece, and verify corrupt prehashed piece is rejected.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        pfile = root / "out.part"
+        pfile.write_bytes(b"\x00" * len(payload))
+        store = native.NativeStore(root, ["out.part"], [len(payload)], len(payload),
+                                   (want,), writable=True, check_size=False)
+        self.addCleanup(store.close)
+
+        loop = asyncio.get_running_loop()
+        done_bad = loop.create_future()
+        bad_digest = bytes([want[0] ^ 1]) + want[1:]
+        store.submit_write(0, payload, lambda idx, rc: done_bad.set_result((idx, rc)),
+                           prehashed_digest=bad_digest)
+        self.assertEqual(await asyncio.wait_for(done_bad, 5.0), (0, 1))
+        self.assertEqual(pfile.read_bytes(), b"\x00" * len(payload))
+
+        done_ok = loop.create_future()
+        store.submit_write(0, payload, lambda idx, rc: done_ok.set_result((idx, rc)),
+                           prehashed_digest=bytes(buf.state.digest))
+        self.assertEqual(await asyncio.wait_for(done_ok, 5.0), (0, 0))
+        self.assertEqual(pfile.read_bytes(), payload)
+
+        # Reset clears streaming SHA-1 state cleanly for buffer reuse.
+        buf.reset()
+        self.assertEqual(buf.state.sha_done, 0)
+        self.assertEqual(buf.state.hashed_blocks, 0)
+
+    async def test_reactor_auto_step_drains_hashes_and_refills_gil_free(self):
+        loop = asyncio.get_running_loop()
+        a, b = socket.socketpair()
+        a.setblocking(False)
+        b.setblocking(False)
+        conn = native.NativeConnection(loop, a)
+        self.addCleanup(conn.close)
+        self.addCleanup(b.close)
+        if conn._reactor is None:
+            self.skipTest("reactor disabled")
+
+        payload = random.Random(55).randbytes(4 * BLOCK_SIZE)
+        want = hashlib.sha1(payload).digest()
+        buf = NativePieceBuffer(len(payload))
+        slot = conn.slot_add(0, buf, False)
+        conn.link_start()
+        # Initial refill with window=2 sends requests for blocks 0 and 1.
+        conn.refill(2, False, 1.0, True)
+        conn.kick()
+
+        async def read_reqs(count):
+            raw = bytearray()
+            while len(raw) < count * 17:
+                chunk = await loop.sock_recv(b, count * 17 - len(raw))
+                if not chunk:
+                    raise EOFError
+                raw.extend(chunk)
+            out = []
+            for i in range(count):
+                _, kind, idx, off, ln = struct.unpack("!IBIII", raw[i * 17:(i + 1) * 17])
+                self.assertEqual((kind, idx, ln), (6, 0, BLOCK_SIZE))
+                out.append(off)
+            return out
+
+        first_two = await asyncio.wait_for(read_reqs(2), 3.0)
+        self.assertEqual(first_two, [0, BLOCK_SIZE])
+
+        # Arm reactor auto-step with limit=2 and park Python in _wait_data().
+        conn.set_auto_step(True, 2, False, True, 1.0)
+        wait_task = asyncio.create_task(conn._wait_data(4))
+        try:
+            # Feed blocks 0 and 1: reactor must auto-drain AND auto-refill blocks 2 and 3
+            # WITHOUT Python waking up to call step()!
+            await loop.sock_sendall(b, piece_frame(0, 0, payload[0:BLOCK_SIZE])
+                                    + piece_frame(0, BLOCK_SIZE, payload[BLOCK_SIZE:2 * BLOCK_SIZE]))
+            next_two = await asyncio.wait_for(read_reqs(2), 3.0)
+            self.assertEqual(next_two, [2 * BLOCK_SIZE, 3 * BLOCK_SIZE])
+            self.assertFalse(wait_task.done())  # Python stayed asleep through steady state!
+
+            # Feed blocks 2 and 3: piece completes -> reactor wakes Python immediately!
+            await loop.sock_sendall(b, piece_frame(0, 2 * BLOCK_SIZE, payload[2 * BLOCK_SIZE:3 * BLOCK_SIZE])
+                                    + piece_frame(0, 3 * BLOCK_SIZE, payload[3 * BLOCK_SIZE:4 * BLOCK_SIZE]))
+            await asyncio.wait_for(wait_task, 3.0)
+        finally:
+            conn.set_auto_step(False, 0, False, False, 0.0)
+            if not wait_task.done():
+                wait_task.cancel()
+
+        events, res = conn.step(2, False, 1.5, True, 32)
+        self.assertEqual(len(events), 1)
+        self.assertTrue(events[0][3] & native.EV_COMPLETE)
+        self.assertEqual(buf.state.sha_done, 1)
+        self.assertEqual(bytes(buf.state.digest), want)
+        self.assertEqual(res.consumed_bytes, 4 * (13 + BLOCK_SIZE))
+        self.assertEqual(res.sent_bytes, 2 * 17)
+        conn.slot_remove(slot)
+
+
 if __name__ == "__main__":
     unittest.main()

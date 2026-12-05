@@ -29,7 +29,7 @@ import threading
 import weakref
 from pathlib import Path
 
-ABI_VERSION = 14
+ABI_VERSION = 15
 BLOCK = 16 * 1024
 READ_LOW_WATER = 1024 * 1024
 WRITE_HIGH_WATER = 1024 * 1024
@@ -59,7 +59,9 @@ class PieceState(_c.Structure):
     _fields_ = [
         ("data", _vp), ("recv_bits", _vp), ("inflight_bits", _vp),
         ("received_bytes", _u64), ("last_progress", _f64), ("size", _u32), ("nblocks", _u32),
-        ("recv_count", _u32), ("inflight_count", _u32), ("raced", _u32), ("_pad", _u32),
+        ("recv_count", _u32), ("inflight_count", _u32), ("raced", _u32),
+        ("hashed_blocks", _u32), ("sha_done", _u32),
+        ("sha_state", _u32 * 5), ("digest", _c.c_uint8 * 20), ("_pad", _u32),
     ]
 
 
@@ -133,7 +135,7 @@ _SIGNATURES = {
     "cb_store_rehash": (_i64, [_vp, _u32, _vp, _i32, _c.POINTER(_u32)]),
     "cb_store_close": (_i32, [_vp, _i32]),
     "cb_store_async_start": (_i64, [_vp, _u32]),
-    "cb_store_submit_write": (_i32, [_vp, _u32, _vp, _sz, _u64]),
+    "cb_store_submit_write": (_i32, [_vp, _u32, _vp, _sz, _u64, _vp]),
     "cb_store_poll_writes": (_u32, [_vp, _c.POINTER(WriteCompletion), _u32]),
     "cb_write_completion_size": (_u32, []),
     "cb_conn_new": (_vp, [_i64, _u32]),
@@ -175,6 +177,7 @@ _SIGNATURES = {
     "cb_conn_drain": (_i64, [_vp, _u32, _vp, _u32, _f64, _c.POINTER(LinkStats), _i32]),
     "cb_conn_step": (_i64, [_vp, _u32, _i32, _f64, _i32, _u32, _vp, _u32, _c.POINTER(StepResult)]),
     "cb_conn_link_start": (None, [_vp]),
+    "cb_conn_set_auto_step": (None, [_vp, _i32, _u32, _i32, _i32, _f64]),
     "cb_link_stats_size": (_u32, []),
     "cb_piece_state_size": (_u32, []),
     "cb_step_result_size": (_u32, []),
@@ -345,6 +348,15 @@ def sha1(data) -> bytes:
     out = _c.create_string_buffer(20)
     lib.cb_sha1(arg, len(data), out)
     return out.raw
+
+
+def piece_accept(state_address: int, offset: int, block) -> bool:
+    """Copy a block into a native PieceState and advance incremental SHA-1."""
+    arg, _keep = _address(block)
+    rc = lib.cb_piece_accept(state_address, offset, arg, len(block))
+    if rc < 0:
+        raise ValueError("block outside piece layout")
+    return bool(rc)
 
 
 # --------------------------------------------------------------------- rc4
@@ -533,7 +545,7 @@ class NativeStore:
             return
         if not self._h:
             raise OSError("storage is closed")
-        threads = min(4, max(2, os.cpu_count() or 2))
+        threads = min(8, max(2, os.cpu_count() or 2))
         fd = lib.cb_store_async_start(self._h, threads)
         if fd < 0:
             raise error_for(fd)
@@ -558,17 +570,28 @@ class NativeStore:
                 if entry is not None:
                     entry[2](c.index, c.rc)
 
-    def submit_write(self, index, data, callback):
-        """Queue a GIL-free SHA-1 verify + positional write on the Zig worker pool."""
+    def submit_write(self, index, data, callback, *, prehashed_digest=None):
+        """Queue a GIL-free SHA-1 verify + positional write on the Zig worker pool.
+
+        When `prehashed_digest` (20 bytes from PieceState streaming SHA-1) is given,
+        the worker checks the precomputed digest directly instead of re-reading
+        the piece from RAM.
+        """
         if not self._h:
             raise OSError("storage is closed")
         if self._async_fd < 0:
             self._start_async(asyncio.get_running_loop())
         arg, keep = _address(data)
+        d_arg = None
+        d_keep = None
+        if prehashed_digest is not None:
+            if len(prehashed_digest) != 20:
+                raise ValueError("prehashed_digest must be 20 bytes")
+            d_arg, d_keep = _address(prehashed_digest)
         self._async_tag += 1
         tag = self._async_tag
-        self._async_inflight[tag] = (data, keep, callback)
-        rc = lib.cb_store_submit_write(self._h, index, arg, len(data), tag)
+        self._async_inflight[tag] = (data, keep, callback, d_keep)
+        rc = lib.cb_store_submit_write(self._h, index, arg, len(data), tag, d_arg)
         if rc < 0:
             self._async_inflight.pop(tag, None)
             raise error_for(rc)
@@ -1002,7 +1025,8 @@ class NativeConnection:
         # (Peer answers REQUESTs here); returns True when it consumed frames.
         # An exception disables it.
         self.on_data = None
-        self.served_epoch = 0  # bumped whenever on_data consumed frames
+        self.served_epoch = 0
+        self._auto_stepping = False  # bumped whenever on_data consumed frames
         self.encrypted = False  # set once set_ciphers() installs a tx cipher
         self._serve = ServeResult()
         self._serve_ref = _c.byref(self._serve)
@@ -1103,7 +1127,8 @@ class NativeConnection:
             self._stop_reading()  # back-pressure until the parser catches up
         if (result & 1 or result & 2
                 or (self._read_waiter is not None
-                    and lib.cb_conn_buffered(self._h) >= self._read_want)):
+                    and (self._auto_stepping
+                         or lib.cb_conn_buffered(self._h) >= self._read_want))):
             self._wake_reader()
 
     def _maybe_resume_reading(self):
@@ -1450,6 +1475,13 @@ class NativeConnection:
     def link_start(self):
         """Restart the arrival window for a new stream on this connection."""
         lib.cb_conn_link_start(self._h)
+
+    def set_auto_step(self, enabled: bool, limit: int, choked: bool, telemetry: bool, py_now: float):
+        """Arm or disarm Zig reactor steady-state auto-step (acts as a lock barrier)."""
+        self._auto_stepping = bool(enabled and not choked and limit > 0)
+        lib.cb_conn_set_auto_step(
+            self._h, int(bool(enabled)), max(0, int(limit)),
+            int(bool(choked)), int(bool(telemetry)), float(py_now))
 
     def slot_add(self, index, buffer, steal):
         slot = lib.cb_conn_slot_add(self._h, index, buffer.state_address, int(steal))

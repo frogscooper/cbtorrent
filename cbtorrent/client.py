@@ -1174,6 +1174,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 pending_commits: list[asyncio.Task] = []
                 commit_error: list[BaseException | None] = [None]
                 inflight_native = [0]
+                native_write_cap = max(4, min(16, (32 * 1024 * 1024) // max(torrent.piece_length, 16384)))
                 native_idle = asyncio.Event()
                 native_idle.set()
                 native_slot = asyncio.Event()
@@ -1193,7 +1194,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
 
                 def _on_native_write_done(index, rc):
                     inflight_native[0] -= 1
-                    if inflight_native[0] < 4:
+                    if inflight_native[0] < native_write_cap:
                         native_slot.set()
                     if inflight_native[0] == 0:
                         native_idle.set()
@@ -1464,15 +1465,23 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         step[0] = "piece"
                         return
                     if storage.native_store is not None:
-                        while inflight_native[0] >= 4:
+                        while inflight_native[0] >= native_write_cap:
                             native_slot.clear()
                             await native_slot.wait()
                             _reap_done_commits()
                         inflight_native[0] += 1
                         native_idle.clear()
                         native_meta[index] = (work, len(data))
+                        prehashed = (
+                            bytes(work.state.digest)
+                            if (hasattr(work, "state") and work.state.sha_done == 1 and not work.raced)
+                            else None
+                        )
                         try:
-                            storage.submit_native_write(index, data, _on_native_write_done)
+                            storage.submit_native_write(
+                                index, data, _on_native_write_done,
+                                prehashed_digest=prehashed,
+                            )
                         except OSError as error:
                             inflight_native[0] -= 1
                             if inflight_native[0] < 4:

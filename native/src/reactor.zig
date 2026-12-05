@@ -349,6 +349,12 @@ pub const Reactor = struct {
         self.mutex.unlock();
         const e = maybe orelse return;
         const r = e.conn.pump();
+        var auto_handled = false;
+        var force_wake = false;
+        if (r >= 0 and (r & 1) == 0 and e.conn.autoEnabled()) {
+            auto_handled = true;
+            force_wake = e.conn.reactorAutoStep();
+        }
         self.mutex.lock();
         e.in_flight = false;
         if (e.removed) {
@@ -357,8 +363,11 @@ pub const Reactor = struct {
             return;
         }
         self.accumulate(e, r);
-        const enough = e.conn.buffered() >= e.want;
-        const ready = r < 0 or (r >= 0 and (r & 3) != 0) or enough;
+        if (auto_handled and !force_wake) {
+            e.want = e.conn.need();
+        }
+        const enough = !auto_handled and e.conn.buffered() >= e.want;
+        const ready = r < 0 or (r >= 0 and (r & 3) != 0) or enough or force_wake;
         if (ready and !e.ready) {
             e.ready = true;
             self.writeWake();

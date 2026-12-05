@@ -368,6 +368,8 @@ class NativePieceBuffer:
         state.recv_count = 0
         state.inflight_count = 0
         state.raced = 0
+        state.hashed_blocks = 0
+        state.sha_done = 0
         state.last_progress = perf_counter()
         self.owners.clear()
         self.invalid = False
@@ -402,6 +404,11 @@ class NativePieceBuffer:
         return max(0, state.nblocks - state.recv_count - state.inflight_count)
 
     def accept(self, offset, block):
+        if native.lib is not None:
+            accepted = native.piece_accept(self.state_address, offset, block)
+            if accepted:
+                self.last_progress = perf_counter()
+            return accepted
         self.in_flight.discard(offset)
         if offset in self.received:
             return False
@@ -1550,6 +1557,7 @@ class Peer:
 
         try:
             need_claim = True
+            after_auto = False
             piece_cap = max_pieces if not callable(max_pieces) else 1
             while True:
                 choked = self.choked
@@ -1564,7 +1572,7 @@ class Peer:
                     allowed_synced = False
 
                 limit = window()
-                if need_claim or not hand:
+                if (need_claim or not hand) and not after_auto:
                     need_claim = False
                     for e in tuple(hand):
                         e_idx, e_buf, e_slot, _ = e
@@ -1628,6 +1636,7 @@ class Peer:
                     if not hand:
                         return
 
+                after_auto = False
                 drain_budget = max(32, limit)
                 events, res = nc.step(limit, choked, perf_counter(), telemetry, drain_budget)
                 if res.consumed_bytes:
@@ -1689,7 +1698,21 @@ class Peer:
                 if res.drain_status == native.DRAIN_NEED_DATA:
                     if need_claim and (window() > limit or (not exhausted and len(hand) < piece_cap)):
                         continue
-                    await self._ensure_buf(res.need_bytes)
+                    can_auto = (
+                        not choked and nc._reactor is not None
+                        and not any(e[1].raced for e in hand)
+                    )
+                    if can_auto and not nc._eof and nc._exc is None:
+                        if nc.buffered < res.need_bytes:
+                            nc.set_auto_step(True, limit, False, telemetry, perf_counter())
+                            try:
+                                async with asyncio.timeout(self.timeout):
+                                    await nc._wait_data(res.need_bytes)
+                            finally:
+                                nc.set_auto_step(False, 0, False, False, 0.0)
+                            after_auto = True
+                    else:
+                        await self._ensure_buf(res.need_bytes)
                     continue
                 if res.drain_status == native.DRAIN_NON_PIECE:
                     kind, payload = await self.receive()
@@ -1710,6 +1733,7 @@ class Peer:
                                     raise ConnectionError("peer rejected block request")
                     continue
         finally:
+            nc.set_auto_step(False, 0, False, False, 0.0)
             try:
                 had_pending = nc.pending_len() > 0
                 cbytes, ccount = nc.cancel_all()  # also clears in-flight marks
