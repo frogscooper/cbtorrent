@@ -53,10 +53,74 @@ class MixedPieceError(ValueError):
 # instead of idling a piece transfer. Connected peers that have not unchoked us
 # yet wait outside this limit, bounded by max_connections.
 DIAL_AHEAD = 8
+# Token-bucket rate limit for outbound WAN dials so consumer home routers never
+# exhaust NAT/conntrack tables or trip SYN/UDP flood DoS protection.
+DIAL_RATE_PER_SEC = 10.0
+DIAL_BURST = 4.0
 # Happy Eyeballs stagger before racing uTP alongside a still-connecting TCP SYN.
-HAPPY_EYEBALLS_STAGGER = 0.20
+HAPPY_EYEBALLS_STAGGER = 0.35
+# Max concurrent speculative uTP Happy Eyeballs races (protects router UDP NAT).
+MAX_CONCURRENT_UTP_RACES = 4
 # Max BEP 55 holepunch rendezvous requests sent per download.
 MAX_HOLEPUNCH_ATTEMPTS = 16
+
+
+def _is_loopback_addr(address) -> bool:
+    host = address[0] if isinstance(address, tuple) and address else ""
+    if not host:
+        return False
+    if host in ("127.0.0.1", "::1", "localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class DialPacer:
+    """Token-bucket pacer for outbound WAN connection attempts (loopback bypasses).
+
+    Prevents SYN/UDP connection-rate spikes from overflowing consumer router
+    NAT tables or triggering ISP gateway DoS protection.
+    """
+
+    def __init__(self, rate: float = DIAL_RATE_PER_SEC, burst: float = DIAL_BURST, clock=perf_counter):
+        self.rate = max(0.5, float(rate))
+        self.burst = max(1.0, float(burst))
+        self.clock = clock
+        self._tokens = self.burst
+        self._last = clock()
+
+    def _refill(self, now: float) -> None:
+        if now > self._last:
+            self._tokens = min(self.burst, self._tokens + (now - self._last) * self.rate)
+            self._last = now
+
+    def take(self, address, now: float | None = None) -> bool:
+        if _is_loopback_addr(address):
+            return True
+        now = self.clock() if now is None else now
+        self._refill(now)
+        if self._tokens >= 1.0 - 1e-9:
+            self._tokens = max(0.0, self._tokens - 1.0)
+            return True
+        return False
+
+    def wait_time(self, now: float | None = None) -> float:
+        now = self.clock() if now is None else now
+        self._refill(now)
+        if self._tokens >= 1.0:
+            return 0.0
+        return (1.0 - self._tokens) / self.rate
+
+    async def acquire(self, address) -> None:
+        if _is_loopback_addr(address):
+            return
+        while True:
+            now = self.clock()
+            if self.take(address, now):
+                return
+            await asyncio.sleep(max(0.005, self.wait_time(now)))
 
 
 async def _close_pair(writer):
@@ -68,11 +132,15 @@ async def _close_pair(writer):
 
 
 async def _connect_happy_eyeballs(address, utp_endpoint, timeout: float, *,
-                                  stagger: float = HAPPY_EYEBALLS_STAGGER):
+                                  stagger: float = HAPPY_EYEBALLS_STAGGER,
+                                  allow_speculative_utp: bool = True,
+                                  utp_race_budget: asyncio.Semaphore | None = None):
     """Race TCP and BEP 29 uTP with a short stagger (RFC 8305 style).
 
     Returns (reader, writer, transport_name). Cancels and closes the losing
-    attempt cleanly so neither sockets nor uTP slots leak.
+    attempt cleanly so neither sockets nor uTP slots leak. When
+    `allow_speculative_utp` is False or `utp_race_budget` is busy, uTP is only
+    dialed as a fallback if TCP fails, avoiding redundant UDP NAT entries.
     """
     deadline = perf_counter() + timeout
 
@@ -90,8 +158,9 @@ async def _connect_happy_eyeballs(address, utp_endpoint, timeout: float, *,
     tcp_task = asyncio.create_task(try_tcp())
     utp_task = None
     first_err = None
+    budget_held = False
     try:
-        delay = min(stagger, max(0.02, timeout * 0.5))
+        delay = min(stagger, max(0.02, timeout * 0.5)) if allow_speculative_utp else max(0.05, timeout)
         done, _ = await asyncio.wait({tcp_task}, timeout=delay)
         if tcp_task in done:
             try:
@@ -102,7 +171,18 @@ async def _connect_happy_eyeballs(address, utp_endpoint, timeout: float, *,
                 utp_task = asyncio.create_task(try_utp())
                 return await utp_task
 
-        # TCP is still pending after the stagger: race uTP in parallel.
+        # TCP is still pending after the stagger: race uTP only within budget.
+        if utp_race_budget is not None:
+            if not utp_race_budget.locked():
+                await utp_race_budget.acquire()
+                budget_held = True
+            else:
+                try:
+                    return await tcp_task
+                except Exception as exc:
+                    first_err = exc
+                    utp_task = asyncio.create_task(try_utp())
+                    return await utp_task
         utp_task = asyncio.create_task(try_utp())
         pending = {tcp_task, utp_task}
         while pending:
@@ -135,6 +215,9 @@ async def _connect_happy_eyeballs(address, utp_endpoint, timeout: float, *,
                 if isinstance(item, tuple) and len(item) == 3:
                     await _close_pair(item[1])
         raise
+    finally:
+        if budget_held and utp_race_budget is not None:
+            utp_race_budget.release()
 
 
 def rarity_buckets(masks, full_mask):
@@ -398,7 +481,9 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     pex_sources, pex_hosts = {}, set()
     pex_task = None
     holepunch_tried = set()
-    choker = ChokeController(min_slots=4, max_slots=12, dynamic_slots=True)
+    dial_pacer = DialPacer()
+    utp_race_budget = asyncio.Semaphore(MAX_CONCURRENT_UTP_RACES)
+    choker = ChokeController(min_slots=2, max_slots=6, dynamic_slots=True)
     choke_wake = asyncio.Event()
     choke_task = None
     mse_peers, plain_peers, utp_peers, immediate_retry = set(), set(), set(), set()
@@ -484,8 +569,12 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 async with asyncio.timeout(choker.rechoke_interval):
                     await choke_wake.wait()
                 choke_wake.clear()
+                scale = getattr(policy, "congestion_scale", 1.0)
+                choker.max_slots = 2 if scale < 0.85 else 6
                 await choker.rebalance(sessions, observations, force=False)
             except asyncio.TimeoutError:
+                scale = getattr(policy, "congestion_scale", 1.0)
+                choker.max_slots = 2 if scale < 0.85 else 6
                 await choker.rebalance(sessions, observations, force=True)
 
     async def webseed_worker(url):
@@ -816,8 +905,11 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         if use_utp_now:
             reader, writer = await utp_endpoint.connect(address, timeout=c_timeout)
         elif transport == "auto" and utp_endpoint is not None:
+            speculative = _is_loopback_addr(address) or len(sessions) < 10
             reader, writer, won_transport = await _connect_happy_eyeballs(
-                address, utp_endpoint, c_timeout)
+                address, utp_endpoint, c_timeout,
+                allow_speculative_utp=speculative,
+                utp_race_budget=utp_race_budget)
             if won_transport == "utp":
                 utp_peers.add(address)
         else:
@@ -1656,6 +1748,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             emit()
             busy = set(tasks.values()) | {address for address, _ in dialing.values()}
             deferred = False
+            dial_wait = None
             if remaining_mask & ~claimed_mask:
                 half_open = sum(step[0] != "unchoke" for _, step in dialing.values())
                 dial_limit = DIAL_AHEAD
@@ -1695,10 +1788,14 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         # Prioritize never-tried addresses ahead of previously evicted peers.
                         seen_rest = [p for p in dial_list if p in sessions or p in observations]
                         dial_list = unexplored + seen_rest
+                    now_dial = perf_counter()
                     for address in dial_list:
                         if half_open >= dial_limit or open_connections(busy) >= max_connections:
                             break
                         if address not in sessions:
+                            if not dial_pacer.take(address, now_dial):
+                                dial_wait = dial_pacer.wait_time(now_dial)
+                                break
                             step = ["connect"]
                             dialing[asyncio.create_task(dial(address, step))] = (address, step)
                             busy.add(address)
@@ -1840,6 +1937,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
 
             waits = [at - perf_counter() for p, at in retry_at.items()
                      if p not in busy and p not in retired and at > perf_counter()]
+            if dial_wait is not None:
+                waits.append(dial_wait)
             if tail_wait is not None:
                 waits.append(tail_wait)
             if deferred:
