@@ -29,7 +29,7 @@ import threading
 import weakref
 from pathlib import Path
 
-ABI_VERSION = 13
+ABI_VERSION = 14
 BLOCK = 16 * 1024
 READ_LOW_WATER = 1024 * 1024
 WRITE_HIGH_WATER = 1024 * 1024
@@ -186,9 +186,11 @@ _SIGNATURES = {
     "cb_flownet_predict_full": (_f64, [_vp, _vp, _vp, _c.POINTER(_f64)]),
     "cb_flownet_predict_window": (_f64, [_vp, _vp]),
     "cb_flownet_predict_hazard": (_f64, [_vp, _vp]),
-    "cb_flownet_update_rate": (_f64, [_vp, _vp, _f64]),
+    "cb_flownet_update_rate": (_f64, [_vp, _vp, _f64, _f64]),
     "cb_flownet_update_window": (_i32, [_vp, _vp, _f64, _f64, _f64]),
     "cb_flownet_update_hazard": (_f64, [_vp, _vp, _i32]),
+    "cb_flownet_get_linear_priors": (None, [_vp, _vp, _vp]),
+    "cb_flownet_set_linear_priors": (None, [_vp, _vp, _vp]),
     "cb_reactor_new": (_vp, []),
     "cb_reactor_free": (None, [_vp]),
     "cb_reactor_fd": (_i64, [_vp]),
@@ -422,7 +424,7 @@ def create_hashes(root, rels, lengths, piece_length, threads) -> bytes:
 
 class NativeFlowNet:
     """SIMD-accelerated OnlineFlowNet backed by native/src/flownet.zig."""
-    __slots__ = ("_h", "_x", "_phi", "_sigma", "_sigma_ref")
+    __slots__ = ("_h", "_x", "_phi", "_lin_w", "_lin_h", "_sigma", "_sigma_ref")
 
     def __init__(self, w1_flat, prior_lambda, noise_var, forgetting, lr, weight_decay):
         arr = (_f64 * len(w1_flat))(*w1_flat)
@@ -431,7 +433,9 @@ class NativeFlowNet:
             raise MemoryError("cannot allocate native FlowNet")
         self._h = handle
         self._x = (_f64 * 12)()
-        self._phi = (_f64 * 17)()
+        self._phi = (_f64 * 21)()
+        self._lin_w = (_f64 * 13)()
+        self._lin_h = (_f64 * 13)()
         self._sigma = _f64(0.0)
         self._sigma_ref = _c.byref(self._sigma)
 
@@ -446,7 +450,7 @@ class NativeFlowNet:
     def encode(self, x):
         lib.cb_flownet_encode(self._h, self._load_x(x), self._phi)
         phi = list(self._phi)
-        return phi, phi[1:]
+        return phi, phi[13:]
 
     def predict_rate_fast(self, x):
         delta = lib.cb_flownet_predict_fast(self._h, self._load_x(x), self._phi)
@@ -462,8 +466,8 @@ class NativeFlowNet:
     def predict_hazard(self, phi):
         return lib.cb_flownet_predict_hazard(self._h, self._load_phi(phi))
 
-    def update_rate(self, x, residual_target):
-        return lib.cb_flownet_update_rate(self._h, self._load_x(x), residual_target)
+    def update_rate(self, x, residual_target, sample_weight=1.0):
+        return lib.cb_flownet_update_rate(self._h, self._load_x(x), residual_target, sample_weight)
 
     def update_window(self, phi, queue_inflation, utilization, rate_gain):
         return bool(lib.cb_flownet_update_window(
@@ -471,6 +475,21 @@ class NativeFlowNet:
 
     def update_hazard(self, phi, stalled):
         return lib.cb_flownet_update_hazard(self._h, self._load_phi(phi), int(bool(stalled)))
+
+    def get_linear_priors(self):
+        lib.cb_flownet_get_linear_priors(self._h, self._lin_w, self._lin_h)
+        return list(self._lin_w), list(self._lin_h)
+
+    def set_linear_priors(self, win_linear=None, hazard_linear=None):
+        w_ptr = None
+        if win_linear is not None:
+            self._lin_w[:] = win_linear
+            w_ptr = self._lin_w
+        h_ptr = None
+        if hazard_linear is not None:
+            self._lin_h[:] = hazard_linear
+            h_ptr = self._lin_h
+        lib.cb_flownet_set_linear_priors(self._h, w_ptr, h_ptr)
 
     def __del__(self):
         handle = getattr(self, "_h", None)
@@ -1560,6 +1579,8 @@ async def open_connection(host, port):
             raise
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if hasattr(socket, "TCP_NOTSENT_LOWAT"):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 32768)
         except OSError:
             pass
         try:
@@ -1592,6 +1613,11 @@ class NativeServer:
             try:
                 client.setblocking(False)
                 client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if hasattr(socket, "TCP_NOTSENT_LOWAT"):
+                    try:
+                        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 32768)
+                    except OSError:
+                        pass
                 conn = NativeConnection(self._loop, client)
             except BaseException:
                 client.close()

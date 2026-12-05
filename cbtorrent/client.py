@@ -14,6 +14,9 @@ from .metrics import Metrics
 from .dht import DhtDiscovery
 from .lsd import LsdDiscovery
 from .diagnostics import describe_error, install_reset_filter
+from .holepunch import (
+    ERR_NO_SELF, ERR_NO_SUPPORT, ERR_NOT_CONNECTED, HolepunchSession,
+)
 from .mse import CRYPTO_PLAINTEXT, CRYPTO_RC4, MseError, handshake_initiator
 from .observe import build_snapshot
 from .policy import ActiveTransfer, FlowNetPolicy, Observation, SchedulingContext
@@ -50,6 +53,88 @@ class MixedPieceError(ValueError):
 # instead of idling a piece transfer. Connected peers that have not unchoked us
 # yet wait outside this limit, bounded by max_connections.
 DIAL_AHEAD = 8
+# Happy Eyeballs stagger before racing uTP alongside a still-connecting TCP SYN.
+HAPPY_EYEBALLS_STAGGER = 0.20
+# Max BEP 55 holepunch rendezvous requests sent per download.
+MAX_HOLEPUNCH_ATTEMPTS = 16
+
+
+async def _close_pair(writer):
+    try:
+        writer.close()
+        await writer.wait_closed()
+    except OSError:
+        pass
+
+
+async def _connect_happy_eyeballs(address, utp_endpoint, timeout: float, *,
+                                  stagger: float = HAPPY_EYEBALLS_STAGGER):
+    """Race TCP and BEP 29 uTP with a short stagger (RFC 8305 style).
+
+    Returns (reader, writer, transport_name). Cancels and closes the losing
+    attempt cleanly so neither sockets nor uTP slots leak.
+    """
+    deadline = perf_counter() + timeout
+
+    async def try_tcp():
+        rem = max(0.05, deadline - perf_counter())
+        async with asyncio.timeout(rem):
+            r, w = await open_fast_connection(*address)
+        return r, w, "tcp"
+
+    async def try_utp():
+        rem = max(0.05, deadline - perf_counter())
+        r, w = await utp_endpoint.connect(address, timeout=rem)
+        return r, w, "utp"
+
+    tcp_task = asyncio.create_task(try_tcp())
+    utp_task = None
+    first_err = None
+    try:
+        delay = min(stagger, max(0.02, timeout * 0.5))
+        done, _ = await asyncio.wait({tcp_task}, timeout=delay)
+        if tcp_task in done:
+            try:
+                return tcp_task.result()
+            except Exception as exc:
+                first_err = exc
+                # TCP failed quickly (e.g. refused): try uTP immediately.
+                utp_task = asyncio.create_task(try_utp())
+                return await utp_task
+
+        # TCP is still pending after the stagger: race uTP in parallel.
+        utp_task = asyncio.create_task(try_utp())
+        pending = {tcp_task, utp_task}
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for finished in done:
+                try:
+                    winner = finished.result()
+                except Exception as exc:
+                    if first_err is None:
+                        first_err = exc
+                    continue
+                # Cancel and clean up the loser before returning the winner.
+                for other in pending:
+                    other.cancel()
+                if pending:
+                    results = await asyncio.gather(*pending, return_exceptions=True)
+                    for item in results:
+                        if isinstance(item, tuple) and len(item) == 3:
+                            await _close_pair(item[1])
+                return winner
+        raise first_err if first_err is not None else TimeoutError("connection timed out")
+    except BaseException:
+        for task in (tcp_task, utp_task):
+            if task is not None and not task.done():
+                task.cancel()
+        cleanup = [t for t in (tcp_task, utp_task) if t is not None]
+        if cleanup:
+            results = await asyncio.gather(*cleanup, return_exceptions=True)
+            for item in results:
+                if isinstance(item, tuple) and len(item) == 3:
+                    await _close_pair(item[1])
+        raise
 
 
 def rarity_buckets(masks, full_mask):
@@ -165,7 +250,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                    endgame=True, endgame_delay=1.0, endgame_budget=2 * 1024 * 1024,
                    use_pex=True, use_lsd=False, lsd_options=None, port_mapping=False,
                    encryption="off", transport="tcp",
-                   use_webseeds=False, allow_local_webseeds=False, ipv6=True, bans=None):
+                   use_webseeds=False, allow_local_webseeds=False, ipv6=True, bans=None,
+                   warm_peers=None):
     """Each task owns one connection. Endgame can share one piece assembly.
 
     Piece SHA-1 verification and disk writes run on a single serialized I/O
@@ -311,7 +397,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     pex_referrers = {}
     pex_sources, pex_hosts = {}, set()
     pex_task = None
-    choker = ChokeController()
+    holepunch_tried = set()
+    choker = ChokeController(min_slots=4, max_slots=12, dynamic_slots=True)
     choke_wake = asyncio.Event()
     choke_task = None
     mse_peers, plain_peers, utp_peers, immediate_retry = set(), set(), set(), set()
@@ -353,6 +440,43 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 metrics.pex_peers += 1
                 schedule_changed.set()
         return PexSession(remote, discover=discovered, connected=connected_peers)
+
+    def make_holepunch(remote_addr):
+        if utp_endpoint is None or torrent.private:
+            return None
+
+        def on_connect(_relay, target):
+            if not family_allowed(target) or (bans is not None and bans.is_banned(target)):
+                return None
+            utp_peers.add(target)
+            retired.discard(target)
+            retry_at.pop(target, None)
+            if target not in known and len(peers) < 500:
+                add_peer(target, "pex")
+            schedule_changed.set()
+            return None
+
+        def on_rendezvous(requester, target):
+            if requester is None:
+                return None
+            if requester == target:
+                hp = sessions.get(remote_addr)
+                return hp.holepunch.make_error(target, ERR_NO_SELF) if (hp and hp.holepunch) else None
+            target_peer = sessions.get(target)
+            req_peer = sessions.get(remote_addr)
+            if target_peer is None or not target_peer.handshaken or target_peer.writer.is_closing():
+                return req_peer.holepunch.make_error(target, ERR_NOT_CONNECTED) if (req_peer and req_peer.holepunch) else None
+            if target_peer.holepunch is None or not target_peer.holepunch.remote_id:
+                return req_peer.holepunch.make_error(target, ERR_NO_SUPPORT) if (req_peer and req_peer.holepunch) else None
+            msg_to_target = target_peer.holepunch.make_connect(requester)
+            if msg_to_target is not None:
+                try:
+                    target_peer.send_nowait(msg_to_target)
+                except OSError:
+                    pass
+            return req_peer.holepunch.make_connect(target) if (req_peer and req_peer.holepunch) else None
+
+        return HolepunchSession(remote_addr, on_rendezvous=on_rendezvous, on_connect=on_connect)
 
     async def refresh_chokes():
         while True:
@@ -616,6 +740,30 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             await peer.close()
         if hasattr(policy, "observe_failure"):
             policy.observe_failure(address, phase, permanent, source=peer_sources.get(address, "unknown"))
+        # BEP 55 NAT hole-punch fallback: if a PEX-referred dial failed on a
+        # connect timeout/refusal while uTP is active, ask the referrer to
+        # coordinate a simultaneous uTP rendezvous (bounded per download).
+        if (not permanent and phase == "connect" and utp_endpoint is not None
+                and not torrent.private and address not in holepunch_tried
+                and len(holepunch_tried) < MAX_HOLEPUNCH_ATTEMPTS):
+            referrer = pex_referrers.get(address)
+            ref_peer = sessions.get(referrer) if referrer is not None else None
+            if (ref_peer is not None and ref_peer.handshaken and not ref_peer.writer.is_closing()
+                    and ref_peer.holepunch is not None and ref_peer.holepunch.remote_id):
+                try:
+                    rdv = ref_peer.holepunch.make_rendezvous(address)
+                except ValueError:
+                    rdv = None
+                if rdv is not None:
+                    holepunch_tried.add(address)
+                    utp_peers.add(address)
+                    retired.discard(address)
+                    retry_at[address] = perf_counter() + 0.15
+                    try:
+                        ref_peer.send_nowait(rdv)
+                    except OSError:
+                        pass
+                    schedule_changed.set()
 
     def failure_detail(error, phase, deadline, index=None):
         detail = None
@@ -635,6 +783,30 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         if address in retry_at:
             metrics.peer_retries += 1
         retry_at.pop(address, None)
+        # Fast-path: adopt an already-handshaken warm peer from magnet resolution.
+        warm = warm_peers.pop(address, None) if warm_peers else None
+        if warm is not None and not warm.writer.is_closing():
+            peer = Peer(warm.reader, warm.writer, torrent, metrics, timeout,
+                        pex=make_pex(warm.writer), holepunch=make_holepunch(address),
+                        upload_source=storage, on_upload_interest=choke_wake.set)
+            open_transport(peer, "tcp", address)
+            sessions[address] = peer
+            step[0] = "handshake"
+            await peer.adopt_handshaken(
+                fast_ext=warm.fast_ext, remote_ext=warm.remote_ext,
+                remote_id=warm.remote_id, remote_reqq=warm.remote_reqq,
+                early_frames=warm.early_frames,
+            )
+            step[0] = "unchoke"
+            schedule_changed.set()
+            if hasattr(policy, "unchoke_timeout"):
+                u_timeout = max(0.05, min(piece_timeout, float(policy.unchoke_timeout(timeout))))
+                async with asyncio.timeout(u_timeout):
+                    await peer.ready()
+            else:
+                await peer.ready()
+            peer.handshaken = True
+            return peer
         metrics.connections += 1
         c_timeout = timeout
         if hasattr(policy, "connect_timeout"):
@@ -643,23 +815,14 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         use_utp_now = transport == "utp" or address in utp_peers
         if use_utp_now:
             reader, writer = await utp_endpoint.connect(address, timeout=c_timeout)
+        elif transport == "auto" and utp_endpoint is not None:
+            reader, writer, won_transport = await _connect_happy_eyeballs(
+                address, utp_endpoint, c_timeout)
+            if won_transport == "utp":
+                utp_peers.add(address)
         else:
-            try:
-                async with asyncio.timeout(c_timeout):
-                    reader, writer = await open_fast_connection(*address)
-            except ConnectionRefusedError:
-                if transport == "auto" and utp_endpoint is not None:
-                    reader, writer = await utp_endpoint.connect(address, timeout=min(c_timeout, 2.0))
-                    utp_peers.add(address)
-                else:
-                    raise
-            except (OSError, TimeoutError):
-                # Only pay a uTP timeout probe on silent TCP timeouts when live peers are scarce.
-                if transport == "auto" and utp_endpoint is not None and len(sessions) < 4:
-                    reader, writer = await utp_endpoint.connect(address, timeout=min(c_timeout, 1.5))
-                    utp_peers.add(address)
-                else:
-                    raise
+            async with asyncio.timeout(c_timeout):
+                reader, writer = await open_fast_connection(*address)
         if hasattr(policy, "observe_connect"):
             policy.observe_connect(address, perf_counter() - connect_started,
                                    source=peer_sources.get(address, "unknown"))
@@ -690,6 +853,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     raise ConnectionError("MSE handshake failed; retrying plaintext") from exc
                 raise
         peer = Peer(reader, writer, torrent, metrics, timeout, pex=make_pex(writer),
+                    holepunch=make_holepunch(address),
                     upload_source=storage, on_upload_interest=choke_wake.set)
         name = ("utp" if transport == "utp" or address in utp_peers else "tcp") + ("+mse" if use_mse else "")
         open_transport(peer, name, address)
@@ -739,7 +903,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         finally:
             schedule_changed.set()
 
-    async def transfer(address, duplicate=None):
+    async def transfer(address, duplicate=None, *, immediate=False):
         observation = observations.setdefault(address, Observation())
         started = perf_counter()
         peer = sessions.get(address)
@@ -802,7 +966,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 data = await peer.download_piece(index, depth_for(address), on_block=on_block,
                                                   buffer=work, on_data=on_data,
                                                   endgame=duplicate is not None,
-                                                  stall_delay=endgame_delay)
+                                                  stall_delay=None if immediate else endgame_delay)
                 transfer_seconds = perf_counter() - transfer_started
                 if work.invalid or index not in remaining or index in committing:
                     return
@@ -1050,6 +1214,10 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         now = perf_counter()
                         wire = peer.sent_bytes + peer.received_bytes
                         observation.record(data_len, now - mark[0], wire - mark[1])
+                        if hasattr(policy, "update_context_scalars"):
+                            policy.update_context_scalars(
+                                address, len(active), (remaining_mask & ~claimed_mask).bit_count(),
+                                num_pieces, peer.available_mask.bit_count())
                         if hasattr(policy, "observe"):
                             update_started = perf_counter()
                             policy.observe(address, data_len, now - mark[0])
@@ -1252,6 +1420,10 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         # Back-to-back pieces overlap, so the interval between
                         # completions is this connection's real delivery time.
                         observation.record(len(data), now - mark[0], wire - mark[1])
+                        if hasattr(policy, "update_context_scalars"):
+                            policy.update_context_scalars(
+                                address, len(active), (remaining_mask & ~claimed_mask).bit_count(),
+                                num_pieces, peer.available_mask.bit_count())
                         if hasattr(policy, "observe"):
                             update_started = perf_counter()
                             policy.observe(address, len(data), now - mark[0])
@@ -1628,23 +1800,30 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     ready_helpers = [p for p in candidates if p in sessions and sessions[p].handshaken]
                     if ready_helpers:
                         candidates = ready_helpers
-                    # In the final 4 pieces, proactively race with ready connected peers
-                    # after 0.25s instead of waiting out a full 1.0s silence window.
-                    eff_delay = min(endgame_delay, 0.25) if (final_tail and ready_helpers) else endgame_delay
-                    delay = eff_delay - (perf_counter() - state.last_progress)
-                    if delay > 0:
-                        tail_wait = delay if tail_wait is None else min(tail_wait, delay)
-                        continue
                     started = perf_counter()
                     address = policy.choose(candidates, observations)
                     metrics.policy_seconds += perf_counter() - started
                     if address not in candidates:
                         raise ValueError("policy selected an ineligible endgame peer")
+                    # Predictive endgame: when FlowNet predicts the ready helper
+                    # will cut piece ETA in half (or the owner has high hazard),
+                    # race immediately without waiting out the silence delay.
+                    predictive = (
+                        bool(ready_helpers)
+                        and hasattr(policy, "should_race_endgame")
+                        and policy.should_race_endgame(owner, address, work.missing_bytes, make_context())
+                    )
+                    if not predictive:
+                        eff_delay = min(endgame_delay, 0.25) if (final_tail and ready_helpers) else endgame_delay
+                        delay = eff_delay - (perf_counter() - state.last_progress)
+                        if delay > 0:
+                            tail_wait = delay if tail_wait is None else min(tail_wait, delay)
+                            continue
                     if not await make_room(address, busy):
                         continue
                     endgame_reserved += work.missing_bytes
                     endgame_pending.add(index)
-                    task = asyncio.create_task(transfer(address, index))
+                    task = asyncio.create_task(transfer(address, index, immediate=predictive))
                     tasks[task] = address
                     busy.add(address)
                     if not final_tail:
@@ -1759,6 +1938,10 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         if mapper is not None:
             await mapper.close()
         await asyncio.gather(*(peer.close() for peer in sessions.values()))
+        if warm_peers:
+            await asyncio.gather(*(wp.close() for wp in tuple(warm_peers.values())),
+                                 return_exceptions=True)
+            warm_peers.clear()
         if utp_endpoint is not None:
             await utp_endpoint.close()
         if storage is not None:

@@ -1322,3 +1322,32 @@ first.
 
 **Try yourself:** Compare the skip counts in the macOS and Linux job logs -
 the difference should be exactly the GUI and xvfb-dependent cases.
+
+## FlowNet v2 and Tier 1 WAN speed upgrades
+
+**What changed:** Fixed five online learning bugs in FlowNet, upgraded it to a
+wide-and-deep multi-task network (Zig ABI 14), and added five WAN speed
+features: Happy Eyeballs TCP/uTP racing, reciprocity-aware dynamic upload slots
+with `TCP_NOTSENT_LOWAT`, magnet-to-download warm peer handoff, FlowNet
+predictive endgame, and BEP 55 `ut_holepunch`.
+
+**How it works:** `OnlineFlowNet` now concatenates a direct 12-feature linear
+skip with 8 nonlinear hidden units (`phi` length 21), trains the rate head with
+heteroscedastic prior-anchored RLS so forgetting never stalls, and updates the
+encoder via a 4-step mini-batch replay buffer with multi-task hazard/window
+gradients and hidden-only drift inflation. On the wire, `client.py` races TCP
+and uTP after a 200 ms stagger, adopts handshaken `WarmPeer` connections from
+`magnet.py`, coordinates BEP 55 holepunch over active uTP relays, and launches
+immediate endgame races when a ready helper cuts a slow owner's predicted ETA.
+
+**Tradeoff:** Bumps native `ABI_VERSION` to 14 (requires rebuilding the Zig
+library), and warm magnet handoff only applies to plaintext/auto TCP connections
+so `encryption=require` and `transport=utp` never bypass MSE or uTP.
+
+**Read first:** `OnlineFlowNet` in `cbtorrent/neural.py` (mirrored in
+`native/src/flownet.zig`), `_connect_happy_eyeballs` in `cbtorrent/client.py`,
+`cbtorrent/holepunch.py`, and `tests/test_policy.py` + `tests/test_tier1.py`.
+
+**Try yourself:** Run `python -m unittest tests/test_tier1.py -v` and inspect
+`test_download_magnet_reuses_warm_peer_without_reconnecting` to see one TCP
+connection carry both BEP 9 metadata and payload pieces without reconnecting.
