@@ -1381,7 +1381,7 @@ and `Tier2NativeDataPlaneTests` in `tests/test_native.py`.
 and trace `test_reactor_auto_step_drains_hashes_and_refills_gil_free` to watch
 blocks 2 and 3 get requested while Python's waiter stays asleep.
 
-## Home-router safety: dial pacing, bounded uTP races, DHT pacing & test isolation
+## [#64 — Home-router safety: dial pacing, bounded uTP races, DHT pacing & test isolation](https://github.com/frogscooper/cbtorrent/pull/64)
 
 **What changed:** Fixed both the live-WAN connection floods and the test-suite
 router/WAN leaks that could knock out household internet: added WAN dial/DHT
