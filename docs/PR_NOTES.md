@@ -1323,7 +1323,7 @@ first.
 **Try yourself:** Compare the skip counts in the macOS and Linux job logs -
 the difference should be exactly the GUI and xvfb-dependent cases.
 
-## FlowNet v2 and Tier 1 WAN speed upgrades
+## [#60 - FlowNet v2 and Tier 1 WAN speed upgrades](https://github.com/frogscooper/cbtorrent/pull/60)
 
 **What changed:** Fixed five online learning bugs in FlowNet, upgraded it to a
 wide-and-deep multi-task network (Zig ABI 14), and added five WAN speed
