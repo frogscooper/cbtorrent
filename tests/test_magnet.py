@@ -167,6 +167,19 @@ class MagnetMetadataTests(unittest.IsolatedAsyncioTestCase):
         source = FileSource(self.torrent, self.source)
         self.addCleanup(source.close)
         seeder = SeedServer(self.torrent, source)
+        orig_serve = seeder._serve
+
+        async def delayed_serve(reader, writer):
+            # Let the lying metadata peer answer round 1 before the native
+            # seeder finishes all metadata blocks on its own.
+            try:
+                await asyncio.sleep(0.15)
+            except BaseException:
+                writer.close()
+                raise
+            await orig_serve(reader, writer)
+
+        seeder._serve = delayed_serve
         port = await seeder.start("127.0.0.1", 0)
         self.addAsyncCleanup(seeder.close)
         bad = [await self.peer("lie"), await self.peer("silent"), await self.peer("no-bep9")]
