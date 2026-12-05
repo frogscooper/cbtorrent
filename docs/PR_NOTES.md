@@ -1380,3 +1380,34 @@ and `Tier2NativeDataPlaneTests` in `tests/test_native.py`.
 **Try yourself:** Run `CBTORRENT_NATIVE=require python -m unittest tests/test_native.py -k Tier2 -v`
 and trace `test_reactor_auto_step_drains_hashes_and_refills_gil_free` to watch
 blocks 2 and 3 get requested while Python's waiter stays asleep.
+
+## [#64 — Home-router safety: dial pacing, bounded uTP races, DHT pacing & test isolation](https://github.com/frogscooper/cbtorrent/pull/64)
+
+**What changed:** Fixed both the live-WAN connection floods and the test-suite
+router/WAN leaks that could knock out household internet: added WAN dial/DHT
+pacing, bounded Happy Eyeballs uTP races, deeper FlowNet bufferbloat backoff, a
+`local_only` guard in `client.py`, and full isolation across `tests/` and
+`benchmark.py`.
+
+**How it works:** `DialPacer` paces non-loopback peer dials in `client.py` and
+`magnet.py` to `10/sec` (burst `4`), while `FlowNetPolicy.dial_concurrency`
+caps half-open dials (`10` cold-start, `4–6` steady, `2` congested).
+`_connect_happy_eyeballs` raises the stagger to `0.35 s` and limits speculative
+uTP races to `4` concurrent attempts (preserving immediate uTP fallback on TCP
+error). `DhtNode` paces WAN UDP queries to `12/sec` (`4` in-flight/family).
+`FlowNetPolicy` backs `congestion_scale` down to `0.35`, disables upward
+`probe_window` doubling while congested, and trims upload slots to `2`.
+`client.download()` now detects loopback-only sessions (`local_only`) and skips
+`PortMapper` (UPnP/PCP/NAT-PMP) and LAN `LsdDiscovery`; every test and
+benchmark call now disables DHT/LSD/port-mapping, enforced by an AST guard.
+
+**Tradeoff:** WAN cold-start ramps over 1–2 s instead of firing 40+ SYNs at
+once; loopback bypasses all pacers so local benchmarks keep full speed.
+
+**Read first:** `DialPacer` and `local_only` in `cbtorrent/client.py`,
+`_check_shared_bottleneck` in `cbtorrent/neural.py`, `_pace_outbound` in
+`cbtorrent/dht.py`, and `tests/test_router_safety.py`.
+
+**Try yourself:** Run `python -m unittest tests/test_router_safety.py -v` and
+inspect `test_suite_never_leaks_router_or_wan_discovery` to see how the AST
+guard prevents future tests from hitting your router or public DHT.

@@ -667,7 +667,8 @@ class NativeDownloadTests(unittest.IsolatedAsyncioTestCase):
         return src, payload, create(src, self.root / f"{name}.torrent", piece_length=piece_length)
 
     async def _download(self, torrent, ports, out, **kwargs):
-        options = dict(use_trackers=False, use_dht=False, use_pex=False, timeout=5, piece_timeout=20)
+        options = dict(use_trackers=False, use_dht=False, use_pex=False, use_lsd=False,
+                       port_mapping=False, listen_host="127.0.0.1", timeout=5, piece_timeout=20)
         options.update(kwargs)
         return await download(torrent, [("127.0.0.1", p) for p in ports], out, **options)
 
@@ -805,7 +806,8 @@ from cbtorrent.metainfo import Torrent
 assert not native.active()
 tpath, out, port, encryption = sys.argv[1:]
 report = asyncio.run(download(Torrent.load(Path(tpath)), [("127.0.0.1", int(port))], Path(out),
-                              use_trackers=False, use_dht=False, use_pex=False, timeout=5,
+                              use_trackers=False, use_dht=False, use_pex=False, use_lsd=False,
+                              port_mapping=False, listen_host="127.0.0.1", timeout=5,
                               piece_timeout=20, encryption=encryption))
 print(json.dumps(dict(complete=report["complete"], hash_failures=report["hash_failures"])))
 """
@@ -1016,7 +1018,8 @@ class NativeMseDownloadTests(unittest.IsolatedAsyncioTestCase):
         self.torrent = create(self.src, self.torrent_path, piece_length=65536)
 
     async def _download(self, ports, out, **kwargs):
-        options = dict(use_trackers=False, use_dht=False, use_pex=False, timeout=5, piece_timeout=20)
+        options = dict(use_trackers=False, use_dht=False, use_pex=False, use_lsd=False,
+                       port_mapping=False, listen_host="127.0.0.1", timeout=5, piece_timeout=20)
         options.update(kwargs)
         return await download(self.torrent, [("127.0.0.1", p) for p in ports], out, **options)
 
@@ -1174,6 +1177,8 @@ class NativeSocketPollerTests(unittest.IsolatedAsyncioTestCase):
                     out = root / "out.bin"
                     report = await download(
                         torrent, [("127.0.0.1", port)], out,
+                        use_trackers=False, use_dht=False, use_pex=False, use_lsd=False,
+                        port_mapping=False, listen_host="127.0.0.1",
                         concurrency=2, max_connections=2, timeout=10.0,
                     )
                     self.assertTrue(report["complete"])

@@ -122,7 +122,8 @@ class HappyEyeballsTests(unittest.IsolatedAsyncioTestCase):
         out = root / "out.bin"
         report = await download(
             torrent, [("127.0.0.1", port)], out,
-            transport="auto", use_trackers=False, use_dht=False, timeout=5.0,
+            transport="auto", use_trackers=False, use_dht=False, use_lsd=False,
+            port_mapping=False, listen_host="127.0.0.1", timeout=5.0,
         )
         self.assertTrue(report["complete"])
         self.assertEqual(out.read_bytes(), data)
@@ -229,7 +230,8 @@ class MagnetWarmHandoffTests(unittest.IsolatedAsyncioTestCase):
         out = root / "out.bin"
         report = await download_magnet(
             magnet, [("127.0.0.1", port)], out,
-            use_trackers=False, use_dht=False, timeout=5.0,
+            use_trackers=False, use_dht=False, use_lsd=False,
+            port_mapping=False, listen_host="127.0.0.1", timeout=5.0,
         )
         self.assertTrue(report["complete"])
         self.assertEqual(out.read_bytes(), data)
@@ -280,7 +282,8 @@ class PredictiveEndgameTests(unittest.IsolatedAsyncioTestCase):
         started = perf_counter()
         report = await download(
             torrent, [("127.0.0.1", p_slow), ("127.0.0.1", p_fast)], out,
-            concurrency=2, use_trackers=False, use_dht=False,
+            concurrency=2, use_trackers=False, use_dht=False, use_lsd=False,
+            port_mapping=False, listen_host="127.0.0.1",
             endgame=True, endgame_delay=5.0, timeout=10.0,
         )
         elapsed = perf_counter() - started

@@ -248,8 +248,8 @@ class MulticastTests(unittest.IsolatedAsyncioTestCase):
         announcer.start()
         try:
             report = await asyncio.wait_for(download(
-                torrent, [], self.root / "out.bin", use_trackers=False, use_pex=False,
-                listen_host="127.0.0.1", use_lsd=True,
+                torrent, [], self.root / "out.bin", use_trackers=False, use_dht=False,
+                use_pex=False, port_mapping=False, listen_host="127.0.0.1", use_lsd=True,
                 lsd_options=dict(groups=(self.group,), initial_window=3.0)), 20)
         finally:
             await announcer.close()
@@ -277,8 +277,8 @@ class MulticastTests(unittest.IsolatedAsyncioTestCase):
         try:
             with self.assertRaises(DownloadError) as caught:
                 await asyncio.wait_for(download(
-                    torrent, [], self.root / "private.bin", use_trackers=False, use_pex=False,
-                    listen_host="127.0.0.1", use_lsd=True,
+                    torrent, [], self.root / "private.bin", use_trackers=False, use_dht=False,
+                    use_pex=False, port_mapping=False, listen_host="127.0.0.1", use_lsd=True,
                     lsd_options=dict(groups=(self.group,))), 10)
             await asyncio.sleep(0.2)
         finally:

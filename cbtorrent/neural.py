@@ -705,7 +705,7 @@ class NeuralPolicy:
     abandon_min_elapsed = 0.25
     abandon_interval = 0.20
 
-    def __init__(self, *, start_slots=32, max_slots=64, epoch_seconds=1.0, min_gain=0.05,
+    def __init__(self, *, start_slots=12, max_slots=48, epoch_seconds=1.0, min_gain=0.05,
                  initial_window=16, max_window=120, exploration_beta=0.35,
                  pandora_margin=1.5, priors=None, seed=2026, clock=None):
         if not 1 <= start_slots <= max_slots <= 128:
@@ -1077,6 +1077,7 @@ class NeuralPolicy:
         (inflight * BLOCK_SIZE / rate) so full BDP pipelines never false-trigger.
         """
         checked = bloated = 0
+        excesses = []
         candidates = self._active_peers_snapshot or tuple(self.peers)
         for peer in candidates:
             st = self.peers.get(peer)
@@ -1090,17 +1091,24 @@ class NeuralPolicy:
             excess = st.ewma_rtt - expected_rtt
             if excess > 0.080 and st.ewma_rtt / max(expected_rtt, 0.01) > 1.50:
                 bloated += 1
+                excesses.append(excess)
         if checked < 4:
             return False
         frac = bloated / checked
         if frac >= 0.70 and (self.reference is None or goodput <= self.reference * 0.98):
             self.bufferbloat_events += 1
-            self.congestion_scale = max(0.75, self.congestion_scale * 0.90)
-            # Invalidate window caches so active streams drain excess queues promptly.
+            excesses.sort()
+            med_excess = excesses[len(excesses) // 2] if excesses else 0.08
+            # Severe home-router queueing (>200 ms excess) backs off harder and
+            # reaches a 0.35 floor so DNS/browsing stay responsive.
+            factor = 0.65 if med_excess > 0.200 else 0.80
+            self.congestion_scale = max(0.35, self.congestion_scale * factor)
+            # Invalidate window caches and drop upward probes so queues drain promptly.
             for peer in candidates:
                 st = self.peers.get(peer)
                 if st is not None:
                     st.cached_window = None
+                    st.probe_window = 0
             return True
         if frac < 0.30 and self.congestion_scale < 1.0:
             self.congestion_scale = min(1.0, self.congestion_scale + 0.05)
@@ -1126,12 +1134,14 @@ class NeuralPolicy:
             self.reference = goodput if self.reference is None else max(
                 goodput, 0.5 * self.reference + 0.5 * goodput)
         if congested:
-            # Local link is genuinely bufferbloated: pause expansion and gently trim excess slots.
-            floor_slots = min(self.accepted, max(8, self.start_slots // 2))
+            # Local link is genuinely bufferbloated: pause expansion and trim
+            # concurrent streams down toward a router-friendly floor (4).
+            floor_slots = min(self.accepted, max(4, self.start_slots // 3))
             if self.slots > floor_slots and (self.reference is None or goodput <= self.reference * 0.98):
-                self.slots = max(floor_slots, self.slots - 2)
+                trim = max(2, self.slots // 4)
+                self.slots = max(floor_slots, self.slots - trim)
                 self.accepted = min(self.accepted, self.slots)
-            self.cooldown = max(self.cooldown, 2)
+            self.cooldown = max(self.cooldown, 3)
         elif self.cooldown:
             self.cooldown -= 1
         elif not self.trial and self.slots < self.max_slots:
@@ -1263,12 +1273,14 @@ class NeuralPolicy:
         return min(base_timeout, limit)
 
     def dial_concurrency(self, max_connections: int) -> int:
-        """Aggressive cold-start peer discovery, then lean steady-state probing."""
-        if len(self.live_peers_seen) < 16:
-            target = 40
+        """Router-safe half-open dial concurrency (prevents home NAT exhaustion)."""
+        if self.congestion_scale < 0.85:
+            return max(1, min(max_connections, 2))
+        if len(self.live_peers_seen) < 8:
+            target = 10
         else:
             p_live = self._p_live()
-            target = 24 if p_live < 0.65 else 16
+            target = 6 if p_live < 0.65 else 4
         return max(1, min(max_connections, target))
 
     def rank_dial_candidates(self, candidates, sources: dict, referrers: dict | None = None):
@@ -1342,13 +1354,16 @@ class NeuralPolicy:
             eff_rtt = max(min_rtt, 0.004) if st.snubbed == 0 else min_rtt
             bdp = rate * eff_rtt / BLOCK_SIZE
             mult = self.net.predict_window_multiplier(phi) * self.congestion_scale
-            win = max(1 if cap == 1 else 2, min(cap, math.ceil(bdp * mult) + 1))
+            eff_cap = cap if self.congestion_scale >= 0.95 else max(2, int(cap * self.congestion_scale))
+            win = max(1 if eff_cap == 1 else 2, min(eff_cap, math.ceil(bdp * mult) + 1))
             # At a full window the measured rate is window/RTT, so the BDP
             # estimate is self-consistent at any window and cannot discover
             # spare capacity on its own. When the window is already many blocks
             # and the RTT sits at its floor (no queue), probe upward; a rate-
             # limited peer shows queueing delay and keeps the conservative win.
-            if (st.verified_samples > 0 and st.snubbed == 0 and bdp >= 8.0):
+            # Never probe upward while the shared local link is bufferbloated.
+            if (self.congestion_scale >= 0.95 and st.verified_samples > 0
+                    and st.snubbed == 0 and bdp >= 8.0):
                 floor_rtt = st.min_rtt
                 queued = (st.ewma_rtt is not None
                           and st.ewma_rtt > floor_rtt * 1.5 + 0.01)
@@ -1358,9 +1373,9 @@ class NeuralPolicy:
                     # self-consistent estimate (which would lose the ramp).
                     st.probe_window = max(win, prev * 3 // 4)
                 else:
-                    st.probe_window = min(cap, max(win, prev * 2))
+                    st.probe_window = min(eff_cap, max(win, prev * 2))
                 win = max(win, st.probe_window)
-            elif st.snubbed:
+            elif st.snubbed or self.congestion_scale < 0.95:
                 st.probe_window = 0
         st.last_window = win
         st.cached_window = win

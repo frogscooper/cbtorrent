@@ -11,7 +11,7 @@ from time import perf_counter
 from urllib.parse import parse_qsl, urlsplit
 
 from .bencode import encode
-from .client import DownloadError, download
+from .client import DialPacer, DownloadError, download
 from .dht import DEFAULT_BOOTSTRAP, DhtNode
 from .diagnostics import describe_error, install_reset_filter
 from .extensions import (BLOCK, MAX_EXTENDED, METADATA_ID, RESERVED, extended,
@@ -98,7 +98,8 @@ def load_source(source):
     return Torrent.load(Path(source))
 
 
-MAX_METADATA_PEERS = 16  # concurrent metadata connections
+MAX_METADATA_PEERS = 8  # default concurrent metadata connections (router-safe)
+MAX_METADATA_CONCURRENCY = 16  # hard upper bound for caller-requested concurrency
 METADATA_SLOTS = 6      # max outstanding BEP 9 requests per peer on large metadata
 STALL_SECONDS = 0.5     # a block outstanding this long may also go to any idle peer
 MAX_COPIES = 3          # live requests for one block across peers
@@ -525,8 +526,8 @@ async def resolve(magnet, peers=(), *, timeout=60.0, peer_timeout=10.0,
         raise ValueError("metadata timeouts must be positive and finite")
     if len(peers) > 200:
         raise ValueError("too many explicit peers")
-    if type(concurrency) is not int or not 1 <= concurrency <= MAX_METADATA_PEERS:
-        raise ValueError(f"metadata concurrency must be 1..{MAX_METADATA_PEERS}")
+    if type(concurrency) is not int or not 1 <= concurrency <= MAX_METADATA_CONCURRENCY:
+        raise ValueError(f"metadata concurrency must be 1..{MAX_METADATA_CONCURRENCY}")
     metrics = Metrics()
     metrics.start()
     cache_errors = []
@@ -604,12 +605,18 @@ async def resolve(magnet, peers=(), *, timeout=60.0, peer_timeout=10.0,
             queue.task_done()
 
     async def dialer():
-        # Dials in discovery order, up to `concurrency` peers in flight.
+        # Dials in discovery order, paced to protect home router NAT tables.
+        pacer = DialPacer()
         children = set()
         try:
             while True:
                 address = await queue.get()
                 await slots.acquire()
+                try:
+                    await pacer.acquire(address)
+                except BaseException:
+                    slots.release()
+                    raise
                 conn = conns[address] = MetadataConnection(address)
                 conn.task = asyncio.create_task(connection(conn))
                 children.add(conn.task)

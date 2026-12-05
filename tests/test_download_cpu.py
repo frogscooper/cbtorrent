@@ -278,6 +278,7 @@ class SwarmSchedulingTests(unittest.IsolatedAsyncioTestCase):
             report = await download(
                 torrent, [("127.0.0.1", p) for p in ports + dead], root / "out.bin",
                 policy=policy, use_trackers=False, use_dht=False, use_pex=False,
+                use_lsd=False, port_mapping=False, listen_host="127.0.0.1",
                 timeout=5, piece_timeout=20, retry_delay=0.05)
         self.assertTrue(report["complete"])
         self.assertEqual((root / "out.bin").read_bytes(), src.read_bytes())

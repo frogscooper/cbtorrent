@@ -242,7 +242,8 @@ class SeedServerUploadTests(UploadFixture):
                     outs = [Path(self.tmp.name) / f"dl-{name}-{encryption}-{i}.bin" for i in range(3)]
                     reports = await asyncio.wait_for(asyncio.gather(*(
                         download(self.torrent, [("127.0.0.1", port)], out, use_trackers=False,
-                                 use_dht=False, use_pex=False, timeout=5.0, piece_timeout=10.0,
+                                 use_dht=False, use_pex=False, use_lsd=False, port_mapping=False,
+                                 listen_host="127.0.0.1", timeout=5.0, piece_timeout=10.0,
                                  encryption=encryption)
                         for out in outs)), 60)
                     self.assertTrue(all(r["complete"] for r in reports))

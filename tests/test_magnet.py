@@ -187,7 +187,7 @@ class MagnetMetadataTests(unittest.IsolatedAsyncioTestCase):
         report = await download_magnet(
             self.magnet, [p.address for p in bad] + [("127.0.0.1", port)], out,
             metadata_timeout=10.0, timeout=3.0, piece_timeout=10.0, use_trackers=False,
-            listen_host="127.0.0.1")
+            use_dht=False, use_lsd=False, port_mapping=False, listen_host="127.0.0.1")
         self.assertTrue(report["complete"])
         self.assertEqual(report["metadata"]["metadata_banned"], 1)
         for path in self.source.iterdir():
@@ -278,7 +278,7 @@ class MagnetMetadataTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch("cbtorrent.magnet.download", payload):
             task = asyncio.create_task(download_magnet(
                 magnet, [], self.root / "cancelled", metadata_timeout=10.0, timeout=3.0,
-                listen_host="127.0.0.1"))
+                use_dht=False, use_lsd=False, port_mapping=False, listen_host="127.0.0.1"))
             await asyncio.wait_for(payload_done.wait(), 5.0)
             await asyncio.sleep(0.05)
             self.assertFalse(task.done())  # waiting on the deferred stop announce
