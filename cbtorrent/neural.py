@@ -500,6 +500,9 @@ class PeerTelemetry:
     accum_util_samples: int = 0
     # Cached peer piece availability fraction from last SchedulingContext.
     avail_frac: float = 1.0
+    # Rolling per-epoch unexplained queuing delay (epoch_seq, excess_s) for RFC 8382 SBD.
+    queue_history: deque = field(default_factory=lambda: deque(maxlen=10))
+    isolated_congestion: bool = False
 
     def start_stream(self, now: float):
         self.arrivals.clear()
@@ -519,6 +522,8 @@ class PeerTelemetry:
         self.oldest_pending = 0.0
         self.choke_events = 0
         self.max_pending = 0
+        self.queue_history.clear()
+        self.isolated_congestion = False
 
     def _record_rtt(self, rtt: float):
         if self.min_rtt is None:
@@ -759,6 +764,9 @@ class NeuralPolicy:
         self._last_rem_frac = 0.5
         self.congestion_scale = 1.0
         self.bufferbloat_events = 0
+        self._epoch_seq = 0
+        self.sbd_correlation: float | None = None
+        self.isolated_congestion_peers = 0
         self._active_peers_snapshot: tuple = ()
 
         # Swarm statistics for Pandora's Box option pricing.
@@ -779,6 +787,8 @@ class NeuralPolicy:
         self.explorer_cuts = 0
         self.tail_stalls = 0
         self.predictive_races = 0
+        self.locality_hits = 0
+        self.mid_splits = 0
         self._last_active_evict = 0.0
 
         # Apply opt-in non-identifying local network priors if provided.
@@ -1071,14 +1081,19 @@ class NeuralPolicy:
         self._maybe_end_epoch(now)
 
     def _check_shared_bottleneck(self, goodput: float) -> bool:
-        """Detect correlated unexplained cross-peer queuing delay (ISP bufferbloat).
+        """Detect shared local-link bufferbloat via RFC 8382 cross-peer delay correlation.
 
         Subtracts each peer's expected healthy pipelining serialization time
         (inflight * BLOCK_SIZE / rate) so full BDP pipelines never false-trigger.
+        Separates synchronized local ISP queuing (throttles globally) from
+        uncorrelated remote seeder congestion (damps/isolates only those peers).
         """
+        self._epoch_seq += 1
+        seq = self._epoch_seq
         checked = bloated = 0
         excesses = []
         candidates = self._active_peers_snapshot or tuple(self.peers)
+        peer_metrics: list[tuple[object, PeerTelemetry, float, bool]] = []
         for peer in candidates:
             st = self.peers.get(peer)
             if st is None or st.min_rtt is None or st.ewma_rtt is None or st.blocks_seen < 4:
@@ -1088,29 +1103,110 @@ class NeuralPolicy:
                 continue
             checked += 1
             expected_rtt = st.min_rtt + (max(0, st.last_inflight - 1) * BLOCK_SIZE) / max(rate, 32768.0)
-            excess = st.ewma_rtt - expected_rtt
-            if excess > 0.080 and st.ewma_rtt / max(expected_rtt, 0.01) > 1.50:
+            excess = max(0.0, st.ewma_rtt - expected_rtt)
+            is_bloated = excess > 0.080 and st.ewma_rtt / max(expected_rtt, 0.01) > 1.50
+            if is_bloated:
                 bloated += 1
                 excesses.append(excess)
-        if checked < 4:
-            return False
-        frac = bloated / checked
-        if frac >= 0.70 and (self.reference is None or goodput <= self.reference * 0.98):
+            st.queue_history.append((seq, excess))
+            peer_metrics.append((peer, st, excess, is_bloated))
+
+        # RFC 8382-inspired O(P*M) cross-peer queuing synchronization index:
+        # for K standardized peer queuing series z_i(t), the exact mean pairwise
+        # Pearson correlation is r_bar = (K * Var(mean_z) - 1) / (K - 1).
+        r_bar: float | None = None
+        peer_corr: dict = {}
+        group_recent_q = 0.0
+        group_mean_q = 0.0
+        min_common = 4
+        window_epochs = tuple(range(max(1, seq - 7), seq + 1))
+        if len(window_epochs) >= min_common and len(peer_metrics) >= 3:
+            aligned_raw: list[tuple[object, PeerTelemetry, list[float]]] = []
+            epoch_maps = []
+            for peer, st, _, _ in peer_metrics:
+                emap = dict(st.queue_history)
+                if seq in emap:
+                    epoch_maps.append((peer, st, emap))
+            common_epochs = [
+                e for e in window_epochs
+                if sum(1 for _, _, emap in epoch_maps if e in emap) >= 3
+            ]
+            if len(common_epochs) >= min_common:
+                m = len(common_epochs)
+                for peer, st, emap in epoch_maps:
+                    if all(e in emap for e in common_epochs):
+                        aligned_raw.append((peer, st, [emap[e] for e in common_epochs]))
+                z_series: list[tuple[object, PeerTelemetry, list[float], float, float]] = []
+                for peer, st, vals in aligned_raw:
+                    mu = sum(vals) / m
+                    var = sum((v - mu) ** 2 for v in vals) / m
+                    std = math.sqrt(var)
+                    if std >= 0.004:  # >= 4 ms variation needed for meaningful correlation
+                        z_series.append((peer, st, [(v - mu) / std for v in vals], mu, vals[-1]))
+                k = len(z_series)
+                if k >= 3:
+                    z_bar = [sum(entry[2][t] for entry in z_series) / k for t in range(m)]
+                    var_z_bar = sum(v * v for v in z_bar) / m
+                    r_bar = _clamp((k * var_z_bar - 1.0) / (k - 1), -1.0, 1.0)
+                    group_mean_q = sum(entry[3] for entry in z_series) / k
+                    group_recent_q = sum(entry[4] for entry in z_series) / k
+                    for peer, _, zs, _, _ in z_series:
+                        z_other = [(k * z_bar[t] - zs[t]) / (k - 1) for t in range(m)]
+                        var_other = sum(v * v for v in z_other) / m
+                        if var_other > 1e-12:
+                            cov = sum(zs[t] * z_other[t] for t in range(m)) / m
+                            peer_corr[peer] = _clamp(cov / math.sqrt(var_other), -1.0, 1.0)
+        self.sbd_correlation = r_bar
+
+        frac = bloated / checked if checked > 0 else 0.0
+        # Path A: Synchronized moderate-or-high queuing across >=3 peers (RFC 8382).
+        correlated_bloat = (
+            r_bar is not None
+            and r_bar >= 0.55
+            and group_recent_q > 0.020
+            and group_recent_q >= 0.90 * group_mean_q
+            and (self.reference is None or goodput <= self.reference * 1.01)
+        )
+        # Path B: Sustained pinned saturation fallback (flat queues or early epochs),
+        # suppressed when multi-epoch correlation proves congestion is independent.
+        uncorrelated_remote = r_bar is not None and r_bar < 0.20
+        saturated_bloat = (
+            checked >= 4
+            and frac >= 0.70
+            and not uncorrelated_remote
+            and (self.reference is None or goodput <= self.reference * 0.98)
+        )
+
+        if correlated_bloat or saturated_bloat:
             self.bufferbloat_events += 1
             excesses.sort()
-            med_excess = excesses[len(excesses) // 2] if excesses else 0.08
+            med_excess = excesses[len(excesses) // 2] if excesses else group_recent_q
             # Severe home-router queueing (>200 ms excess) backs off harder and
             # reaches a 0.35 floor so DNS/browsing stay responsive.
             factor = 0.65 if med_excess > 0.200 else 0.80
             self.congestion_scale = max(0.35, self.congestion_scale * factor)
             # Invalidate window caches and drop upward probes so queues drain promptly.
-            for peer in candidates:
-                st = self.peers.get(peer)
-                if st is not None:
-                    st.cached_window = None
-                    st.probe_window = 0
+            for peer, st, _, _ in peer_metrics:
+                st.isolated_congestion = False
+                st.cached_window = None
+                st.probe_window = 0
+            self.isolated_congestion_peers = 0
             return True
-        if frac < 0.30 and self.congestion_scale < 1.0:
+
+        # Not a shared local bottleneck: isolate individually congested remote peers
+        # so only their pipelines back off while healthy peers stay at full speed.
+        iso_count = 0
+        for peer, st, _, is_bloated in peer_metrics:
+            r_i = peer_corr.get(peer)
+            isolated_now = is_bloated and ((r_i is not None and r_i < 0.25) or frac < 0.50 or uncorrelated_remote)
+            if isolated_now != st.isolated_congestion:
+                st.isolated_congestion = isolated_now
+                st.cached_window = None
+            if st.isolated_congestion:
+                iso_count += 1
+        self.isolated_congestion_peers = iso_count
+
+        if self.congestion_scale < 1.0 and frac < 0.30 and (r_bar is None or r_bar < 0.45):
             self.congestion_scale = min(1.0, self.congestion_scale + 0.05)
         return False
 
@@ -1353,7 +1449,8 @@ class NeuralPolicy:
             # amortize syscalls without hoarding on slow or snubbed peers.
             eff_rtt = max(min_rtt, 0.004) if st.snubbed == 0 else min_rtt
             bdp = rate * eff_rtt / BLOCK_SIZE
-            mult = self.net.predict_window_multiplier(phi) * self.congestion_scale
+            iso_scale = 0.80 if st.isolated_congestion else 1.0
+            mult = self.net.predict_window_multiplier(phi) * self.congestion_scale * iso_scale
             eff_cap = cap if self.congestion_scale >= 0.95 else max(2, int(cap * self.congestion_scale))
             win = max(1 if eff_cap == 1 else 2, min(eff_cap, math.ceil(bdp * mult) + 1))
             # At a full window the measured rate is window/RTT, so the BDP
@@ -1361,9 +1458,9 @@ class NeuralPolicy:
             # spare capacity on its own. When the window is already many blocks
             # and the RTT sits at its floor (no queue), probe upward; a rate-
             # limited peer shows queueing delay and keeps the conservative win.
-            # Never probe upward while the shared local link is bufferbloated.
+            # Never probe upward while the shared local link or peer is congested.
             if (self.congestion_scale >= 0.95 and st.verified_samples > 0
-                    and st.snubbed == 0 and bdp >= 8.0):
+                    and st.snubbed == 0 and not st.isolated_congestion and bdp >= 8.0):
                 floor_rtt = st.min_rtt
                 queued = (st.ewma_rtt is not None
                           and st.ewma_rtt > floor_rtt * 1.5 + 0.01)
@@ -1375,7 +1472,7 @@ class NeuralPolicy:
                 else:
                     st.probe_window = min(eff_cap, max(win, prev * 2))
                 win = max(win, st.probe_window)
-            elif st.snubbed or self.congestion_scale < 0.95:
+            elif st.snubbed or st.isolated_congestion or self.congestion_scale < 0.95:
                 st.probe_window = 0
         st.last_window = win
         st.cached_window = win
@@ -1427,6 +1524,25 @@ class NeuralPolicy:
     def prefer_abundant(self, peer, context) -> bool:
         """Assign abundant pieces to unproven or high-hazard peers; rarest-first to proven peers."""
         return self._prefer_abundant(peer)
+
+    def _prefer_contiguous(self, peer) -> bool:
+        st = self.peers.get(peer)
+        if st is None or st.isolated_congestion:
+            return False
+        if st.verified_samples == 0 and st.blocks_seen < 4:
+            return False
+        return not self._prefer_abundant(peer)
+
+    def prefer_contiguous_fast(self, peer) -> bool:
+        """prefer_contiguous() without a context: true for proven healthy peers."""
+        return self._prefer_contiguous(peer)
+
+    def prefer_contiguous(self, peer, context=None) -> bool:
+        """Keep proven peers on contiguous piece runs within the selected rarity bucket."""
+        return self._prefer_contiguous(peer)
+
+    def record_locality_hit(self):
+        self.locality_hits += 1
 
     def stall_timeout(self, peer, context, idle) -> float | None:
         """Return a tight tail silence deadline when healthy peers can take over a stalled piece.
@@ -1708,7 +1824,7 @@ class NeuralPolicy:
             pred = self.predict_peer_fast(peer, now, context)
             if st is None or pred is None:
                 continue
-            rate = pred[0]
+            rate = pred[0] * (0.75 if st.isolated_congestion else 1.0)
             measured.append(rate)
             act = context.active.get(peer)
             if act is None or st.stream_started <= 0.0 or now - st.stream_started < 4.0:
@@ -1763,6 +1879,69 @@ class NeuralPolicy:
             return True
         return False
 
+    def estimate_piece_eta(self, owner, remaining_bytes: int, now: float | None = None) -> float | None:
+        """Fast remaining-ETA estimate for ranking single-owner pieces to co-download."""
+        if remaining_bytes <= 0:
+            return 0.0
+        now = self.clock() if now is None else now
+        pred = self.predict_peer_fast(owner, now)
+        if pred is None:
+            return None
+        rate, _ = pred
+        st = self.peers.get(owner)
+        if st is not None and st.isolated_congestion:
+            rate *= 0.75
+        return remaining_bytes / max(rate, 1.0)
+
+    def should_split_piece(self, owner, helper, unrequested_bytes: int,
+                           piece_size: int, context) -> bool:
+        """Decide whether `helper` should co-download the back half of `owner`'s large piece mid-download.
+
+        Only triggers on large pieces (>= 512 KiB) with substantial unrequested tail
+        when the owner is a slow/high-hazard straggler so healthy fast peers retain
+        Tier 2 streaming SHA-1 and GIL-free reactor auto-step.
+        """
+        if owner == helper or piece_size < 512 * 1024:
+            return False
+        if unrequested_bytes < max(256 * 1024, piece_size // 2):
+            return False
+        now = context.now if (context is not None and context.now > 0) else self.clock()
+        o_st = self.peers.get(owner)
+        if o_st is None:
+            return False
+        if o_st.verified_samples == 0 and o_st.blocks_seen < 4:
+            if o_st.stream_started <= 0.0 or now - o_st.stream_started < 0.5:
+                return False
+        owner_pred = self.predict_peer(owner, now, context)
+        helper_pred = self.predict_peer(helper, now, context)
+        if owner_pred is None or helper_pred is None:
+            return False
+        o_rate, _, o_phi = owner_pred
+        h_rate, _, h_phi = helper_pred
+        o_hazard = self.net.predict_hazard(o_phi)
+        h_hazard = self.net.predict_hazard(h_phi)
+        o_eff = o_rate * max(0.15, 1.0 - 0.70 * o_hazard) * (0.75 if o_st.isolated_congestion else 1.0)
+        h_eff = h_rate * max(0.15, 1.0 - 0.55 * h_hazard)
+        owner_eta = unrequested_bytes / max(o_eff, 1.0)
+        helper_eta = unrequested_bytes / max(h_eff, 1.0)
+        faster_enough = (
+            owner_eta >= 3.0 * helper_eta
+            or (o_hazard >= 0.40 and owner_eta >= 2.0 * helper_eta)
+        )
+        if not faster_enough:
+            return False
+        rem_torrent_eta = float("inf")
+        if context is not None:
+            goodput = self._instant_goodput(now)
+            if goodput and goodput > 0:
+                rem_torrent_eta = self._remaining_bytes(context) / goodput
+        if owner_eta >= 3.0 or (owner_eta >= 0.50 and owner_eta >= 0.65 * rem_torrent_eta):
+            return True
+        return False
+
+    def record_mid_split(self):
+        self.mid_splits += 1
+
     def diagnostics(self) -> dict:
         measured = [p for p, st in self.peers.items() if st.prior_rate() is not None]
         windows = sorted(self.pipeline_for(p) for p in measured)
@@ -1774,8 +1953,12 @@ class NeuralPolicy:
             explorer_cuts=self.explorer_cuts,
             tail_stalls=self.tail_stalls,
             predictive_races=self.predictive_races,
+            mid_splits=self.mid_splits,
+            locality_hits=self.locality_hits,
             bufferbloat_events=self.bufferbloat_events,
             congestion_scale=round(self.congestion_scale, 3),
+            sbd_correlation=round(self.sbd_correlation, 3) if self.sbd_correlation is not None else None,
+            isolated_congestion_peers=self.isolated_congestion_peers,
             evictions=self.evictions,
             active_evictions=self.active_evictions,
             tail_stops=self.stops,

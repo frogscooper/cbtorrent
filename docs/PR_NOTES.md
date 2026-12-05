@@ -1411,3 +1411,36 @@ once; loopback bypasses all pacers so local benchmarks keep full speed.
 **Try yourself:** Run `python -m unittest tests/test_router_safety.py -v` and
 inspect `test_suite_never_leaks_router_or_wan_discovery` to see how the AST
 guard prevents future tests from hitting your router or public DHT.
+
+## Tier 3A FlowNet scheduling: locality affinity, RFC 8382 SBD & large-piece splitting
+
+**What changed:** Upgraded FlowNet scheduling and congestion control with
+extent-aligned contiguous piece runs for proven peers, RFC 8382 cross-peer
+queuing-delay correlation for shared-bottleneck detection, and mid-download
+back-half splitting of stalled large pieces (`>= 512 KiB`).
+
+**How it works:** Inside the winning rarity bucket, `_pick_piece_from_mask`
+keeps proven healthy peers stepping sequentially (`last_piece + 1` or same
+extent) while steering fresh claims away from other peers' active extents so
+disk writes and the 16 MiB write-through upload cache stay sequential.
+`_check_shared_bottleneck` tracks per-epoch BDP-adjusted excess queuing per peer
+and computes the exact O(P·M) average pairwise Pearson correlation across peers:
+synchronized waves (`r >= 0.55`, excess `> 20 ms`) throttle `congestion_scale`
+globally, while uncorrelated remote congestion (`r < 0.20`) only damps and
+deprioritizes the affected peer (`isolated_congestion`). When a slow or
+high-hazard peer holds a large piece with `>= 50%` unrequested tail,
+`should_split_piece` lets a faster helper co-download from the back without
+duplicating requests.
+
+**Tradeoff:** Rarest-first always takes precedence over locality, and
+mid-download splitting only targets genuine slow large-piece stragglers so
+healthy fast peers retain Tier 2 streaming SHA-1 and GIL-free reactor auto-step.
+
+**Read first:** `_check_shared_bottleneck`, `prefer_contiguous`, and
+`should_split_piece` in `cbtorrent/neural.py`, `_pick_piece_from_mask` and
+`find_stealable_piece` in `cbtorrent/client.py`, and `tests/test_tier3a.py`.
+
+**Try yourself:** Run `python -m unittest tests/test_tier3a.py -v` and inspect
+`test_uncorrelated_remote_congestion_does_not_throttle_globally` versus
+`test_synchronized_moderate_queue_wave_triggers_rfc8382_sbd` to see how
+cross-peer delay correlation separates local ISP bufferbloat from remote stalls.
