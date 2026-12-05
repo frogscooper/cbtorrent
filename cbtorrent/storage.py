@@ -28,15 +28,18 @@ MAX_OPEN_FILES = 64
 
 
 def _preallocate(fh, length: int) -> None:
-    """Reserve contiguous extents on POSIX filesystems that support fallocate."""
+    """Reserve contiguous extents on POSIX (posix_fallocate) and Windows (NTFS FileAllocationInfo)."""
     if length <= 0:
         return
-    if hasattr(os, "posix_fallocate") and (1 << 20) <= length <= (64 << 30):
-        try:
-            os.posix_fallocate(fh.fileno(), 0, length)
+    if (1 << 20) <= length <= (64 << 30):
+        if hasattr(os, "posix_fallocate"):
+            try:
+                os.posix_fallocate(fh.fileno(), 0, length)
+                return
+            except OSError:
+                pass
+        elif native.active() and native.preallocate_file(fh, length):
             return
-        except OSError:
-            pass
     fh.truncate(length)
 
 

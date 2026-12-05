@@ -233,14 +233,41 @@ pub const Reactor = struct {
         if (comptime has_epoll) self.runEpoll() else self.runPoll();
     }
 
+    fn pollTimeoutLocked(self: *Reactor) i32 {
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| {
+            if (!e.*.ready and e.*.conn.hasPendingServe()) return 20;
+        }
+        return -1;
+    }
+
+    fn flushPendingServe(self: *Reactor) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var woke = false;
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| {
+            if (!e.*.ready and e.*.conn.hasPendingServe()) {
+                e.*.ready = true;
+                woke = true;
+            }
+        }
+        if (woke) self.writeWake();
+    }
+
     fn runEpoll(self: *Reactor) void {
         var events: [64]sys.epoll_event = undefined;
         while (true) {
             self.mutex.lock();
             const stop = self.stopping;
+            const timeout_ms = if (stop) -1 else self.pollTimeoutLocked();
             self.mutex.unlock();
             if (stop) return;
-            const n = posix.epoll_wait(@intCast(self.epfd), events[0..], -1);
+            const n = posix.epoll_wait(@intCast(self.epfd), events[0..], timeout_ms);
+            if (n == 0) {
+                self.flushPendingServe();
+                continue;
+            }
             for (events[0..n]) |ev| {
                 const id = ev.data.u64;
                 if (id == 0) {
@@ -266,6 +293,7 @@ pub const Reactor = struct {
                 self.mutex.unlock();
                 return;
             }
+            const timeout_ms = self.pollTimeoutLocked();
             fds.append(alloc, .{ .fd = self.ctrl[0], .events = posix.POLL.IN, .revents = 0 }) catch {
                 self.mutex.unlock();
                 std.Thread.sleep(10 * std.time.ns_per_ms);
@@ -278,7 +306,11 @@ pub const Reactor = struct {
                 ids.append(alloc, e.*.id) catch break;
             }
             self.mutex.unlock();
-            _ = posix.poll(fds.items, -1) catch continue;
+            const n = posix.poll(fds.items, timeout_ms) catch continue;
+            if (n == 0) {
+                self.flushPendingServe();
+                continue;
+            }
             for (ids.items, 0..) |id, i| {
                 if (i >= fds.items.len) break;
                 if (fds.items[i].revents == 0) continue;
@@ -306,6 +338,7 @@ pub const Reactor = struct {
                 self.mutex.unlock();
                 return;
             }
+            const timeout_ms = self.pollTimeoutLocked();
             fds.append(alloc, .{ .fd = self.ctrl[0], .events = ws2.POLL.IN, .revents = 0 }) catch {
                 self.mutex.unlock();
                 std.Thread.sleep(10 * std.time.ns_per_ms);
@@ -318,10 +351,14 @@ pub const Reactor = struct {
                 ids.append(alloc, e.*.id) catch break;
             }
             self.mutex.unlock();
-            const n = ws2.WSAPoll(fds.items.ptr, @intCast(fds.items.len), -1);
+            const n = ws2.WSAPoll(fds.items.ptr, @intCast(fds.items.len), timeout_ms);
             if (n == ws2.SOCKET_ERROR) {
                 if (ws2.WSAGetLastError() == .WSAEINTR) continue;
                 std.Thread.sleep(10 * std.time.ns_per_ms);
+                continue;
+            }
+            if (n == 0) {
+                self.flushPendingServe();
                 continue;
             }
             for (ids.items, 0..) |id, i| {
@@ -354,6 +391,9 @@ pub const Reactor = struct {
         if (r >= 0 and (r & 1) == 0 and e.conn.autoEnabled()) {
             auto_handled = true;
             force_wake = e.conn.reactorAutoStep();
+        } else if (r >= 0 and (r & 1) == 0 and e.conn.serveAutoEnabled()) {
+            auto_handled = true;
+            force_wake = e.conn.reactorAutoServe();
         }
         self.mutex.lock();
         e.in_flight = false;

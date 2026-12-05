@@ -311,6 +311,7 @@ class SeedServer:
                         interested = True
                         peer.am_choking = False  # this server never chokes an interested peer
                         await peer.send(message(1))
+                        peer._sync_serve_auto()
                     elif kind == 3:
                         interested = False
                         if peer.fast_ext:
