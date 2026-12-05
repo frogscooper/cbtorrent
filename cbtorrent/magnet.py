@@ -241,7 +241,7 @@ class MetadataAssembler:
         sends = []
         # Adaptive per-peer pipeline: keep 2 on small metadata so blocks split
         # across peers, and scale up to METADATA_SLOTS on larger multi-file info dicts.
-        slot_limit = max(2, min(METADATA_SLOTS, self.count // 2)) if self.count >= 6 else 2
+        slot_limit = max(2, min(METADATA_SLOTS, self.count // 4)) if self.count >= 12 else 2
         for conn in sorted((c for c in self.conns.values() if self.eligible(c)),
                            key=MetadataConnection.rank):
             if conn.oldest_pending(now) >= self.request_timeout:

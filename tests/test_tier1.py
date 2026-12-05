@@ -107,25 +107,26 @@ class HappyEyeballsTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(perf_counter() - started, 0.25)
 
     async def test_download_auto_transport_connects_over_utp_when_tcp_absent(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            src = root / "src.bin"
-            data = random.Random(11).randbytes(6 * 16384)
-            src.write_bytes(data)
-            torrent = create(src, root / "t.torrent", piece_length=16384)
-            source = FileSource(torrent, src)
-            self.addCleanup(source.close)
-            seeder = SeedServer(torrent, source, enable_tcp=False, enable_utp=True)
-            port = await seeder.start(host="127.0.0.1")
-            self.addAsyncCleanup(seeder.close)
-            out = root / "out.bin"
-            report = await download(
-                torrent, [("127.0.0.1", port)], out,
-                transport="auto", use_trackers=False, use_dht=False, timeout=5.0,
-            )
-            self.assertTrue(report["complete"])
-            self.assertEqual(out.read_bytes(), data)
-            self.assertGreaterEqual(report["transport_stats"].get("utp", {}).get("connections", 0), 1)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        src = root / "src.bin"
+        data = random.Random(11).randbytes(6 * 16384)
+        src.write_bytes(data)
+        torrent = create(src, root / "t.torrent", piece_length=16384)
+        source = FileSource(torrent, src)
+        self.addCleanup(source.close)
+        seeder = SeedServer(torrent, source, enable_tcp=False, enable_utp=True)
+        port = await seeder.start(host="127.0.0.1")
+        self.addAsyncCleanup(seeder.close)
+        out = root / "out.bin"
+        report = await download(
+            torrent, [("127.0.0.1", port)], out,
+            transport="auto", use_trackers=False, use_dht=False, timeout=5.0,
+        )
+        self.assertTrue(report["complete"])
+        self.assertEqual(out.read_bytes(), data)
+        self.assertGreaterEqual(report["transport_stats"].get("utp", {}).get("connections", 0), 1)
 
 
 class ReciprocityTitForTatTests(unittest.TestCase):
@@ -201,39 +202,40 @@ class ReciprocityTitForTatTests(unittest.TestCase):
 
 class MagnetWarmHandoffTests(unittest.IsolatedAsyncioTestCase):
     async def test_download_magnet_reuses_warm_peer_without_reconnecting(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            src = root / "payload.bin"
-            data = random.Random(99).randbytes(8 * 16384)
-            src.write_bytes(data)
-            torrent = create(src, root / "t.torrent", piece_length=16384)
-            source = FileSource(torrent, src)
-            self.addCleanup(source.close)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        src = root / "payload.bin"
+        data = random.Random(99).randbytes(8 * 16384)
+        src.write_bytes(data)
+        torrent = create(src, root / "t.torrent", piece_length=16384)
+        source = FileSource(torrent, src)
+        self.addCleanup(source.close)
 
-            accepted_count = 0
-            seeder = SeedServer(torrent, source)
-            orig_accept = seeder._accept
+        accepted_count = 0
+        seeder = SeedServer(torrent, source)
+        orig_accept = seeder._accept
 
-            def counting_accept(reader, writer):
-                nonlocal accepted_count
-                accepted_count += 1
-                orig_accept(reader, writer)
+        def counting_accept(reader, writer):
+            nonlocal accepted_count
+            accepted_count += 1
+            orig_accept(reader, writer)
 
-            seeder._accept = counting_accept
-            port = await seeder.start(host="127.0.0.1")
-            self.addAsyncCleanup(seeder.close)
+        seeder._accept = counting_accept
+        port = await seeder.start(host="127.0.0.1")
+        self.addAsyncCleanup(seeder.close)
 
-            magnet = Magnet.parse(f"magnet:?xt=urn:btih:{torrent.info_hash.hex()}&dn=warm")
-            out = root / "out.bin"
-            report = await download_magnet(
-                magnet, [("127.0.0.1", port)], out,
-                use_trackers=False, use_dht=False, timeout=5.0,
-            )
-            self.assertTrue(report["complete"])
-            self.assertEqual(out.read_bytes(), data)
-            self.assertGreaterEqual(report["metadata"]["warm_peers_handed_off"], 1)
-            # Single TCP connection reused from BEP 9 metadata right into payload transfer!
-            self.assertEqual(accepted_count, 1)
+        magnet = Magnet.parse(f"magnet:?xt=urn:btih:{torrent.info_hash.hex()}&dn=warm")
+        out = root / "out.bin"
+        report = await download_magnet(
+            magnet, [("127.0.0.1", port)], out,
+            use_trackers=False, use_dht=False, timeout=5.0,
+        )
+        self.assertTrue(report["complete"])
+        self.assertEqual(out.read_bytes(), data)
+        self.assertGreaterEqual(report["metadata"]["warm_peers_handed_off"], 1)
+        # Single TCP connection reused from BEP 9 metadata right into payload transfer!
+        self.assertEqual(accepted_count, 1)
 
 
 class PredictiveEndgameTests(unittest.IsolatedAsyncioTestCase):
@@ -255,36 +257,37 @@ class PredictiveEndgameTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(policy.should_race_endgame(fast, slow, 256 * 1024, ctx))
 
     async def test_predictive_endgame_races_slow_straggler_before_silence_delay(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            src = root / "src.bin"
-            data = random.Random(42).randbytes(6 * 65536)
-            src.write_bytes(data)
-            torrent = create(src, root / "t.torrent", piece_length=65536)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        src = root / "src.bin"
+        data = random.Random(42).randbytes(6 * 65536)
+        src.write_bytes(data)
+        torrent = create(src, root / "t.torrent", piece_length=65536)
 
-            src_fast = FileSource(torrent, src)
-            src_slow = FileSource(torrent, src)
-            self.addCleanup(src_fast.close)
-            self.addCleanup(src_slow.close)
-            s_fast = SeedServer(torrent, src_fast, rate=2 * 1024 * 1024)
-            s_slow = SeedServer(torrent, src_slow, rate=48 * 1024)
-            p_fast = await s_fast.start(host="127.0.0.1")
-            p_slow = await s_slow.start(host="127.0.0.1")
-            self.addAsyncCleanup(s_fast.close)
-            self.addAsyncCleanup(s_slow.close)
+        src_fast = FileSource(torrent, src)
+        src_slow = FileSource(torrent, src)
+        self.addCleanup(src_fast.close)
+        self.addCleanup(src_slow.close)
+        s_fast = SeedServer(torrent, src_fast, rate=2 * 1024 * 1024)
+        s_slow = SeedServer(torrent, src_slow, rate=48 * 1024)
+        p_fast = await s_fast.start(host="127.0.0.1")
+        p_slow = await s_slow.start(host="127.0.0.1")
+        self.addAsyncCleanup(s_fast.close)
+        self.addAsyncCleanup(s_slow.close)
 
-            out = root / "out.bin"
-            started = perf_counter()
-            report = await download(
-                torrent, [("127.0.0.1", p_slow), ("127.0.0.1", p_fast)], out,
-                concurrency=2, use_trackers=False, use_dht=False,
-                endgame=True, endgame_delay=5.0, timeout=10.0,
-            )
-            elapsed = perf_counter() - started
-            self.assertTrue(report["complete"])
-            self.assertEqual(out.read_bytes(), data)
-            # Completes far faster than the 5.0s silence delay + 1.3s slow piece.
-            self.assertLess(elapsed, 2.5)
+        out = root / "out.bin"
+        started = perf_counter()
+        report = await download(
+            torrent, [("127.0.0.1", p_slow), ("127.0.0.1", p_fast)], out,
+            concurrency=2, use_trackers=False, use_dht=False,
+            endgame=True, endgame_delay=5.0, timeout=10.0,
+        )
+        elapsed = perf_counter() - started
+        self.assertTrue(report["complete"])
+        self.assertEqual(out.read_bytes(), data)
+        # Completes far faster than the 5.0s silence delay + 1.3s slow piece.
+        self.assertLess(elapsed, 2.5)
 
 
 class HolepunchTests(unittest.TestCase):
