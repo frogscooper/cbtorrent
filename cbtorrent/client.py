@@ -28,7 +28,10 @@ from .titfortat import ChokeController
 from .tracker import announce
 from .utp import UtpEndpoint
 from .webseed import WebSeedClient, WebSeedError
-from .wire import Peer, PieceBuffer, iter_mask_indices, message, open_fast_connection, recycle_piece_buffer
+from .wire import (
+    BLOCK_SIZE, Peer, PieceBuffer, iter_mask_indices, message,
+    open_fast_connection, recycle_piece_buffer,
+)
 
 
 MAX_PARKED_PIECES = 64
@@ -218,6 +221,31 @@ async def _connect_happy_eyeballs(address, utp_endpoint, timeout: float, *,
     finally:
         if budget_held and utp_race_budget is not None:
             utp_race_budget.release()
+
+
+def _pick_piece_from_mask(hit: int, *, last_piece: int | None = None,
+                          contiguous: bool = False, busy_extents_mask: int = 0,
+                          extent_pieces: int = 8, extent_unit: int = 0xFF) -> tuple[int, bool]:
+    """Select one piece index inside a rarity bucket with locality affinity.
+
+    Returns (piece_index, is_locality_hit). Preserves rarest-first strictly
+    because `hit` is already restricted to the winning rarity bucket.
+    """
+    if contiguous and last_piece is not None:
+        nxt = last_piece + 1
+        if hit & (1 << nxt):
+            return nxt, True
+        ext_base = (last_piece // extent_pieces) * extent_pieces
+        same_ext = hit & (extent_unit << ext_base)
+        if same_ext:
+            above = same_ext & ~((1 << nxt) - 1)
+            pick = above or same_ext
+            return (pick & -pick).bit_length() - 1, True
+    if busy_extents_mask:
+        fresh = hit & ~busy_extents_mask
+        if fresh:
+            return (fresh & -fresh).bit_length() - 1, False
+    return (hit & -hit).bit_length() - 1, False
 
 
 def rarity_buckets(masks, full_mask):
@@ -1136,9 +1164,25 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 metrics.policy_update_seconds += perf_counter() - update_started
 
     rarity_cache = [0.0, None, None, -1]  # [timestamp, buckets_asc, buckets_desc, session_count]
+    extent_pieces = max(4, min(16, (4 * 1024 * 1024) // max(torrent.piece_length, BLOCK_SIZE)))
+    extent_unit = (1 << extent_pieces) - 1
+    peer_last_piece: dict[object, int] = {}
 
-    def pick_piece(useful_mask: int, *, abundant=False):
-        """O(1) bitmask pick via precomputed rarity-bucket masks (rebuilt every 0.5 s)."""
+    def _busy_extents_mask() -> int:
+        if not pieces or num_pieces <= extent_pieces:
+            return 0
+        mask = 0
+        seen: set[int] = set()
+        for idx in pieces:
+            ext = idx // extent_pieces
+            if ext not in seen:
+                seen.add(ext)
+                mask |= extent_unit << (ext * extent_pieces)
+        return mask
+
+    def pick_piece(useful_mask: int, *, abundant=False, last_piece: int | None = None,
+                   contiguous: bool = False):
+        """O(1) bitmask pick via precomputed rarity-bucket masks with locality affinity."""
         now = perf_counter()
         n_sess = len(sessions)
         if rarity_cache[3] != n_sess or now - rarity_cache[0] >= 0.5:
@@ -1149,30 +1193,91 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 asc = rarity_buckets(partial, full_mask)
                 rarity_cache[:] = [now, asc, asc[::-1], n_sess]
         buckets = rarity_cache[2] if abundant else rarity_cache[1]
-        if buckets is None:
-            return (useful_mask & -useful_mask).bit_length() - 1
-        for bucket_mask in buckets:
-            hit = useful_mask & bucket_mask
-            if hit:
-                return (hit & -hit).bit_length() - 1
-        return (useful_mask & -useful_mask).bit_length() - 1
+        hit = 0
+        if buckets is not None:
+            for bucket_mask in buckets:
+                hit = useful_mask & bucket_mask
+                if hit:
+                    break
+        if not hit:
+            hit = useful_mask
+        busy_ext = _busy_extents_mask() if (contiguous or abundant) else 0
+        index, is_local = _pick_piece_from_mask(
+            hit, last_piece=last_piece, contiguous=contiguous,
+            busy_extents_mask=busy_ext, extent_pieces=extent_pieces,
+            extent_unit=extent_unit)
+        if is_local and hasattr(policy, "record_locality_hit"):
+            policy.record_locality_hit()
+        return index
 
-    def find_stealable_piece(peer):
-        """Find a single-owner in-progress piece with >= 4 unrequested blocks this peer can help finish."""
+    def find_stealable_piece(peer, *, address=None, mid_download: bool = False, context=None):
+        """Find a single-owner in-progress piece this peer can co-download from the back.
+
+        At tail (`mid_download=False`), ranks pieces with >= 4 unrequested blocks
+        by longest predicted remaining ETA so helpers attack the bottleneck first.
+        During mid-download (`mid_download=True`), only splits large (>= 512 KiB)
+        pieces owned by slow/stalling stragglers when FlowNet predicts a large win.
+        """
         req_mask = peer.requestable_mask()
-        if not req_mask:
+        if not req_mask or not pieces:
             return None
+        if mid_download:
+            if torrent.piece_length < 512 * 1024 or not hasattr(policy, "should_split_piece"):
+                return None
+            now = perf_counter()
+            best_idx = None
+            best_work = None
+            best_score = -1.0
+            ctx = context
+            for idx, work in pieces.items():
+                if (idx in isolated or idx in endgame_pending or work.invalid
+                        or len(work.owners) != 1 or not (req_mask & (1 << idx))
+                        or not (remaining_mask & (1 << idx))):
+                    continue
+                owner = next(iter(work.owners))
+                if owner == address:
+                    continue
+                piece_size = torrent.piece_size(idx)
+                if piece_size < 512 * 1024:
+                    continue
+                total_blocks = (piece_size + BLOCK_SIZE - 1) // BLOCK_SIZE
+                unreq = work.unrequested_count
+                unreq_bytes = min(work.missing_bytes, unreq * BLOCK_SIZE)
+                if unreq < max(16, total_blocks // 2) or unreq_bytes < max(256 * 1024, piece_size // 2):
+                    continue
+                if ctx is None:
+                    ctx = make_context()
+                if not policy.should_split_piece(owner, address, unreq_bytes, piece_size, ctx):
+                    continue
+                eta = (policy.estimate_piece_eta(owner, work.missing_bytes, now)
+                       if hasattr(policy, "estimate_piece_eta") else None)
+                score = eta if eta is not None else float(unreq_bytes)
+                if score > best_score:
+                    best_score = score
+                    best_idx = idx
+                    best_work = work
+            return (best_idx, best_work) if best_work is not None else None
+
+        now = perf_counter()
+        has_eta = hasattr(policy, "estimate_piece_eta")
         best_idx = None
         best_work = None
-        best_unreq = 3
+        best_key = (-1.0, 3)
         for idx, work in pieces.items():
             if (idx in isolated or idx in endgame_pending or work.invalid
                     or len(work.owners) != 1 or not (req_mask & (1 << idx))
                     or not (remaining_mask & (1 << idx))):
                 continue
+            owner = next(iter(work.owners))
+            if owner == address:
+                continue
             unreq = work.unrequested_count
-            if unreq > best_unreq:
-                best_unreq = unreq
+            if unreq <= 3:
+                continue
+            eta = policy.estimate_piece_eta(owner, work.missing_bytes, now) if has_eta else None
+            key = (eta if eta is not None else 0.0, unreq)
+            if key > best_key:
+                best_key = key
                 best_idx = idx
                 best_work = work
         return (best_idx, best_work) if best_work is not None else None
@@ -1248,12 +1353,12 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 while True:
                     want_mask = remaining_mask & ~claimed_mask
                     if not want_mask:
-                        if find_stealable_piece(peer) is not None:
+                        if find_stealable_piece(peer, address=address) is not None:
                             break
                         return
                     if peer.requestable_mask() & want_mask:
                         break
-                    if find_stealable_piece(peer) is not None:
+                    if find_stealable_piece(peer, address=address) is not None:
                         break
                     await peer.receive()
                 state = ActiveTransfer(-1, 0, 0, perf_counter())
@@ -1383,6 +1488,23 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                                 return None
                     useful_mask = peer.requestable_mask() & want_mask
                     if useful_mask:
+                        if torrent.piece_length >= 512 * 1024 and pieces and hasattr(policy, "should_split_piece"):
+                            mid_steal = find_stealable_piece(
+                                peer, address=address, mid_download=True, context=ctx)
+                            if mid_steal is not None:
+                                index, work = mid_steal
+                                if index not in owned:
+                                    work.owners.add(address)
+                                    work.raced = True
+                                    owned[index] = work
+                                    claims[0] += 1
+                                    if hasattr(policy, "record_mid_split"):
+                                        policy.record_mid_split()
+                                    if state.index < 0 or state.index not in owned:
+                                        state.index, state.size, state.received = (
+                                            index, torrent.piece_size(index), work.received_bytes)
+                                    schedule_changed.set()
+                                    return index, work, True
                         if not hasattr(policy, "prefer_abundant"):
                             abundant = False
                         elif (_uses_base_method(policy, "prefer_abundant", FlowNetPolicy)
@@ -1392,7 +1514,20 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                             if ctx is None:
                                 ctx = make_context()
                             abundant = bool(policy.prefer_abundant(address, ctx))
-                        index = pick_piece(useful_mask, abundant=abundant)
+                        if not hasattr(policy, "prefer_contiguous"):
+                            contiguous = False
+                        elif (_uses_base_method(policy, "prefer_contiguous", FlowNetPolicy)
+                              and _uses_base_method(policy, "prefer_contiguous_fast", FlowNetPolicy)):
+                            contiguous = bool(policy.prefer_contiguous_fast(address))
+                        else:
+                            if ctx is None:
+                                ctx = make_context()
+                            contiguous = bool(policy.prefer_contiguous(address, ctx))
+                        index = pick_piece(
+                            useful_mask, abundant=abundant,
+                            last_piece=peer_last_piece.get(address),
+                            contiguous=contiguous)
+                        peer_last_piece[address] = index
                         mark_claimed(index)
                         work = pieces[index] = new_or_parked(index)
                         work.owners.add(address)
@@ -1404,7 +1539,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         return index, work
                     # No unclaimed piece available for this peer: co-download unrequested
                     # blocks from the back of an in-progress piece (zero duplicate payload).
-                    steal = find_stealable_piece(peer)
+                    steal = find_stealable_piece(peer, address=address)
                     if steal is None:
                         return None
                     index, work = steal
@@ -1850,7 +1985,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                 while len(tasks) < slots[0]:
                     stealers = [p for p in candidates_for(busy)
                                 if p in sessions and sessions[p].handshaken
-                                and find_stealable_piece(sessions[p]) is not None]
+                                and find_stealable_piece(sessions[p], address=p) is not None]
                     if not stealers:
                         break
                     started = perf_counter()
