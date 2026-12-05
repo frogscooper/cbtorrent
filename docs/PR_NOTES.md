@@ -1352,7 +1352,7 @@ so `encryption=require` and `transport=utp` never bypass MSE or uTP.
 `test_download_magnet_reuses_warm_peer_without_reconnecting` to see one TCP
 connection carry both BEP 9 metadata and payload pieces without reconnecting.
 
-## Tier 2 native data-plane upgrades (ABI 15)
+## [#61 - Tier 2 native data-plane upgrades (ABI 15)](https://github.com/frogscooper/cbtorrent/pull/61)
 
 **What changed:** Cut per-block Python wakeups and cold-RAM SHA-1 passes in the
 native Zig data plane: streaming incremental SHA-1 inside `PieceState`, a
