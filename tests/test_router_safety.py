@@ -6,14 +6,20 @@
    probe_window suppression during shared-link congestion.
 4. DHT outbound UDP query pacing and bounded per-family inflight queries.
 """
+import ast
 import asyncio
+import random
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from cbtorrent.client import DialPacer, _connect_happy_eyeballs
+from cbtorrent.client import DialPacer, _connect_happy_eyeballs, download
 from cbtorrent.dht import DhtDiscovery, DhtNode
+from cbtorrent.metainfo import create
 from cbtorrent.metrics import Metrics
 from cbtorrent.neural import BLOCK_SIZE, FlowNetPolicy
+from cbtorrent.seeder import FileSource, SeedServer
 
 
 class DialPacerTests(unittest.TestCase):
@@ -154,6 +160,80 @@ class DhtRouterSafetyTests(unittest.IsolatedAsyncioTestCase):
 
         disc = DhtDiscovery(_DummyTorrent(), 6881, Metrics(), families=(4,))
         self.assertEqual(disc.nodes[4]._slots._value, 4)
+
+
+class LocalIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_local_only_guard_skips_port_mapper_and_lsd(self):
+        """Loopback-only downloads never touch the home router (UPnP/PCP/NAT-PMP) or LAN LSD."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src.bin"
+            payload = random.Random(7).randbytes(4 * 16384)
+            src.write_bytes(payload)
+            torrent = create(src, root / "t.torrent", piece_length=16384)
+            source = FileSource(torrent, src)
+            seeder = SeedServer(torrent, source)
+            port = await seeder.start("127.0.0.1", 0)
+            try:
+                with (
+                    patch("cbtorrent.client.PortMapper") as mock_mapper,
+                    patch("cbtorrent.client.LsdDiscovery") as mock_lsd,
+                ):
+                    report = await download(
+                        torrent, [("127.0.0.1", port)], root / "out.bin",
+                        use_trackers=False, use_dht=False,
+                        port_mapping=True, use_lsd=True, listen_host="0.0.0.0",
+                        timeout=5.0, piece_timeout=10.0,
+                    )
+                self.assertTrue(report["complete"])
+                self.assertEqual((root / "out.bin").read_bytes(), payload)
+                mock_mapper.assert_not_called()
+                mock_lsd.assert_not_called()
+            finally:
+                await seeder.close()
+                source.close()
+
+    def test_suite_never_leaks_router_or_wan_discovery(self):
+        """Static guard: test_*/benchmark downloads must disable DHT, PortMapper, and LAN LSD."""
+        tests_dir = Path(__file__).resolve().parent
+        leaks = []
+        for path in sorted(tests_dir.glob("test_*.py")):
+            src = path.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(path))
+            for fn_node in ast.walk(tree):
+                if not isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                if fn_node.name == "test_local_only_guard_skips_port_mapper_and_lsd":
+                    continue
+                fn_src = ast.get_source_segment(src, fn_node) or ""
+                for node in ast.walk(fn_node):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    func = node.func
+                    name = func.id if isinstance(func, ast.Name) else (
+                        func.attr if isinstance(func, ast.Attribute) else None)
+                    if name not in ("download", "download_magnet"):
+                        continue
+                    kws = {kw.arg: ast.unparse(kw.value) for kw in node.keywords if kw.arg}
+                    has_kwargs = any(kw.arg is None for kw in node.keywords)
+                    # Helpers that pass **options must set the safety flags inside `options = dict(...)`.
+                    if has_kwargs and not kws:
+                        for req in ("use_dht=False", "use_lsd=False", "port_mapping=False"):
+                            if req not in fn_src:
+                                leaks.append(f"{path.name}:{node.lineno} missing {req} in options")
+                        continue
+                    if kws.get("use_dht") != "False":
+                        leaks.append(f"{path.name}:{node.lineno} {name}() missing use_dht=False")
+                    if kws.get("port_mapping") != "False":
+                        leaks.append(f"{path.name}:{node.lineno} {name}() missing port_mapping=False")
+                    lsd_ok = (
+                        kws.get("use_lsd") == "False"
+                        or "lsd_options" in kws
+                        or "FakeLsd" in fn_src
+                    )
+                    if not lsd_ok:
+                        leaks.append(f"{path.name}:{node.lineno} {name}() missing use_lsd=False")
+        self.assertEqual(leaks, [], "Test suite leaks router/WAN traffic:\n" + "\n".join(leaks))
 
 
 if __name__ == "__main__":

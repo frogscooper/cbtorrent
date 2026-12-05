@@ -1683,7 +1683,13 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
             wildcard = listen_host in ("", "::", None)
             await utp_endpoint.start(
                 ("::" if ipv6 else "0.0.0.0") if wildcard else listen_host, 0)
-        if port_mapping and not loopback_host(listen_host):
+        local_only = (
+            bool(peers)
+            and all(_is_loopback_addr(address) for address in peers)
+            and not tracker_urls
+            and not use_dht
+        )
+        if port_mapping and not loopback_host(listen_host) and not local_only:
             def mapped(mapping):
                 nonlocal port
                 port = mapping.external_port
@@ -1705,7 +1711,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                                      bind_host=listen_host, cache=dht_cache,
                                      families=None if ipv6 else (4,))
             discovery.start()
-        if remaining and use_lsd and not torrent.private:
+        if remaining and use_lsd and not torrent.private and not (local_only and not lsd_options):
             def lsd_peers(addresses):
                 for address in addresses:
                     if address not in known and len(peers) < 500 and family_allowed(address):

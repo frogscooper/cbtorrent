@@ -127,7 +127,8 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
         rep = await download(
             torrent,
             [("127.0.0.1", seed_a_port), ("127.0.0.1", srv.sockets[0].getsockname()[1])],
-            out, timeout=5.0, piece_timeout=10.0,
+            out, use_trackers=False, use_dht=False, use_lsd=False, port_mapping=False,
+            listen_host="127.0.0.1", timeout=5.0, piece_timeout=10.0,
         )
         self.assertTrue(rep["complete"])
         self.assertGreaterEqual(rep["uploaded_bytes"], 32768)
@@ -161,7 +162,11 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
         port = await seeder.start("127.0.0.1", 0)
         self.addAsyncCleanup(seeder.close)
 
-        rep = await download(torrent, [("127.0.0.1", port)], out, resume=True, timeout=5.0, piece_timeout=10.0)
+        rep = await download(
+            torrent, [("127.0.0.1", port)], out, resume=True,
+            use_trackers=False, use_dht=False, use_lsd=False, port_mapping=False,
+            listen_host="127.0.0.1", timeout=5.0, piece_timeout=10.0,
+        )
         self.assertTrue(rep["complete"])
         self.assertEqual(rep["resumed_bytes"], 32768)
         self.assertFalse(part_dir.exists())
@@ -248,7 +253,8 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
                 ("127.0.0.1", srv_rej.sockets[0].getsockname()[1]),
                 ("127.0.0.1", p_seed1),
             ],
-            out, timeout=5.0, piece_timeout=10.0,
+            out, use_trackers=False, use_dht=False, use_lsd=False, port_mapping=False,
+            listen_host="127.0.0.1", timeout=5.0, piece_timeout=10.0,
         )
         self.assertTrue(rep["complete"])
         self.assertEqual(out.read_bytes(), payload)
@@ -266,6 +272,7 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
         rep = await download_magnet(
             magnet, [("127.0.0.1", port)], out,
             metadata_timeout=5.0, timeout=5.0, piece_timeout=10.0, use_trackers=False,
+            use_dht=False, use_lsd=False, port_mapping=False, listen_host="127.0.0.1",
         )
         self.assertTrue(rep["complete"])
         self.assertEqual(out.read_bytes(), payload)
@@ -302,7 +309,8 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
         out = self.root / "neural.bin"
         rep = await download(
             torrent, [("127.0.0.1", port)], out,
-            policy=policy, timeout=5.0, piece_timeout=10.0,
+            policy=policy, use_trackers=False, use_dht=False, use_lsd=False,
+            port_mapping=False, listen_host="127.0.0.1", timeout=5.0, piece_timeout=10.0,
         )
         self.assertTrue(rep["complete"])
         self.assertEqual(out.read_bytes(), payload)
@@ -362,7 +370,8 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
         out_auto = self.root / "mse_auto.bin"
         rep = await download(
             torrent, [("127.0.0.1", enc_port)], out_auto,
-            timeout=5.0, piece_timeout=10.0, encryption="auto",
+            use_trackers=False, use_dht=False, use_lsd=False, port_mapping=False,
+            listen_host="127.0.0.1", timeout=5.0, piece_timeout=10.0, encryption="auto",
         )
         self.assertTrue(rep["complete"])
         self.assertEqual(out_auto.read_bytes(), payload)
@@ -374,7 +383,9 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(DownloadError):
             await download(
                 torrent, [("127.0.0.1", plain_port)], self.root / "mse_fail.bin",
-                timeout=1.0, piece_timeout=3.0, peer_retries=0, encryption="require",
+                use_trackers=False, use_dht=False, use_lsd=False, port_mapping=False,
+                listen_host="127.0.0.1", timeout=1.0, piece_timeout=3.0,
+                peer_retries=0, encryption="require",
             )
 
     async def test_utp_transport_ledbat_and_mse_over_utp(self):
@@ -399,7 +410,9 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
         out = self.root / "utp_mse.bin"
         rep = await download(
             torrent, [("127.0.0.1", port)], out,
-            timeout=5.0, piece_timeout=10.0, encryption="auto", transport="auto",
+            use_trackers=False, use_dht=False, use_lsd=False, port_mapping=False,
+            listen_host="127.0.0.1", timeout=5.0, piece_timeout=10.0,
+            encryption="auto", transport="auto",
         )
         self.assertTrue(rep["complete"])
         self.assertEqual(out.read_bytes(), payload)
@@ -443,12 +456,16 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
         # 1) SSRF guard blocks loopback webseeds by default (allow_local_webseeds=False).
         with self.assertRaises(DownloadError):
             await download(torrent, [], self.root / "ssrf.bin",
-                           use_trackers=False, use_webseeds=True, allow_local_webseeds=False, timeout=2.0)
+                           use_trackers=False, use_dht=False, use_lsd=False, port_mapping=False,
+                           listen_host="127.0.0.1", use_webseeds=True, allow_local_webseeds=False,
+                           timeout=2.0)
 
         # 2) Valid loopback HTTP/1.1 Range download with 0 BitTorrent peers succeeds!
         out = self.root / "ws_out.bin"
         rep = await download(torrent, [], out,
-                             use_trackers=False, use_webseeds=True, allow_local_webseeds=True, timeout=5.0)
+                             use_trackers=False, use_dht=False, use_lsd=False, port_mapping=False,
+                             listen_host="127.0.0.1", use_webseeds=True, allow_local_webseeds=True,
+                             timeout=5.0)
         self.assertTrue(rep["complete"])
         self.assertEqual(out.read_bytes(), payload)
 
@@ -457,7 +474,9 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
         bad_out = self.root / "ws_bad.bin"
         with self.assertRaises(DownloadError) as ctx:
             await download(torrent, [], bad_out,
-                           use_trackers=False, use_webseeds=True, allow_local_webseeds=True, timeout=3.0)
+                           use_trackers=False, use_dht=False, use_lsd=False, port_mapping=False,
+                           listen_host="127.0.0.1", use_webseeds=True, allow_local_webseeds=True,
+                           timeout=3.0)
         self.assertGreaterEqual(ctx.exception.report["hash_failures"], 1)
         self.assertFalse(bad_out.exists())
 
@@ -484,6 +503,7 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
         seed = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "cbtorrent", "seed", str(torrent_path), "--file", str(src),
             "--listen-host", "127.0.0.1", "--port", "0", "--no-trackers", "--no-dht",
+            "--no-lsd", "--no-port-mapping",
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         try:
@@ -491,8 +511,8 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
             port = int(line.strip().rsplit(b":", 1)[1])
             report = json.loads(await run_cli(
                 "download", torrent_path, "--peer", f"127.0.0.1:{port}",
-                "--no-trackers", "--no-dht", "--output", out_path,
-                "--listen-host", "127.0.0.1",
+                "--no-trackers", "--no-dht", "--no-lsd", "--no-port-mapping",
+                "--output", out_path, "--listen-host", "127.0.0.1",
             ))
             self.assertTrue(report["complete"])
             self.assertIn("congestion_scale", report["policy_diagnostics"])
@@ -518,7 +538,9 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
                     try:
                         out = self.root / f"transport-{name}.bin"
                         report = await download(torrent, [("127.0.0.1", port)], out, use_trackers=False,
-                                                use_dht=False, use_pex=False, **download_kwargs)
+                                                use_dht=False, use_pex=False, use_lsd=False,
+                                                port_mapping=False, listen_host="127.0.0.1",
+                                                **download_kwargs)
                     finally:
                         await server.close()
                     self.assertTrue(report["complete"])
@@ -578,7 +600,8 @@ class CoreSmokeTests(unittest.IsolatedAsyncioTestCase):
             out = self.root / "steal_out.bin"
             report = await download(
                 torrent, [("127.0.0.1", p_slow), ("127.0.0.1", p_fast)], out,
-                use_trackers=False, use_dht=False, endgame=False, concurrency=2, max_connections=4,
+                use_trackers=False, use_dht=False, use_lsd=False, port_mapping=False,
+                listen_host="127.0.0.1", endgame=False, concurrency=2, max_connections=4,
             )
             self.assertTrue(report["complete"])
             self.assertEqual(out.read_bytes(), payload)

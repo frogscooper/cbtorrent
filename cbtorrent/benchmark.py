@@ -210,7 +210,8 @@ async def run_benchmark(*, trials=3, size=1024 * 1024, seed=2026, progress=None,
                             try:
                                 report = await download(torrent, peers, output, concurrency=config["concurrency"],
                                                         policy=POLICIES[name](), use_trackers=False, use_dht=False,
-                                                        use_pex=False,
+                                                        use_pex=False, use_lsd=False, port_mapping=False,
+                                                        listen_host="127.0.0.1",
                                                         timeout=3, piece_timeout=10)
                             except DownloadError as error:
                                 report = error.report
