@@ -1412,7 +1412,7 @@ once; loopback bypasses all pacers so local benchmarks keep full speed.
 inspect `test_suite_never_leaks_router_or_wan_discovery` to see how the AST
 guard prevents future tests from hitting your router or public DHT.
 
-## Tier 3A FlowNet scheduling: locality affinity, RFC 8382 SBD & large-piece splitting
+## [#63 — Tier 3A FlowNet scheduling: locality affinity, RFC 8382 SBD & large-piece splitting](https://github.com/frogscooper/cbtorrent/pull/63)
 
 **What changed:** Upgraded FlowNet scheduling and congestion control with
 extent-aligned contiguous piece runs for proven peers, RFC 8382 cross-peer
