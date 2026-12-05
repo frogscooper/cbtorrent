@@ -1502,6 +1502,7 @@ class Tier3BNativeTests(unittest.IsolatedAsyncioTestCase):
         report = await download(
             torrent, [("127.0.0.1", utp_port)], out,
             transport="utp", use_trackers=False, use_dht=False, use_pex=False,
+            use_lsd=False, port_mapping=False, listen_host="127.0.0.1",
             timeout=5.0, piece_timeout=15.0, concurrency=2, max_connections=4)
         self.assertTrue(report["complete"])
         self.assertEqual(out.read_bytes(), body)
