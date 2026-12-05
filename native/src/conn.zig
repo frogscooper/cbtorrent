@@ -17,6 +17,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const store_mod = @import("store.zig");
 const rc4 = @import("rc4.zig");
+const sha1 = @import("sha1.zig");
 
 const is_windows = builtin.os.tag == .windows;
 const posix = std.posix;
@@ -83,7 +84,7 @@ pub const ServeResult = extern struct {
     _pad: u32,
 };
 
-/// Shared with Python (ctypes) — layout must match native.py.
+/// Shared with Python (ctypes) — layout must match native.py PieceState.
 pub const PieceState = extern struct {
     data: [*]u8,
     recv_bits: [*]u8,
@@ -95,6 +96,10 @@ pub const PieceState = extern struct {
     recv_count: u32,
     inflight_count: u32,
     raced: u32,
+    hashed_blocks: u32,
+    sha_done: u32,
+    sha_state: [5]u32,
+    digest: [20]u8,
     _pad: u32,
 
     inline fn bit(bits: [*]u8, i: u32) bool {
@@ -123,6 +128,7 @@ pub const PieceState = extern struct {
     }
 
     /// PieceBuffer.accept: false for a block already received.
+    /// Streams SHA-1 incrementally over contiguous received blocks while hot in cache.
     pub fn accept(self: *PieceState, offset: u32, block: []const u8) bool {
         self.discardInflight(offset);
         const bi = offset / BLOCK;
@@ -131,6 +137,24 @@ pub const PieceState = extern struct {
         setBit(self.recv_bits, bi);
         self.recv_count += 1;
         self.received_bytes += block.len;
+        if (self.sha_done == 0 and self.raced == 0 and self.nblocks > 0) {
+            if (self.hashed_blocks == 0) {
+                self.sha_state = sha1.IV;
+            }
+            while (self.hashed_blocks < self.nblocks and bit(self.recv_bits, self.hashed_blocks)) {
+                const hb = self.hashed_blocks;
+                const bstart = hb * BLOCK;
+                const blen = self.blockLen(hb);
+                const bslice = self.data[bstart..][0..blen];
+                if (hb + 1 < self.nblocks) {
+                    sha1.updateBlocks(&self.sha_state, bslice);
+                } else {
+                    sha1.finish(&self.sha_state, bslice, self.size, &self.digest);
+                    self.sha_done = 1;
+                }
+                self.hashed_blocks += 1;
+            }
+        }
         return true;
     }
 
@@ -391,6 +415,20 @@ pub const Conn = struct {
     serve_bits: []u8 = &.{},
     /// Per-block link telemetry and request-table counters for FlowNet.
     link: LinkState = .{},
+    /// Reactor steady-state auto-step config and accumulated results (under `lock`).
+    auto_enabled: bool = false,
+    auto_limit: u32 = 0,
+    auto_choked: bool = false,
+    auto_telemetry: bool = false,
+    auto_py_base: f64 = 0.0,
+    auto_instant: ?std.time.Instant = null,
+    auto_consumed: u64 = 0,
+    auto_sent: u64 = 0,
+    auto_blocks: u64 = 0,
+    auto_error: i64 = 0,
+    auto_events: [32]Event = undefined,
+    auto_n_events: u32 = 0,
+    auto_any_complete: bool = false,
 
     pub fn create(fd: Socket, frame_limit: u32) ?*Conn {
         const self = alloc.create(Conn) catch return null;
@@ -441,6 +479,10 @@ pub const Conn = struct {
     pub fn need(self: *Conn) u64 {
         self.lock.lock();
         defer self.lock.unlock();
+        return self.needLocked();
+    }
+
+    fn needLocked(self: *const Conn) u64 {
         const avail = self.bufferedLocked();
         if (avail < 4) return 4;
         return 4 + @as(u64, std.mem.readInt(u32, self.rbuf[self.rstart..][0..4], .big));
@@ -679,6 +721,12 @@ pub const Conn = struct {
 
     /// Send queued bytes until EAGAIN. Returns bytes still queued, or -errno.
     pub fn flush(self: *Conn) i64 {
+        self.lock.lock();
+        defer self.lock.unlock();
+        return self.flushLocked();
+    }
+
+    fn flushLocked(self: *Conn) i64 {
         if (self.closed) return E_CLOSED;
         while (self.queued() > 0) {
             const n = self.sendSome(self.wbuf[self.wstart..self.wend]);
@@ -697,11 +745,13 @@ pub const Conn = struct {
     /// With a tx cipher the bytes are encrypted into the queue first (never
     /// sent as plaintext) and then flushed if the queue was empty.
     pub fn write(self: *Conn, data: []const u8) i64 {
+        self.lock.lock();
+        defer self.lock.unlock();
         if (self.closed) return E_CLOSED;
         if (self.tx != null) {
             const was_empty = self.queued() == 0;
             if (!self.appendW(data)) return E_NOBUFS;
-            return if (was_empty) self.flush() else @intCast(self.queued());
+            return if (was_empty) self.flushLocked() else @intCast(self.queued());
         }
         var rest = data;
         if (self.queued() == 0) {
@@ -715,6 +765,8 @@ pub const Conn = struct {
 
     /// Queue a PIECE message whose payload is read straight from storage.
     pub fn sendBlock(self: *Conn, st: *store_mod.Store, index: u32, offset: u32, length: u32, abs: u64) i64 {
+        self.lock.lock();
+        defer self.lock.unlock();
         return self.queueBlock(st, index, offset, length, abs, false);
     }
 
@@ -823,7 +875,7 @@ pub const Conn = struct {
             out.blocks += 1;
             out.payload += length;
         }
-        out.queued = if (out.blocks > 0) self.flush() else @intCast(self.queued());
+        out.queued = if (out.blocks > 0) self.flushLocked() else @intCast(self.queued());
         return status;
     }
 
@@ -858,6 +910,12 @@ pub const Conn = struct {
     /// Queue a CANCEL for one outstanding request (pending is kept, as in
     /// Peer.cancel_block). Returns bytes queued for it (0 when not pending).
     pub fn cancel(self: *Conn, index: u32, offset: u32) i64 {
+        self.lock.lock();
+        defer self.lock.unlock();
+        return self.cancelLocked(index, offset);
+    }
+
+    fn cancelLocked(self: *Conn, index: u32, offset: u32) i64 {
         if (self.closed) return 0;
         const p = self.pending.get(key(index, offset)) orelse return 0;
         if (!self.appendReq(8, index, offset, p.len)) return E_NOBUFS;
@@ -868,6 +926,8 @@ pub const Conn = struct {
     /// clearing the in-flight marks on registered pieces.
     /// Returns (bytes << 16) | count.
     pub fn cancelMany(self: *Conn, index: u32, all: bool) i64 {
+        self.lock.lock();
+        defer self.lock.unlock();
         var count: i64 = 0;
         var bytes: i64 = 0;
         var it = self.pending.iterator();
@@ -888,7 +948,7 @@ pub const Conn = struct {
                 const idx: u32 = @intCast(k >> 32);
                 const off: u32 = @truncate(k);
                 if (self.slotFor(idx)) |s| s.st.?.discardInflight(off);
-                const c = self.cancel(idx, off);
+                const c = self.cancelLocked(idx, off);
                 if (c < 0) return c;
                 if (c > 0) count += 1;
                 bytes += c;
@@ -902,6 +962,12 @@ pub const Conn = struct {
     /// Returns (bytes << 8) | status, status 0 = limit reached, 1 = no slot
     /// can supply another block (Python decides whether to claim).
     pub fn refill(self: *Conn, limit: u32, choked: bool, now: f64, telemetry: bool) i64 {
+        self.lock.lock();
+        defer self.lock.unlock();
+        return self.refillLocked(limit, choked, now, telemetry);
+    }
+
+    fn refillLocked(self: *Conn, limit: u32, choked: bool, now: f64, telemetry: bool) i64 {
         if (self.closed) return E_CLOSED;
         if (choked != self.link.was_choked) {
             if (choked) self.link.choke_events += 1 else self.link.unchoke_events += 1;
@@ -937,15 +1003,15 @@ pub const Conn = struct {
 
     /// Parse buffered PIECE frames into the registered pieces.
     /// Returns (consumed_bytes << 24) | (status << 16) | n_events, or an error.
-    ///
-    /// With `summary`, accepted blocks are folded into `stats` and only
-    /// completion or raced-piece events are emitted (flagged EV_SUMMARIZED),
-    /// so Python is woken per batch instead of per block. `now` timestamps the
-    /// batch for RTT and arrival-window updates.
     pub fn drain(self: *Conn, max_frames: u32, events: [*]Event, max_events: u32,
                  now: f64, stats: ?*LinkStats, summary: bool) i64 {
         self.lock.lock();
         defer self.lock.unlock();
+        return self.drainLocked(max_frames, events, max_events, now, stats, summary);
+    }
+
+    fn drainLocked(self: *Conn, max_frames: u32, events: [*]Event, max_events: u32,
+                   now: f64, stats: ?*LinkStats, summary: bool) i64 {
         var n: u32 = 0;
         var parsed: u32 = 0;
         var consumed: usize = 0;
@@ -1046,7 +1112,103 @@ pub const Conn = struct {
 
     /// Restart the arrival window for a new stream on this connection.
     pub fn linkStart(self: *Conn) void {
+        self.lock.lock();
+        defer self.lock.unlock();
         self.link.startStream();
+        self.auto_enabled = false;
+        self.auto_consumed = 0;
+        self.auto_sent = 0;
+        self.auto_blocks = 0;
+        self.auto_error = 0;
+        self.auto_n_events = 0;
+        self.auto_any_complete = false;
+    }
+
+    /// Arm or disarm reactor steady-state auto-step (acts as a lock barrier).
+    pub fn setAutoStep(self: *Conn, enabled: bool, limit: u32, choked: bool, telemetry: bool, py_now: f64) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        self.auto_enabled = enabled and !choked and limit > 0;
+        self.auto_limit = limit;
+        self.auto_choked = choked;
+        self.auto_telemetry = telemetry;
+        if (self.auto_enabled) {
+            self.auto_py_base = py_now;
+            self.auto_instant = std.time.Instant.now() catch null;
+        }
+    }
+
+    pub fn autoEnabled(self: *Conn) bool {
+        self.lock.lock();
+        defer self.lock.unlock();
+        return self.auto_enabled;
+    }
+
+    /// Steady-state drain -> incremental SHA-1 -> refill -> flush on the reactor
+    /// thread with zero GIL. Returns true when Python must be woken.
+    pub fn reactorAutoStep(self: *Conn) bool {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (!self.auto_enabled or self.closed or self.auto_choked) return true;
+        if (self.auto_error < 0 or self.auto_n_events > 0) return true;
+        // Raced pieces are shared across connections and need immediate Python CANCELs.
+        var has_slot = false;
+        for (&self.slots) |*s| {
+            if (!s.active) continue;
+            has_slot = true;
+            if (s.st.?.raced != 0) return true;
+        }
+        if (!has_slot) return true;
+
+        var now = self.auto_py_base;
+        if (self.auto_instant) |base| {
+            if (std.time.Instant.now()) |cur| {
+                now += @as(f64, @floatFromInt(cur.since(base))) / 1e9;
+            } else |_| {}
+        }
+
+        const before_blocks = self.link.batch_blocks;
+        const dr = self.drainLocked(32, &self.auto_events, @intCast(self.auto_events.len), now, null, true);
+        if (dr < 0) {
+            self.auto_error = dr;
+            self.auto_enabled = false;
+            return true;
+        }
+        const n_ev: u32 = @intCast(dr & 0xFFFF);
+        const drain_status: i32 = @intCast((dr >> 16) & 0xFF);
+        const consumed: u64 = @intCast(dr >> 24);
+        self.auto_consumed += consumed;
+        self.auto_blocks += self.link.batch_blocks - before_blocks;
+        self.auto_n_events = n_ev;
+        if (drain_status == DRAIN_COMPLETE) self.auto_any_complete = true;
+
+        if (drain_status == DRAIN_NON_PIECE or drain_status == DRAIN_COMPLETE or n_ev > 0) {
+            return true;
+        }
+
+        var sent: u64 = 0;
+        var refill_status: i32 = 0;
+        const limit = self.auto_limit;
+        const outstanding: u32 = @intCast(self.pending.count());
+        const need_refill = (outstanding == 0 or limit < 4 or
+            outstanding <= limit -| @max(@as(u32, 2), limit / 4));
+        if (need_refill and outstanding < limit) {
+            const rr = self.refillLocked(limit, false, now, self.auto_telemetry);
+            if (rr < 0) {
+                self.auto_error = rr;
+                self.auto_enabled = false;
+                return true;
+            }
+            sent = @intCast(rr >> 8);
+            refill_status = @intCast(rr & 0xFF);
+            self.auto_sent += sent;
+        }
+
+        const queued_bytes: i64 = if (sent > 0) self.flushLocked() else @intCast(self.queued());
+        if (queued_bytes != 0 or refill_status != 0 or self.auto_blocks >= 16) {
+            return true;
+        }
+        return false;
     }
 
     /// Fused drain -> refill -> flush in a single FFI call.
@@ -1062,31 +1224,69 @@ pub const Conn = struct {
         max_events: u32,
         out: *StepResult,
     ) i64 {
+        self.lock.lock();
+        defer self.lock.unlock();
         if (self.closed) return E_CLOSED;
-        const dr = self.drain(max_frames, events, max_events, now, &out.stats, true);
-        if (dr < 0) return dr;
-        const n_events: u32 = @intCast(dr & 0xFFFF);
-        const drain_status: i32 = @intCast((dr >> 16) & 0xFF);
-        const consumed: u64 = @intCast(dr >> 24);
+        if (self.auto_error < 0) {
+            const err = self.auto_error;
+            self.auto_error = 0;
+            return err;
+        }
 
-        var sent: u64 = 0;
+        var pre_ev: u32 = 0;
+        if (self.auto_n_events > 0) {
+            pre_ev = @min(self.auto_n_events, max_events);
+            @memcpy(events[0..pre_ev], self.auto_events[0..pre_ev]);
+            if (pre_ev < self.auto_n_events) {
+                const rem = self.auto_n_events - pre_ev;
+                std.mem.copyForwards(Event, self.auto_events[0..rem], self.auto_events[pre_ev..self.auto_n_events]);
+                self.auto_n_events = rem;
+            } else {
+                self.auto_n_events = 0;
+            }
+        }
+        const pre_consumed = self.auto_consumed;
+        const pre_sent = self.auto_sent;
+        const pre_complete = self.auto_any_complete;
+        self.auto_consumed = 0;
+        self.auto_sent = 0;
+        self.auto_blocks = 0;
+        self.auto_any_complete = false;
+
+        var dr: i64 = 0;
+        var n_events: u32 = pre_ev;
+        var drain_status: i32 = if (pre_complete) DRAIN_COMPLETE else DRAIN_NEED_DATA;
+        var consumed: u64 = pre_consumed;
+        if (pre_ev < max_events) {
+            dr = self.drainLocked(max_frames, events + pre_ev, max_events - pre_ev, now, &out.stats, true);
+            if (dr < 0) return dr;
+            n_events += @as(u32, @intCast(dr & 0xFFFF));
+            const ds: i32 = @intCast((dr >> 16) & 0xFF);
+            drain_status = if (pre_complete and ds != DRAIN_NON_PIECE) DRAIN_COMPLETE else ds;
+            consumed += @as(u64, @intCast(dr >> 24));
+        } else {
+            self.link.takeStats(&out.stats, @intCast(self.pending.count()), 0, 0.0);
+        }
+
+        var sent: u64 = pre_sent;
         var refill_status: i32 = 0;
         if (drain_status != DRAIN_NON_PIECE) {
             const outstanding: u32 = @intCast(self.pending.count());
             const need_refill = (outstanding == 0 or limit < 4 or
                 outstanding <= limit -| @max(@as(u32, 2), limit / 4));
             if (need_refill and outstanding < limit) {
-                const rr = self.refill(limit, choked, now, telemetry);
+                const rr = self.refillLocked(limit, choked, now, telemetry);
                 if (rr < 0) return rr;
-                sent = @intCast(rr >> 8);
+                const more_sent: u64 = @intCast(rr >> 8);
+                sent += more_sent;
                 refill_status = @intCast(rr & 0xFF);
                 out.stats.pending = @intCast(self.pending.count());
                 out.stats.max_pending = self.link.max_pending;
             }
         }
 
-        const queued_bytes: i64 = if (sent > 0) self.flush() else @intCast(self.queued());
-        const need_bytes: u64 = if (drain_status == DRAIN_NEED_DATA) self.need() else 0;
+        const queued_bytes: i64 = if (sent > 0 or self.queued() > 0) self.flushLocked() else 0;
+        const need_bytes: u64 = if (drain_status == DRAIN_NEED_DATA) self.needLocked() else 0;
 
         out.consumed_bytes = consumed;
         out.sent_bytes = sent;
@@ -1108,7 +1308,13 @@ fn testPiece(size: u32, data: []u8, rb: []u8, fb: []u8) PieceState {
     @memset(rb, 0);
     @memset(fb, 0);
     const nb = (size + BLOCK - 1) / BLOCK;
-    return .{ .data = data.ptr, .recv_bits = rb.ptr, .inflight_bits = fb.ptr, .received_bytes = 0, .last_progress = 0, .size = size, .nblocks = nb, .recv_count = 0, .inflight_count = 0, .raced = 0, ._pad = 0 };
+    return .{
+        .data = data.ptr, .recv_bits = rb.ptr, .inflight_bits = fb.ptr,
+        .received_bytes = 0, .last_progress = 0, .size = size, .nblocks = nb,
+        .recv_count = 0, .inflight_count = 0, .raced = 0,
+        .hashed_blocks = 0, .sha_done = 0, .sha_state = sha1.IV,
+        .digest = @splat(0), ._pad = 0,
+    };
 }
 
 pub fn testClose(s: Socket) void {

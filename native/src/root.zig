@@ -16,7 +16,7 @@ const Conn = conn.Conn;
 const PieceState = conn.PieceState;
 const Event = conn.Event;
 
-pub const ABI_VERSION: u32 = 14;
+pub const ABI_VERSION: u32 = 15;
 
 const E_NOMEM: i32 = if (builtin.os.tag == .windows) -14 else -@as(i32, @intFromEnum(std.posix.E.NOMEM));
 
@@ -119,8 +119,15 @@ export fn cb_store_async_start(s: *Store, threads: u32) i64 {
     return s.asyncStart(threads);
 }
 
-export fn cb_store_submit_write(s: *Store, index: u32, data: [*]const u8, len: usize, tag: u64) i32 {
-    return s.asyncSubmit(index, data, len, tag);
+export fn cb_store_submit_write(
+    s: *Store,
+    index: u32,
+    data: [*]const u8,
+    len: usize,
+    tag: u64,
+    prehashed: ?*const [20]u8,
+) i32 {
+    return s.asyncSubmit(index, data, len, tag, prehashed);
 }
 
 export fn cb_store_poll_writes(s: *Store, out: [*]store.WriteCompletion, max: u32) u32 {
@@ -323,6 +330,17 @@ export fn cb_conn_step(
 
 export fn cb_conn_link_start(c: *Conn) void {
     c.linkStart();
+}
+
+export fn cb_conn_set_auto_step(
+    c: *Conn,
+    enabled: i32,
+    limit: u32,
+    choked: i32,
+    telemetry: i32,
+    py_now: f64,
+) void {
+    c.setAutoStep(enabled != 0, limit, choked != 0, telemetry != 0, py_now);
 }
 
 /// sizeof(conn.LinkStats) so Python can check its ctypes mirror at load time.

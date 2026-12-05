@@ -1351,3 +1351,32 @@ so `encryption=require` and `transport=utp` never bypass MSE or uTP.
 **Try yourself:** Run `python -m unittest tests/test_tier1.py -v` and inspect
 `test_download_magnet_reuses_warm_peer_without_reconnecting` to see one TCP
 connection carry both BEP 9 metadata and payload pieces without reconnecting.
+
+## [#62 - Tier 2 native data-plane upgrades (ABI 15)](https://github.com/frogscooper/cbtorrent/pull/62)
+
+**What changed:** Cut per-block Python wakeups and cold-RAM SHA-1 passes in the
+native Zig data plane: streaming incremental SHA-1 inside `PieceState`, a
+16 MiB write-through LRU upload cache, POSIX `posix_fallocate` preallocation,
+BDP-scaled async write queues, and GIL-free steady-state auto-step on the Zig
+reactor thread.
+
+**How it works:** As `PieceState.accept()` copies each 16 KiB block into RAM,
+it immediately hashes contiguous blocks with SHA-NI (or portable fallback) while
+the bytes are hot in L1/L2 cache, passing the 20-byte digest to `AsyncWriter`
+so disk workers verify in nanoseconds without re-reading the piece. When Python
+waits in `_download_stream_native`, `Conn.reactorAutoStep()` pumps, hashes,
+refills `REQUEST`s, and flushes straight from the reactor thread, waking Python
+only on piece completion, control frames, dry slots, backpressure, or every 16
+blocks. Freshly verified writes also warm active upload cache windows directly.
+
+**Tradeoff:** Bumps native `ABI_VERSION` to 15 (requiring a Zig rebuild). Raced
+pieces always bypass streaming prehash and reactor auto-step so multi-owner
+`CANCEL`s and full hash verification remain untouched.
+
+**Read first:** `sha1.zig` (`updateBlocks`/`finish`), `PieceState.accept` and
+`Conn.reactorAutoStep` in `native/src/conn.zig`, `store.zig` (`cacheWriteThrough`),
+and `Tier2NativeDataPlaneTests` in `tests/test_native.py`.
+
+**Try yourself:** Run `CBTORRENT_NATIVE=require python -m unittest tests/test_native.py -k Tier2 -v`
+and trace `test_reactor_auto_step_drains_hashes_and_refills_gil_free` to watch
+blocks 2 and 3 get requested while Python's waiter stays asleep.
