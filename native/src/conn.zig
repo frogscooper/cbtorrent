@@ -429,6 +429,14 @@ pub const Conn = struct {
     auto_events: [32]Event = undefined,
     auto_n_events: u32 = 0,
     auto_any_complete: bool = false,
+    /// Reactor steady-state GIL-free upload auto-serve config and stats (under `lock`).
+    serve_auto_enabled: bool = false,
+    serve_auto_store: ?*store_mod.Store = null,
+    serve_auto_write_limit: u64 = 0,
+    serve_auto_consumed: u64 = 0,
+    serve_auto_blocks: u64 = 0,
+    serve_auto_payload: u64 = 0,
+    serve_auto_error: i64 = 0,
 
     pub fn create(fd: Socket, frame_limit: u32) ?*Conn {
         const self = alloc.create(Conn) catch return null;
@@ -466,6 +474,9 @@ pub const Conn = struct {
         self.lock.lock();
         defer self.lock.unlock();
         self.closed = true;
+        self.auto_enabled = false;
+        self.serve_auto_enabled = false;
+        self.serve_auto_store = null;
     }
 
     pub fn setFrameLimit(self: *Conn, limit: u32) void {
@@ -827,6 +838,95 @@ pub const Conn = struct {
     pub fn serve(self: *Conn, st: *store_mod.Store, max_frames: u32, write_limit: u64, out: *ServeResult) i64 {
         self.lock.lock();
         defer self.lock.unlock();
+        out.* = .{ .consumed = 0, .blocks = 0, .payload = 0, .queued = 0, .index = 0, ._pad = 0 };
+        if (self.closed) return E_CLOSED;
+        if (self.serve_auto_error < 0) {
+            const err = self.serve_auto_error;
+            self.serve_auto_error = 0;
+            return err;
+        }
+        const pre_consumed = self.serve_auto_consumed;
+        const pre_blocks = self.serve_auto_blocks;
+        const pre_payload = self.serve_auto_payload;
+        self.serve_auto_consumed = 0;
+        self.serve_auto_blocks = 0;
+        self.serve_auto_payload = 0;
+        const status = self.serveLocked(st, max_frames, write_limit, out);
+        out.consumed += pre_consumed;
+        out.blocks += pre_blocks;
+        out.payload += pre_payload;
+        return status;
+    }
+
+    /// Enable or disable GIL-free steady-state upload serving on the reactor thread.
+    /// Caller must call setServeAuto(false, null, 0) before closing `st` or `self`.
+    pub fn setServeAuto(self: *Conn, enabled: bool, st: ?*store_mod.Store, write_limit: u64) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        const active = enabled and st != null and !self.closed and self.tx == null;
+        self.serve_auto_enabled = active;
+        self.serve_auto_store = if (active) st else null;
+        self.serve_auto_write_limit = write_limit;
+    }
+
+    pub fn serveAutoEnabled(self: *Conn) bool {
+        self.lock.lock();
+        defer self.lock.unlock();
+        return self.serve_auto_enabled;
+    }
+
+    pub fn hasPendingServe(self: *Conn) bool {
+        self.lock.lock();
+        defer self.lock.unlock();
+        return self.serve_auto_blocks > 0;
+    }
+
+    /// Harvest metrics accumulated by reactorAutoServe() without running serve().
+    pub fn drainAutoServe(self: *Conn, out: *ServeResult) i64 {
+        self.lock.lock();
+        defer self.lock.unlock();
+        out.* = .{
+            .consumed = self.serve_auto_consumed,
+            .blocks = self.serve_auto_blocks,
+            .payload = self.serve_auto_payload,
+            .queued = @intCast(self.queued()),
+            .index = 0,
+            ._pad = 0,
+        };
+        self.serve_auto_consumed = 0;
+        self.serve_auto_blocks = 0;
+        self.serve_auto_payload = 0;
+        const err = self.serve_auto_error;
+        self.serve_auto_error = 0;
+        return err;
+    }
+
+    /// Steady-state REQUEST -> Store LRU cache -> PIECE -> kernel flush on the
+    /// Zig reactor thread with zero GIL. Returns true when Python must be woken.
+    pub fn reactorAutoServe(self: *Conn) bool {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (!self.serve_auto_enabled or self.closed or self.tx != null or self.serve_auto_error < 0) return true;
+        const st = self.serve_auto_store orelse return true;
+        var res: ServeResult = undefined;
+        const rc = self.serveLocked(st, 64, self.serve_auto_write_limit, &res);
+        if (rc < 0) {
+            self.serve_auto_error = rc;
+            self.serve_auto_enabled = false;
+            return true;
+        }
+        self.serve_auto_consumed += res.consumed;
+        self.serve_auto_blocks += res.blocks;
+        self.serve_auto_payload += res.payload;
+        if (rc == SERVE_STOP or rc == SERVE_UNKNOWN_PIECE or rc == SERVE_FULL or
+            res.queued != 0 or self.serve_auto_blocks >= 64)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    fn serveLocked(self: *Conn, st: *store_mod.Store, max_frames: u32, write_limit: u64, out: *ServeResult) i64 {
         out.* = .{ .consumed = 0, .blocks = 0, .payload = 0, .queued = 0, .index = 0, ._pad = 0 };
         if (self.closed) return E_CLOSED;
         var status: i64 = SERVE_BUDGET;

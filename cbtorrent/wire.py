@@ -636,6 +636,7 @@ class Peer:
             return
         self.am_choking = choke
         await self.send(message(0 if choke else 1))
+        self._sync_serve_auto()
 
     async def advertise_have(self, index: int):
         if self.advertise_have_nowait(index):
@@ -766,8 +767,10 @@ class Peer:
                 self.peer_interested = True
                 if self.on_upload_interest is not None:
                     self.on_upload_interest()
+                self._sync_serve_auto()
             else:
                 self.peer_interested = False
+                self._sync_serve_auto()
             self.seen_message = True
         elif kind == 4:
             if len(payload) != 4:
@@ -812,8 +815,12 @@ class Peer:
         nc = self._nc
         if nc is not None:
             # One native call per complete frame; the limit was set in __init__.
-            while (size := nc.frame_len()) < 0:
-                await self._ensure_buf(nc.need())
+            try:
+                while (size := nc.frame_len()) < 0:
+                    await self._ensure_buf(nc.need())
+            finally:
+                if self.serve_source is not None:
+                    self._flush_serve_auto_stats()
             if size == 13 and self.serve_source is not None and not self.am_choking and self.peer_interested:
                 if await self._serve_head():
                     # Answered REQUESTs only. Return like a keep-alive so the
@@ -898,8 +905,10 @@ class Peer:
                 self.peer_interested = True
                 if self.on_upload_interest is not None:
                     self.on_upload_interest()
+                self._sync_serve_auto()
             else:
                 self.peer_interested = False
+                self._sync_serve_auto()
         elif kind == 4:
             if len(payload) != 4:
                 raise ValueError("invalid have message")
@@ -1014,6 +1023,43 @@ class Peer:
         """Fast-protocol data callback: answer new REQUESTs without waking a task."""
         return self._serve_step_py()[0]
 
+    def _flush_serve_auto_stats(self) -> None:
+        """Harvest bytes served directly on the Zig reactor thread into Python metrics."""
+        nc = self._nc
+        if nc is None:
+            return
+        try:
+            consumed, blocks, payload, _queued = nc.drain_serve_auto()
+        except Exception:
+            return
+        if consumed:
+            self.seen_message = True
+            self.metrics.wire_received_bytes += consumed
+            self.received_bytes += consumed
+            sent = 13 * blocks + payload
+            self.metrics.wire_sent_bytes += sent
+            self.sent_bytes += sent
+            self.metrics.uploaded_bytes += payload
+
+    def _sync_serve_auto(self) -> None:
+        """Enable GIL-free reactor auto-serve when unchoked, interested, plaintext, and backed by NativeStore."""
+        nc = self._nc
+        if nc is None:
+            return
+        source = self.serve_source
+        if source is not None and not self.am_choking and self.peer_interested and not nc.encrypted:
+            store = getattr(source, "native_store", None)
+            if store is not None and store.handle:
+                if self._serve_store is None:
+                    self._serve_store = store
+                    if len(source.verified) == store.npieces:
+                        nc.serve_allow(store)
+                if self._serve_store is store:
+                    nc.set_serve_auto(True, store, SERVE_WRITE_LIMIT)
+                    return
+        nc.set_serve_auto(False)
+        self._flush_serve_auto_stats()
+
     def enable_serving(self, source):
         """Let this connection answer REQUESTs for `source` from its data callback.
 
@@ -1025,6 +1071,7 @@ class Peer:
         self.serve_source = source
         if self._nc is not None:
             self._nc.on_data = self._on_native_data
+            self._sync_serve_auto()
         elif self._fast_proto is not None:
             self._fast_proto.on_data = self._on_fast_data
 
@@ -1750,6 +1797,9 @@ class Peer:
             self.pending.clear()
 
     async def close(self):
+        if self._nc is not None:
+            self._nc.set_serve_auto(False)
+            self._flush_serve_auto_stats()
         callback, self.on_close = self.on_close, None
         if callback is not None:
             callback(self)

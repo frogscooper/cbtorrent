@@ -1444,3 +1444,34 @@ healthy fast peers retain Tier 2 streaming SHA-1 and GIL-free reactor auto-step.
 `test_uncorrelated_remote_congestion_does_not_throttle_globally` versus
 `test_synchronized_moderate_queue_wave_triggers_rfc8382_sbd` to see how
 cross-peer delay correlation separates local ISP bufferbloat from remote stalls.
+
+## [#65 — Tier 3B native core: Zig BEP 29 uTP, GIL-free upload serving & Windows NTFS preallocation (ABI 16)](https://github.com/frogscooper/cbtorrent/pull/65)
+
+**What changed:** Moved BEP 29 uTP framing, SACK, RACK fast retransmit, LEDBAT
+congestion control, and batched UDP I/O into `native/src/utp.zig`; added
+GIL-free steady-state upload serving (`Conn.reactorAutoServe`) on the Zig
+reactor thread; and closed the Windows disk-preallocation parity gap with NTFS
+`SetFileInformationByHandle(FileAllocationInfo + FileEndOfFileInfo)`.
+
+**How it works:** `UtpMux` runs one dedicated Zig I/O thread per UDP socket
+(`epoll` + `recvmmsg`/`sendmmsg` on Linux, `WSAPoll` on Windows, `poll` on
+macOS/BSD) and wakes Python over a coalesced `store.notifyPair` pipe only at
+stream read/write/accept boundaries. On plaintext unchoked upload connections,
+`Reactor.handleReady` invokes `Conn.reactorAutoServe` directly after `pump()` to
+serve `REQUEST`s from `store.zig`'s 16 MiB LRU cache and flush `PIECE` frames
+without waking Python (harvesting exact byte stats via `drainAutoServe`, and
+disarming safely before `NativeStore.close`). `storage._preallocate` calls
+`cb_file_preallocate` on Windows so NTFS reserves contiguous extents like
+Linux's `posix_fallocate`.
+
+**Tradeoff:** Bumps native `ABI_VERSION` to 16 (requiring a Zig rebuild). uTP
+endpoints with custom test `drop_hook`s or clocks still run the pure-Python
+engine in `cbtorrent/utp.py`, keeping deterministic packet-fault tests intact.
+
+**Read first:** `native/src/utp.zig`, `Conn.reactorAutoServe` in
+`native/src/conn.zig`, `preallocateFile` in `native/src/store.zig`, and
+`Tier3BNativeTests` in `tests/test_native.py`.
+
+**Try yourself:** Run `CBTORRENT_NATIVE=require python -m unittest tests/test_native.py -k Tier3B -v`
+and inspect `test_reactor_auto_serve_uploads_gil_free_and_store_close_is_safe`
+to see 64 KiB served from `NativeStore` while Python's waiter stays asleep.

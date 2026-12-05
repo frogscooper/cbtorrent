@@ -1351,5 +1351,163 @@ class Tier2NativeDataPlaneTests(unittest.IsolatedAsyncioTestCase):
         conn.slot_remove(slot)
 
 
+@unittest.skipUnless(native.active(), "native core not built")
+class Tier3BNativeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_preallocate_file_reserves_exact_size(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        target = Path(tmp.name) / "alloc.bin"
+        length = 2 * 1024 * 1024
+        with target.open("w+b") as fh:
+            ok = native.preallocate_file(fh, length)
+            if ok:
+                self.assertEqual(os.fstat(fh.fileno()).st_size, length)
+            else:
+                # macOS / filesystems without fallocate return False cleanly.
+                self.assertNotIn(sys.platform, ("linux", "win32"))
+            self.assertFalse(native.preallocate_file(fh, 0))
+
+    async def test_reactor_auto_serve_uploads_gil_free_and_store_close_is_safe(self):
+        loop = asyncio.get_running_loop()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+
+        nblocks = 16
+        payload = random.Random(77).randbytes(nblocks * BLOCK_SIZE)
+        want = hashlib.sha1(payload).digest()
+        (root / "seed.bin").write_bytes(payload)
+        store = native.NativeStore(
+            root, ["seed.bin"], [len(payload)], len(payload),
+            (want,), writable=False, check_size=True)
+        self.addCleanup(store.close)
+
+        a, b = socket.socketpair()
+        a.setblocking(False)
+        b.setblocking(False)
+        conn = native.NativeConnection(loop, a)
+        self.addCleanup(conn.close)
+        self.addCleanup(b.close)
+        if conn._reactor is None:
+            self.skipTest("reactor disabled")
+
+        conn.serve_allow(store)
+        conn.set_serve_auto(True, store, native.WRITE_HIGH_WATER)
+        wait_task = asyncio.create_task(conn._wait_data(4))
+        try:
+            frame_len = 13 + BLOCK_SIZE
+
+            async def recv_frames(count):
+                total_len = count * frame_len
+                buf = bytearray()
+                async with asyncio.timeout(5.0):
+                    while len(buf) < total_len:
+                        chunk = await loop.sock_recv(b, total_len - len(buf))
+                        if not chunk:
+                            raise EOFError
+                        buf.extend(chunk)
+                return buf
+
+            # First burst (4 blocks = 64 KiB, fits in socket buffer): Zig reactor
+            # serves every block from NativeStore without waking Python's waiter!
+            reqs1 = b"".join(
+                struct.pack("!IBIII", 13, 6, 0, i * BLOCK_SIZE, BLOCK_SIZE)
+                for i in range(4)
+            )
+            await loop.sock_sendall(b, reqs1)
+            raw1 = await recv_frames(4)
+            self.assertFalse(wait_task.done())  # Python stayed asleep!
+
+            # Second burst (12 blocks = 192 KiB, exercises write backpressure too).
+            reqs2 = b"".join(
+                struct.pack("!IBIII", 13, 6, 0, i * BLOCK_SIZE, BLOCK_SIZE)
+                for i in range(4, nblocks)
+            )
+            await loop.sock_sendall(b, reqs2)
+            raw2 = await recv_frames(nblocks - 4)
+            raw = raw1 + raw2
+
+            # Verify every block payload matches byte-for-byte.
+            for i in range(nblocks):
+                f = raw[i * frame_len:(i + 1) * frame_len]
+                size, kind, idx, off = struct.unpack("!IBII", f[:13])
+                self.assertEqual((size, kind, idx, off), (9 + BLOCK_SIZE, 7, 0, i * BLOCK_SIZE))
+                self.assertEqual(f[13:], payload[i * BLOCK_SIZE:(i + 1) * BLOCK_SIZE])
+
+            # Harvest reactor auto-serve stats and verify exact byte accounting.
+            consumed, blocks, served_bytes, _queued = conn.drain_serve_auto()
+            self.assertEqual(blocks, nblocks)
+            self.assertEqual(served_bytes, len(payload))
+            self.assertEqual(consumed, nblocks * 17)
+        finally:
+            if not wait_task.done():
+                wait_task.cancel()
+            # Closing store while auto-serve is armed must cleanly disarm it first (no UAF).
+            store.close()
+            self.assertIsNone(conn._serve_auto_store)
+
+    async def test_native_utp_endpoint_transfer_and_torrent_download(self):
+        from cbtorrent.utp import INIT_CWND, UtpEndpoint
+
+        loop = asyncio.get_running_loop()
+        accepted = loop.create_future()
+        srv = UtpEndpoint(on_accept=lambda r, w: accepted.set_result((r, w)) if not accepted.done() else None)
+        cli = UtpEndpoint()
+        port = await srv.start("127.0.0.1", 0)
+        await cli.start("127.0.0.1", 0)
+        try:
+            self.assertIsNotNone(srv._native_mux)
+            self.assertIsNotNone(cli._native_mux)
+            c_r, c_w = await cli.connect(("127.0.0.1", port), timeout=5.0)
+            s_r, s_w = await asyncio.wait_for(accepted, 5.0)
+            data = random.Random(99).randbytes(2 * 1024 * 1024)
+
+            async def send_all():
+                for i in range(0, len(data), 65536):
+                    c_w.write(data[i:i + 65536])
+                    await c_w.drain()
+                c_w.close()
+
+            sender = asyncio.create_task(send_all())
+            got = bytearray()
+            while True:
+                chunk = await asyncio.wait_for(s_r.read(256 * 1024), 10.0)
+                if not chunk:
+                    break
+                got.extend(chunk)
+            await asyncio.wait_for(sender, 5.0)
+            self.assertEqual(bytes(got), data)
+            stats = c_w.get_extra_info("utp_stats")
+            self.assertGreater(stats["cwnd"], INIT_CWND)
+        finally:
+            await cli.close()
+            await srv.close()
+
+        # Full BitTorrent download over native Zig uTP from SeedServer.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        src = root / "utp.bin"
+        body = random.Random(101).randbytes(16 * 65536)
+        src.write_bytes(body)
+        torrent = create(src, root / "utp.torrent", piece_length=65536)
+        source = FileSource(torrent, src)
+        self.addCleanup(source.close)
+        seeder = SeedServer(torrent, source, enable_tcp=False, enable_utp=True)
+        utp_port = await seeder.start("127.0.0.1", 0)
+        self.addAsyncCleanup(seeder.close)
+        self.assertIsNotNone(seeder.utp._native_mux)
+
+        out = root / "utp-out.bin"
+        report = await download(
+            torrent, [("127.0.0.1", utp_port)], out,
+            transport="utp", use_trackers=False, use_dht=False, use_pex=False,
+            use_lsd=False, port_mapping=False, listen_host="127.0.0.1",
+            timeout=5.0, piece_timeout=15.0, concurrency=2, max_connections=4)
+        self.assertTrue(report["complete"])
+        self.assertEqual(out.read_bytes(), body)
+        self.assertGreaterEqual(report["transport_stats"]["utp"]["connections"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

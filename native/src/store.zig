@@ -40,7 +40,46 @@ const win_api = if (is_windows) struct {
     extern "kernel32" fn GetFileType(
         hFile: windows.HANDLE,
     ) callconv(.winapi) windows.DWORD;
+
+    extern "kernel32" fn SetFileInformationByHandle(
+        hFile: windows.HANDLE,
+        FileInformationClass: windows.DWORD,
+        lpFileInformation: *const anyopaque,
+        dwBufferSize: windows.DWORD,
+    ) callconv(.winapi) windows.BOOL;
 } else struct {};
+
+const FILE_INFO_ALLOCATION: u32 = 5; // FileAllocationInfo
+const FILE_INFO_END_OF_FILE: u32 = 6; // FileEndOfFileInfo
+
+/// Reserve contiguous extents and set EOF for an already-open file handle/fd.
+/// On Windows, calls SetFileInformationByHandle(FileAllocationInfo + FileEndOfFileInfo)
+/// so NTFS allocates contiguous clusters (parity with Linux posix_fallocate).
+pub fn preallocateFile(handle_or_fd: i64, length: u64) i32 {
+    if (length == 0) return 0;
+    if (length > std.math.maxInt(i64)) return E_INVAL;
+    if (comptime is_windows) {
+        if (handle_or_fd == -1 or handle_or_fd == 0) return E_BADF;
+        const h: windows.HANDLE = @ptrFromInt(@as(usize, @bitCast(@as(isize, @intCast(handle_or_fd)))));
+        if (h == windows.INVALID_HANDLE_VALUE) return E_BADF;
+        const SizeInfo = extern struct { val: i64 };
+        var info = SizeInfo{ .val = @intCast(length) };
+        if (win_api.SetFileInformationByHandle(h, FILE_INFO_ALLOCATION, &info, @sizeOf(SizeInfo)) == 0) {
+            return winErr();
+        }
+        if (win_api.SetFileInformationByHandle(h, FILE_INFO_END_OF_FILE, &info, @sizeOf(SizeInfo)) == 0) {
+            return winErr();
+        }
+        return 0;
+    } else if (comptime builtin.os.tag == .linux) {
+        if (handle_or_fd < 0 or handle_or_fd > std.math.maxInt(i32)) return E_BADF;
+        const rc = std.os.linux.fallocate(@intCast(handle_or_fd), 0, 0, @intCast(length));
+        const err = posix.errno(rc);
+        return if (err == .SUCCESS) 0 else -@as(i32, @intCast(@intFromEnum(err)));
+    } else {
+        return -@as(i32, @intFromEnum(posix.E.NOSYS));
+    }
+}
 
 inline fn isOpen(fd: Fd) bool {
     return fd != INVALID_FD;
