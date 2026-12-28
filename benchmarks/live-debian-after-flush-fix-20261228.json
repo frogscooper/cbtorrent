@@ -1,0 +1,559 @@
+{
+  "schema_version": 2,
+  "suite": "live-swarm",
+  "started_utc": "2026-12-28T10:18:56+00:00",
+  "finished_utc": "2026-12-28T10:19:45+00:00",
+  "code_commit": "e30db8458242a1c992ad56b2165f93a43d59dfb6",
+  "python": "3.15.3",
+  "platform": "Linux-7.3.6-15-omarchy-x86_64-with-glibc2.44",
+  "policies": [
+    "flownet"
+  ],
+  "native_modes": [
+    "off",
+    "require"
+  ],
+  "variants": [
+    "flownet@python",
+    "flownet@native"
+  ],
+  "rounds": 1,
+  "deadline_seconds": 180.0,
+  "seed": 20261103,
+  "extra_args": [],
+  "note": "Live home-network Debian 13.8.0 netinst verifying native auto_step flush fix (e30db84)",
+  "arms": {},
+  "caveat": "Public swarms at one time from one network. Swarm state changes between trials; interleaving reduces but does not remove that drift. Small samples.",
+  "summary": [
+    {
+      "torrent": "debian-13.8.0-amd64-netinst.iso.torrent",
+      "variant": "flownet@python",
+      "attempts": 1,
+      "completed": 1,
+      "outcomes": {
+        "ok": 1
+      },
+      "median_completion_seconds": 24.53840512901661,
+      "completion_seconds": [
+        24.538
+      ],
+      "median_wire_received_bytes": 795461844,
+      "median_wasted_payload_bytes": 0,
+      "median_connections": 135,
+      "median_cpu_seconds": 11.337471028,
+      "cpu_seconds": [
+        11.34
+      ],
+      "transport_totals": {
+        "tcp": {
+          "connections": 60,
+          "wire_received_bytes": 792316116,
+          "wire_sent_bytes": 888284
+        }
+      },
+      "family_totals": {
+        "ipv4": {
+          "connections": 37,
+          "wire_received_bytes": 226843651,
+          "wire_sent_bytes": 276691,
+          "candidates": 215
+        },
+        "ipv6": {
+          "connections": 23,
+          "wire_received_bytes": 565472465,
+          "wire_sent_bytes": 611593,
+          "candidates": 148
+        }
+      },
+      "peer_failure_phases_total": {
+        "connect": 74,
+        "unchoke": 3,
+        "piece": 1
+      }
+    },
+    {
+      "torrent": "debian-13.8.0-amd64-netinst.iso.torrent",
+      "variant": "flownet@native",
+      "attempts": 1,
+      "completed": 1,
+      "outcomes": {
+        "ok": 1
+      },
+      "median_completion_seconds": 23.652609047014266,
+      "completion_seconds": [
+        23.653
+      ],
+      "median_wire_received_bytes": 795473550,
+      "median_wasted_payload_bytes": 0,
+      "median_connections": 134,
+      "median_cpu_seconds": 12.301947653,
+      "cpu_seconds": [
+        12.3
+      ],
+      "transport_totals": {
+        "tcp": {
+          "connections": 82,
+          "wire_received_bytes": 792852110,
+          "wire_sent_bytes": 892145
+        }
+      },
+      "family_totals": {
+        "ipv4": {
+          "connections": 64,
+          "wire_received_bytes": 531937224,
+          "wire_sent_bytes": 616158,
+          "candidates": 364
+        },
+        "ipv6": {
+          "connections": 18,
+          "wire_received_bytes": 260914886,
+          "wire_sent_bytes": 275987,
+          "candidates": 136
+        }
+      },
+      "peer_failure_phases_total": {
+        "connect": 52,
+        "unchoke": 8,
+        "piece": 2
+      }
+    }
+  ],
+  "paired_vs_baseline": {
+    "flownet@native": {
+      "pairs": 1,
+      "median_ratio": 0.9639016440822027,
+      "ratios": [
+        0.964
+      ]
+    }
+  },
+  "paired_cpu_vs_baseline": {
+    "flownet@native": {
+      "pairs": 1,
+      "median_ratio": 1.085069820475664,
+      "ratios": [
+        1.085
+      ]
+    }
+  },
+  "trials": [
+    {
+      "round": 0,
+      "torrent": "debian-13.8.0-amd64-netinst.iso.torrent",
+      "policy": "flownet",
+      "native_mode": "require",
+      "variant": "flownet@native",
+      "position": 0,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 23.848,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 23.652609047014266,
+        "elapsed_seconds": 23.652609047014266,
+        "cpu_seconds": 12.301947653,
+        "verified_bytes": 794820608,
+        "payload_received_bytes": 794820608,
+        "wasted_payload_bytes": 0,
+        "wire_sent_bytes": 892145,
+        "wire_received_bytes": 795473550,
+        "protocol_overhead_bytes": 1545087,
+        "uploaded_bytes": 0,
+        "connections": 134,
+        "peer_failures": 62,
+        "peer_retries": 0,
+        "hash_failures": 0,
+        "peers_banned": 0,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 1,
+        "tracker_failures": 1,
+        "dht_requests": 80,
+        "dht_failures": 31,
+        "dht_peers": 331,
+        "pex_peers": 173,
+        "policy_seconds": 0.1895562105346471,
+        "peer_failure_phases": {
+          "connect": 52,
+          "unchoke": 8,
+          "piece": 2
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 48,
+          "accepted_slots": 48,
+          "deferrals": 155,
+          "abandons": 5,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "predictive_races": 0,
+          "mid_splits": 0,
+          "locality_hits": 2534,
+          "bufferbloat_events": 0,
+          "congestion_scale": 1.0,
+          "sbd_correlation": null,
+          "isolated_congestion_peers": 0,
+          "evictions": 0,
+          "active_evictions": 0,
+          "tail_stops": 22,
+          "rotations": 0,
+          "learned_peers": 36,
+          "net_updates": 1031,
+          "window_updates": 863,
+          "hazard_updates": 1066,
+          "net_ema_log_error": 0.1274,
+          "connect_timeout_s": 1.97,
+          "epochs": [
+            [
+              12,
+              2906958
+            ],
+            [
+              18,
+              15236405
+            ],
+            [
+              27,
+              26629908
+            ],
+            [
+              40,
+              19712180
+            ],
+            [
+              27,
+              26895627
+            ],
+            [
+              27,
+              53329319
+            ],
+            [
+              40,
+              42310406
+            ],
+            [
+              27,
+              56839531
+            ],
+            [
+              27,
+              70262943
+            ],
+            [
+              40,
+              77769313
+            ],
+            [
+              48,
+              41679055
+            ],
+            [
+              40,
+              24369419
+            ],
+            [
+              40,
+              27284858
+            ],
+            [
+              48,
+              40856045
+            ],
+            [
+              40,
+              49054706
+            ],
+            [
+              40,
+              53382461
+            ],
+            [
+              48,
+              63627682
+            ],
+            [
+              48,
+              60617671
+            ],
+            [
+              48,
+              20264973
+            ],
+            [
+              48,
+              7832569
+            ],
+            [
+              48,
+              4136922
+            ],
+            [
+              48,
+              1231630
+            ]
+          ],
+          "median_window": 256
+        },
+        "transport_stats": {
+          "tcp": {
+            "connections": 82,
+            "wire_received_bytes": 792852110,
+            "wire_sent_bytes": 892145
+          }
+        },
+        "family_stats": {
+          "ipv4": {
+            "connections": 64,
+            "wire_received_bytes": 531937224,
+            "wire_sent_bytes": 616158,
+            "candidates": 364
+          },
+          "ipv6": {
+            "connections": 18,
+            "wire_received_bytes": 260914886,
+            "wire_sent_bytes": 275987,
+            "candidates": 136
+          }
+        },
+        "native_core": true,
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "ipv6 get_peers <address>: no reply within 2s",
+          "ipv6 get_peers <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 42549,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "pcp: PCP gateway did not reply",
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "round": 0,
+      "torrent": "debian-13.8.0-amd64-netinst.iso.torrent",
+      "policy": "flownet",
+      "native_mode": "off",
+      "variant": "flownet@python",
+      "position": 1,
+      "outcome": "ok",
+      "complete": true,
+      "exit_code": 0,
+      "wall_seconds": 24.735,
+      "metrics": {
+        "complete": true,
+        "completion_seconds": 24.53840512901661,
+        "elapsed_seconds": 24.53840512901661,
+        "cpu_seconds": 11.337471028,
+        "verified_bytes": 794820608,
+        "payload_received_bytes": 794820608,
+        "wasted_payload_bytes": 0,
+        "wire_sent_bytes": 888284,
+        "wire_received_bytes": 795461844,
+        "protocol_overhead_bytes": 1529520,
+        "uploaded_bytes": 0,
+        "connections": 135,
+        "peer_failures": 78,
+        "peer_retries": 0,
+        "hash_failures": 0,
+        "peers_banned": 0,
+        "endgame_duplicate_bytes": 0,
+        "tracker_requests": 1,
+        "tracker_failures": 1,
+        "dht_requests": 80,
+        "dht_failures": 34,
+        "dht_peers": 348,
+        "pex_peers": 19,
+        "policy_seconds": 0.14335018070414662,
+        "peer_failure_phases": {
+          "connect": 74,
+          "unchoke": 3,
+          "piece": 1
+        },
+        "incoming_peers": 0,
+        "policy_diagnostics": {
+          "slots": 48,
+          "accepted_slots": 48,
+          "deferrals": 301,
+          "abandons": 6,
+          "explorer_cuts": 0,
+          "tail_stalls": 0,
+          "predictive_races": 0,
+          "mid_splits": 0,
+          "locality_hits": 2626,
+          "bufferbloat_events": 0,
+          "congestion_scale": 1.0,
+          "sbd_correlation": null,
+          "isolated_congestion_peers": 0,
+          "evictions": 0,
+          "active_evictions": 0,
+          "tail_stops": 16,
+          "rotations": 0,
+          "learned_peers": 22,
+          "net_updates": 681,
+          "window_updates": 562,
+          "hazard_updates": 702,
+          "net_ema_log_error": 0.3105,
+          "connect_timeout_s": 1.8,
+          "epochs": [
+            [
+              12,
+              1678809
+            ],
+            [
+              18,
+              4137091
+            ],
+            [
+              27,
+              13585668
+            ],
+            [
+              40,
+              15891664
+            ],
+            [
+              48,
+              19118164
+            ],
+            [
+              48,
+              32197856
+            ],
+            [
+              48,
+              51817600
+            ],
+            [
+              48,
+              53043077
+            ],
+            [
+              48,
+              59270263
+            ],
+            [
+              48,
+              36940359
+            ],
+            [
+              48,
+              40483793
+            ],
+            [
+              48,
+              38497859
+            ],
+            [
+              48,
+              65089837
+            ],
+            [
+              48,
+              60348482
+            ],
+            [
+              48,
+              49732365
+            ],
+            [
+              48,
+              43199928
+            ],
+            [
+              48,
+              30983251
+            ],
+            [
+              48,
+              23354061
+            ],
+            [
+              48,
+              38207079
+            ],
+            [
+              48,
+              40811869
+            ],
+            [
+              48,
+              42205081
+            ],
+            [
+              48,
+              22494937
+            ],
+            [
+              48,
+              5536382
+            ]
+          ],
+          "median_window": 37
+        },
+        "transport_stats": {
+          "tcp": {
+            "connections": 60,
+            "wire_received_bytes": 792316116,
+            "wire_sent_bytes": 888284
+          }
+        },
+        "family_stats": {
+          "ipv4": {
+            "connections": 37,
+            "wire_received_bytes": 226843651,
+            "wire_sent_bytes": 276691,
+            "candidates": 215
+          },
+          "ipv6": {
+            "connections": 23,
+            "wire_received_bytes": 565472465,
+            "wire_sent_bytes": 611593,
+            "candidates": 148
+          }
+        },
+        "native_core": false,
+        "dht_errors": [
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "get_peers <address>: no reply within 2s",
+          "ipv6 get_peers <address>: no reply within 2s",
+          "ipv6 get_peers <address>: no reply within 2s"
+        ],
+        "port_mapping": {
+          "mapped": false,
+          "method": null,
+          "internal_port": 33233,
+          "external_port": null,
+          "lifetime": null,
+          "errors": [
+            "pcp: PCP gateway did not reply",
+            "natpmp: NAT-PMP gateway did not reply",
+            "upnp: no UPnP gateway answered"
+          ]
+        }
+      },
+      "stderr_tail": ""
+    }
+  ]
+}
