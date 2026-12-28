@@ -1882,7 +1882,7 @@ class NeuralPolicy:
         h_eff = h_rate * max(0.15, 1.0 - 0.55 * h_hazard)
         owner_eta = remaining_bytes / max(o_lcl, 1.0)
         helper_eta = remaining_bytes / max(h_eff, 1.0)
-        if owner_eta > max(0.20, 2.0 * helper_eta) or (o_hazard > 0.35 and owner_eta > 1.25 * helper_eta):
+        if owner_eta > max(0.12, 2.0 * helper_eta) or (o_hazard > 0.30 and owner_eta > 1.25 * helper_eta):
             self.predictive_races += 1
             return True
         return False

@@ -257,6 +257,11 @@ class PredictiveEndgameTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(policy.should_race_endgame(slow, fast, 256 * 1024, ctx))
         self.assertFalse(policy.should_race_endgame(fast, slow, 256 * 1024, ctx))
+        # Fast-link 256 KiB tail piece: owner ETA (~0.16s) < old 0.20s floor,
+        # still > 0.12s and > 2x helper ETA (~0.05s), so racing triggers now.
+        policy._state(slow).drain_rate = policy._state(slow).short_rate = policy._state(slow).verified_rate = 1280 * 1024
+        policy._state(fast).drain_rate = policy._state(fast).short_rate = policy._state(fast).verified_rate = 5 * 1024 * 1024
+        self.assertTrue(policy.should_race_endgame(slow, fast, 256 * 1024, ctx))
 
     async def test_predictive_endgame_races_slow_straggler_before_silence_delay(self):
         tmp = tempfile.TemporaryDirectory()
