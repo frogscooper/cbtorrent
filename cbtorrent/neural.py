@@ -1469,8 +1469,13 @@ class NeuralPolicy:
                     # Queue delay: back off gently instead of collapsing to the
                     # self-consistent estimate (which would lose the ramp).
                     st.probe_window = max(win, prev * 3 // 4)
-                else:
+                elif st.last_inflight == 0 or st.last_inflight >= max(1, int(prev * 0.65)):
+                    # Only double the probe window when the peer is actually
+                    # filling the current window (avoid burst spikes when
+                    # application-limited on a home link).
                     st.probe_window = min(eff_cap, max(win, prev * 2))
+                else:
+                    st.probe_window = max(win, prev)
                 win = max(win, st.probe_window)
             elif st.snubbed or st.isolated_congestion or self.congestion_scale < 0.95:
                 st.probe_window = 0

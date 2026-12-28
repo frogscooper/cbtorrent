@@ -98,6 +98,21 @@ class MaxPiecesTests(unittest.TestCase):
         policy.pipeline_for(peer)
         self.assertLess(st.probe_window, grown)
 
+    def test_under_utilized_peer_holds_probe_window_instead_of_doubling(self):
+        policy = FlowNetPolicy()
+        peer, st = self.proven_peer(policy, rate=50 * MIB, rtt=0.012)
+        st.last_inflight = 4  # far below the BDP window (~60 blocks)
+        first = policy.pipeline_for(peer)
+        for _ in range(4):
+            st.blocks_seen += max(16, st.cached_window or 16)
+            win = policy.pipeline_for(peer)
+        self.assertEqual(win, first)
+        # Once the peer actually fills the window, upward probing resumes.
+        st.last_inflight = first
+        st.blocks_seen += max(16, st.cached_window or 16)
+        grown = policy.pipeline_for(peer)
+        self.assertGreater(grown, first)
+
 
 class FlowNetBugFixTests(unittest.TestCase):
     def test_context_free_features_match_context_features_without_skew(self):
