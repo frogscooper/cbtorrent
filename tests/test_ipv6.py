@@ -145,7 +145,8 @@ class NoIpv6FilterTests(unittest.IsolatedAsyncioTestCase):
 
                 with mock.patch.object(client, "LsdDiscovery", FakeLsd):
                     report = await download(torrent, [], root / "out.bin", use_trackers=False,
-                                            use_dht=False, use_pex=False, use_lsd=True, ipv6=False,
+                                            use_dht=False, use_pex=False, use_lsd=True,
+                                            port_mapping=False, listen_host="127.0.0.1", ipv6=False,
                                             timeout=5, piece_timeout=10, transport="tcp")
             finally:
                 await seeder.close()
@@ -256,7 +257,8 @@ class Ipv6NetworkTests(unittest.IsolatedAsyncioTestCase):
 
         out = self.root / "out.bin"
         report = await download(torrent, [("::1", port)], out, use_trackers=False, use_dht=False,
-                                use_pex=False, timeout=5, piece_timeout=10, transport="tcp")
+                                use_pex=False, use_lsd=False, port_mapping=False, listen_host="::1",
+                                timeout=5, piece_timeout=10, transport="tcp")
         self.assertTrue(report["complete"])
         self.assertEqual(out.read_bytes(), payload)
         self.assertEqual(report["native_core"], native.active())

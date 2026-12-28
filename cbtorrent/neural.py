@@ -28,8 +28,12 @@ from . import native
 
 BLOCK_SIZE = 16 * 1024
 FEATURE_DIM = 12
-HIDDEN_DIM = 16
-PHI_DIM = HIDDEN_DIM + 1  # bias + hidden activations
+HIDDEN_DIM = 8
+LINEAR_DIM = 1 + FEATURE_DIM  # bias + direct linear skip x
+PHI_DIM = LINEAR_DIM + HIDDEN_DIM  # 21: bias + x + hidden activations
+REPLAY_CAP = 32
+REPLAY_BATCH = 8
+REPLAY_STRIDE = 4
 
 try:  # Python >= 3.12: C-speed dot product for the tiny dense layers.
     from math import sumprod as _dot
@@ -72,12 +76,13 @@ class OnlineFlowNet:
                  weight_decay=1e-3):
         self.input_dim = input_dim
         self.hidden_dim = hidden_dim
-        self.phi_dim = hidden_dim + 1
+        self.linear_dim = 1 + input_dim
+        self.phi_dim = self.linear_dim + hidden_dim
         self.forgetting = forgetting
+        self.prior_cov = 1.0 / prior_lambda
         self.noise_var = noise_var
         self.lr = lr
         self.weight_decay = weight_decay
-        self.max_diag = 2.0
 
         rng = random.Random(seed)
         scale = math.sqrt(2.0 / (input_dim + hidden_dim))
@@ -101,9 +106,21 @@ class OnlineFlowNet:
         self.w_win = [0.0] * self.phi_dim
         self.base_eta = 0.45  # exp(0.45) ~= 1.57x BDP base headroom
 
-        # Head 3: Online logistic stall/choke hazard predictor (reuses phi; zero extra encode).
+        # Head 3: Online calibrated logistic stall/choke hazard predictor (reuses phi).
         self.w_hazard = [0.0] * self.phi_dim
         self.hazard_bias = -2.2  # sigmoid(-2.2) ~= 0.10 prior hazard
+
+        # Circular replay buffer for mini-batch Adam encoder updates.
+        self.replay_x = [[0.0] * input_dim for _ in range(REPLAY_CAP)]
+        self.replay_target = [0.0] * REPLAY_CAP
+        self.replay_weight = [1.0] * REPLAY_CAP
+        self.replay_head = 0
+        self.replay_len = 0
+
+        # Multi-task auxiliary encoder gradient accumulator (hazard + window heads).
+        self.aux_gw1 = [[0.0] * input_dim for _ in range(hidden_dim)]
+        self.aux_gb1 = [0.0] * hidden_dim
+        self.aux_count = 0
 
         # Diagnostics.
         self.updates = 0
@@ -117,13 +134,13 @@ class OnlineFlowNet:
                 w1_flat, prior_lambda, noise_var, forgetting, lr, weight_decay)
 
     def encode(self, x: list[float]) -> tuple[list[float], list[float]]:
-        """Forward through hidden layer; returns (phi, h)."""
+        """Forward through wide-and-deep encoder; returns (phi=[1, x, h], h)."""
         if self._native is not None:
             return self._native.encode(x)
         h = [0.0] * self.hidden_dim
         for j in range(self.hidden_dim):
             h[j] = math.tanh(self.b1[j] + _dot(self.w1[j], x))
-        phi = [1.0] + h
+        phi = [1.0] + list(x) + h
         return phi, h
 
     def predict_rate_fast(self, x: list[float]) -> tuple[float, list[float]]:
@@ -160,49 +177,168 @@ class OnlineFlowNet:
         logit = _clamp(self.hazard_bias + _dot(self.w_hazard, phi), -6.0, 6.0)
         return 1.0 / (1.0 + math.exp(-logit))
 
+    def get_linear_priors(self) -> tuple[list[float], list[float]]:
+        """Return canonical bias+linear-skip weights of the window and hazard heads."""
+        if self._native is not None:
+            return self._native.get_linear_priors()
+        return list(self.w_win[:self.linear_dim]), list(self.w_hazard[:self.linear_dim])
+
+    def set_linear_priors(self, win_linear: list[float] | None = None,
+                          hazard_linear: list[float] | None = None):
+        """Seed bounded canonical bias+linear-skip weights for window/hazard heads."""
+        if self._native is not None:
+            self._native.set_linear_priors(win_linear, hazard_linear)
+            return
+        if win_linear is not None and len(win_linear) == self.linear_dim:
+            for i, v in enumerate(win_linear):
+                if math.isfinite(v):
+                    self.w_win[i] = _clamp(float(v), -0.4, 0.4)
+        if hazard_linear is not None and len(hazard_linear) == self.linear_dim:
+            for i, v in enumerate(hazard_linear):
+                if math.isfinite(v):
+                    self.w_hazard[i] = _clamp(float(v), -0.4, 0.4)
+
     def update_hazard(self, phi: list[float], stalled: bool) -> float:
-        """Online L2-regularized logistic SGD update for stall/choke hazard."""
+        """Online calibrated L2-regularized logistic SGD update for stall/choke hazard."""
         if self._native is not None:
             p = self._native.update_hazard(phi, stalled)
             self.hazard_updates += 1
             return p
         p = self.predict_hazard(phi)
         y = 1.0 if stalled else 0.0
-        # Upweight rare stall positives slightly so hazard reacts promptly.
-        err = (y - p) * (2.5 if stalled else 1.0)
-        lr = 0.08
+        # Unbiased logistic gradient keeps predicted hazard calibrated.
+        err = y - p
+        lr = 0.12
         for i in range(self.phi_dim):
-            self.w_hazard[i] = _clamp(0.992 * self.w_hazard[i] + lr * err * phi[i], -2.5, 2.5)
+            decay = 1.0 if i == 0 else 0.992
+            self.w_hazard[i] = _clamp(decay * self.w_hazard[i] + lr * err * phi[i], -2.5, 2.5)
+        # Accumulate multi-task encoder gradient (phi[1..1+input_dim]=x, tail=h).
+        g_logit = _clamp(-err, -1.0, 1.0) * 0.25
+        lin = self.linear_dim
+        for j in range(self.hidden_dim):
+            hj = phi[lin + j]
+            dz = g_logit * self.w_hazard[lin + j] * (1.0 - hj * hj)
+            self.aux_gb1[j] += dz
+            aux_row = self.aux_gw1[j]
+            for k in range(self.input_dim):
+                aux_row[k] += dz * phi[1 + k]
+        self.aux_count += 1
         self.hazard_updates += 1
         return p
 
-    def update_rate(self, x: list[float], residual_target: float) -> float:
-        """Online Bayesian RLS update on rate head + Huber-Adam update on encoder."""
+    def _step_encoder(self):
+        """Mini-batch replay + multi-task Adam step on (W1, b1) with hidden drift inflation."""
+        n = min(self.replay_len, REPLAY_BATCH)
+        if n == 0:
+            return
+        lin = self.linear_dim
+        gw1 = [[0.0] * self.input_dim for _ in range(self.hidden_dim)]
+        gb1 = [0.0] * self.hidden_dim
+        w_sum = 0.0
+
+        for m in range(n):
+            idx = (self.replay_head + REPLAY_CAP - 1 - m) % REPLAY_CAP
+            xm = self.replay_x[idx]
+            wm = self.replay_weight[idx]
+            phi_m, _ = self.encode(xm)
+            pred_m = _dot(self.w_rate, phi_m)
+            g_out = _clamp(pred_m - self.replay_target[idx], -1.0, 1.0) * wm
+            w_sum += wm
+            for j in range(self.hidden_dim):
+                hj = phi_m[lin + j]
+                dz = g_out * self.w_rate[lin + j] * (1.0 - hj * hj)
+                gb1[j] += dz
+                g_row = gw1[j]
+                for k in range(self.input_dim):
+                    g_row[k] += dz * xm[k]
+
+        inv_w = 1.0 / max(w_sum, 1e-9)
+        for j in range(self.hidden_dim):
+            gb1[j] *= inv_w
+            g_row = gw1[j]
+            for k in range(self.input_dim):
+                g_row[k] *= inv_w
+
+        if self.aux_count > 0:
+            inv_aux = 1.0 / float(self.aux_count)
+            for j in range(self.hidden_dim):
+                gb1[j] += self.aux_gb1[j] * inv_aux
+                self.aux_gb1[j] = 0.0
+                g_row = gw1[j]
+                aux_row = self.aux_gw1[j]
+                for k in range(self.input_dim):
+                    g_row[k] += aux_row[k] * inv_aux
+                    aux_row[k] = 0.0
+            self.aux_count = 0
+
+        self.adam_step += 1
+        b1, b2 = 0.9, 0.999
+        bc1 = 1.0 - b1 ** self.adam_step
+        bc2 = 1.0 - b2 ** self.adam_step
+        step_lr = self.lr * math.sqrt(bc2) / bc1
+        wd = self.weight_decay
+
+        sq_drift = 0.0
+        for j in range(self.hidden_dim):
+            db = gb1[j]
+            mb = b1 * self.m_b1[j] + (1.0 - b1) * db
+            vb = b2 * self.v_b1[j] + (1.0 - b2) * db * db
+            self.m_b1[j], self.v_b1[j] = mb, vb
+            self.b1[j] = _clamp(self.b1[j] - step_lr * mb / (math.sqrt(vb) + 1e-8), -3.0, 3.0)
+
+            w_row = self.w1[j]
+            m_row = self.m_w1[j]
+            v_row = self.v_w1[j]
+            g_row = gw1[j]
+            for k in range(self.input_dim):
+                wjk = w_row[k]
+                grad = g_row[k] + wd * wjk
+                mk = b1 * m_row[k] + (1.0 - b1) * grad
+                vk = b2 * v_row[k] + (1.0 - b2) * grad * grad
+                m_row[k], v_row[k] = mk, vk
+                w_new = _clamp(wjk - step_lr * mk / (math.sqrt(vk) + 1e-8), -3.0, 3.0)
+                diff = w_new - wjk
+                sq_drift += diff * diff
+                w_row[k] = w_new
+
+        # Inflate only hidden-unit covariance diagonals proportionally to encoder
+        # drift; the linear-skip block (0..linear_dim) does not drift with W1.
+        rms_drift = math.sqrt(sq_drift / float(self.hidden_dim * self.input_dim))
+        if rms_drift > 0.0:
+            inflate = min(0.25 * self.prior_cov, 0.5 * rms_drift * self.prior_cov)
+            cov = self.cov
+            for i in range(lin, self.phi_dim):
+                cov[i][i] = min(self.prior_cov, cov[i][i] + inflate)
+
+    def update_rate(self, x: list[float], residual_target: float,
+                    sample_weight: float = 1.0) -> float:
+        """Online heteroscedastic Bayesian RLS update + mini-batch replay Adam on encoder."""
         if self._native is not None:
-            abs_err = self._native.update_rate(x, residual_target)
+            abs_err = self._native.update_rate(x, residual_target, sample_weight)
             self.updates += 1
             self.ema_abs_error = abs_err if self.updates == 1 else 0.85 * self.ema_abs_error + 0.15 * abs_err
             return abs_err
         target = _clamp(residual_target, -2.5, 2.5)
-        phi, h = self.encode(x)
-        pred = 0.0
-        for i in range(self.phi_dim):
-            pred += self.w_rate[i] * phi[i]
+        w = _clamp(sample_weight, 0.25, 4.0) if math.isfinite(sample_weight) else 1.0
+        phi, _ = self.encode(x)
+        pred = _dot(self.w_rate, phi)
         err = target - pred
 
-        # 1. Exponentially-forgotten Sherman-Morrison update on (w_rate, cov).
+        # 1. Prior-anchored stabilized Kalman forgetting + weighted Sherman-Morrison update.
         cov = self.cov
-        max_d = max(cov[i][i] for i in range(self.phi_dim))
-        inv_gamma = 1.0 / self.forgetting if max_d < self.max_diag else 1.0
-        if inv_gamma != 1.0:
+        forget_alpha = 1.0 - 0.25 * (1.0 - self.forgetting)
+        if forget_alpha < 1.0:
+            prior_inject = (1.0 - forget_alpha) * self.prior_cov
             for i in range(self.phi_dim):
                 row = cov[i]
                 for j in range(self.phi_dim):
-                    row[j] *= inv_gamma
+                    row[j] *= forget_alpha
+                row[i] += prior_inject
 
         p_phi = [_dot(cov[i], phi) for i in range(self.phi_dim)]
 
-        denom = self.noise_var + _dot(phi, p_phi)
+        eff_noise_var = self.noise_var / w
+        denom = eff_noise_var + _dot(phi, p_phi)
         inv_denom = 1.0 / max(denom, 1e-9)
         gain = [v * inv_denom for v in p_phi]
 
@@ -222,42 +358,25 @@ class OnlineFlowNet:
                 avg = 0.5 * (cov[i][j] + cov[j][i])
                 cov[i][j] = cov[j][i] = avg
 
-        # 2. Backpropagate clipped residual error into hidden layer via Adam.
-        self.adam_step += 1
-        g_out = _clamp(-err, -1.0, 1.0)
-        b1, b2 = 0.9, 0.999
-        bc1 = 1.0 - b1 ** self.adam_step
-        bc2 = 1.0 - b2 ** self.adam_step
-        step_lr = self.lr * math.sqrt(bc2) / bc1
-        wd = self.weight_decay
-
-        for j in range(self.hidden_dim):
-            hj = h[j]
-            dz = g_out * self.w_rate[j + 1] * (1.0 - hj * hj)
-            # Bias update.
-            mb = b1 * self.m_b1[j] + (1.0 - b1) * dz
-            vb = b2 * self.v_b1[j] + (1.0 - b2) * dz * dz
-            self.m_b1[j], self.v_b1[j] = mb, vb
-            self.b1[j] = _clamp(self.b1[j] - step_lr * mb / (math.sqrt(vb) + 1e-8), -3.0, 3.0)
-            # Weight row update.
-            w_row = self.w1[j]
-            m_row = self.m_w1[j]
-            v_row = self.v_w1[j]
-            for k in range(self.input_dim):
-                grad = dz * x[k] + wd * w_row[k]
-                mk = b1 * m_row[k] + (1.0 - b1) * grad
-                vk = b2 * v_row[k] + (1.0 - b2) * grad * grad
-                m_row[k], v_row[k] = mk, vk
-                w_row[k] = _clamp(w_row[k] - step_lr * mk / (math.sqrt(vk) + 1e-8), -3.0, 3.0)
+        # 2. Push into circular replay buffer; step encoder every REPLAY_STRIDE updates.
+        self.replay_x[self.replay_head] = list(x)
+        self.replay_target[self.replay_head] = target
+        self.replay_weight[self.replay_head] = w
+        self.replay_head = (self.replay_head + 1) % REPLAY_CAP
+        if self.replay_len < REPLAY_CAP:
+            self.replay_len += 1
 
         self.updates += 1
+        if self.updates % REPLAY_STRIDE == 0:
+            self._step_encoder()
+
         abs_err = abs(err)
         self.ema_abs_error = abs_err if self.updates == 1 else 0.85 * self.ema_abs_error + 0.15 * abs_err
         return abs_err
 
     def update_window(self, phi: list[float], queue_inflation: float,
                       utilization: float, rate_gain: float):
-        """Online Kleinrock-power gradient for pipeline headroom."""
+        """Online Kleinrock-power gradient for pipeline headroom + multi-task encoder signal."""
         if self._native is not None:
             if self._native.update_window(phi, queue_inflation, utilization, rate_gain):
                 self.window_updates += 1
@@ -275,7 +394,18 @@ class OnlineFlowNet:
             return
         lr = 0.04
         for i in range(self.phi_dim):
-            self.w_win[i] = _clamp(0.995 * self.w_win[i] + lr * signal * phi[i], -1.0, 1.0)
+            decay = 1.0 if i == 0 else 0.995
+            self.w_win[i] = _clamp(decay * self.w_win[i] + lr * signal * phi[i], -1.0, 1.0)
+        g_win = _clamp(-signal, -1.0, 1.0) * 0.20
+        lin = self.linear_dim
+        for j in range(self.hidden_dim):
+            hj = phi[lin + j]
+            dz = g_win * self.w_win[lin + j] * (1.0 - hj * hj)
+            self.aux_gb1[j] += dz
+            aux_row = self.aux_gw1[j]
+            for k in range(self.input_dim):
+                aux_row[k] += dz * phi[1 + k]
+        self.aux_count += 1
         self.window_updates += 1
 
 
@@ -364,6 +494,15 @@ class PeerTelemetry:
     # Verified piece accumulator to average out overlapping out-of-order completions.
     accum_verified_bytes: int = 0
     accum_verified_seconds: float = 0.0
+    # Window-averaged in-flight depth / utilization across a verified window.
+    accum_inflight_sum: float = 0.0
+    accum_util_sum: float = 0.0
+    accum_util_samples: int = 0
+    # Cached peer piece availability fraction from last SchedulingContext.
+    avail_frac: float = 1.0
+    # Rolling per-epoch unexplained queuing delay (epoch_seq, excess_s) for RFC 8382 SBD.
+    queue_history: deque = field(default_factory=lambda: deque(maxlen=10))
+    isolated_congestion: bool = False
 
     def start_stream(self, now: float):
         self.arrivals.clear()
@@ -375,11 +514,16 @@ class PeerTelemetry:
         self._last_rate_update = 0.0
         self.accum_verified_bytes = 0
         self.accum_verified_seconds = 0.0
+        self.accum_inflight_sum = 0.0
+        self.accum_util_sum = 0.0
+        self.accum_util_samples = 0
         self.pending_depth = 0
         self.snubbed = 0
         self.oldest_pending = 0.0
         self.choke_events = 0
         self.max_pending = 0
+        self.queue_history.clear()
+        self.isolated_congestion = False
 
     def _record_rtt(self, rtt: float):
         if self.min_rtt is None:
@@ -400,6 +544,9 @@ class PeerTelemetry:
         self.last_inflight = inflight
         self.pending_depth = inflight
         self.last_active_at = now
+        self.accum_inflight_sum += inflight * blocks
+        self.accum_util_sum += min(1.0, inflight / max(1, self.last_window)) * blocks
+        self.accum_util_samples += blocks
 
         if rtt is not None and math.isfinite(rtt) and rtt > 0.0:
             self._record_rtt(rtt)
@@ -455,8 +602,12 @@ class PeerTelemetry:
         if blocks:
             self.blocks_seen += blocks
             self.stream_bytes += int(stats.bytes)
-            self.last_inflight = int(stats.pending)
+            inflight = int(stats.pending)
+            self.last_inflight = inflight
             self.last_active_at = now
+            self.accum_inflight_sum += inflight * blocks
+            self.accum_util_sum += min(1.0, inflight / max(1, self.last_window)) * blocks
+            self.accum_util_samples += blocks
             min_rtt = float(stats.min_rtt)
             if math.isfinite(min_rtt) and min_rtt > 0.0:
                 self.min_rtt = min_rtt
@@ -559,7 +710,7 @@ class NeuralPolicy:
     abandon_min_elapsed = 0.25
     abandon_interval = 0.20
 
-    def __init__(self, *, start_slots=32, max_slots=64, epoch_seconds=1.0, min_gain=0.05,
+    def __init__(self, *, start_slots=12, max_slots=48, epoch_seconds=1.0, min_gain=0.05,
                  initial_window=16, max_window=120, exploration_beta=0.35,
                  pandora_margin=1.5, priors=None, seed=2026, clock=None):
         if not 1 <= start_slots <= max_slots <= 128:
@@ -608,8 +759,14 @@ class NeuralPolicy:
         self._last_context_unexplored = 0
         self._last_max_connections = max_slots
         self._last_remaining_bytes = 0
+        self._last_total_pieces = 0
+        self._last_active_ratio = 0.5
+        self._last_rem_frac = 0.5
         self.congestion_scale = 1.0
         self.bufferbloat_events = 0
+        self._epoch_seq = 0
+        self.sbd_correlation: float | None = None
+        self.isolated_congestion_peers = 0
         self._active_peers_snapshot: tuple = ()
 
         # Swarm statistics for Pandora's Box option pricing.
@@ -629,6 +786,9 @@ class NeuralPolicy:
         self.active_evictions = 0
         self.explorer_cuts = 0
         self.tail_stalls = 0
+        self.predictive_races = 0
+        self.locality_hits = 0
+        self.mid_splits = 0
         self._last_active_evict = 0.0
 
         # Apply opt-in non-identifying local network priors if provided.
@@ -644,6 +804,10 @@ class NeuralPolicy:
             for key, pair in loaded.get("source_yield", {}).items():
                 self.discovery.buckets[key] = list(pair)
                 self.discovery.total_attempts += int(pair[1])
+            win_lin = loaded.get("win_linear")
+            haz_lin = loaded.get("hazard_linear")
+            if win_lin is not None or haz_lin is not None:
+                self.net.set_linear_priors(win_lin, haz_lin)
 
     # Internal helpers --------------------------------------------------------------
 
@@ -708,16 +872,45 @@ class NeuralPolicy:
                 return self.goodput_bytes / span
         return self.recent_goodput
 
-    def _features(self, peer, now: float, context=None) -> tuple[list[float], float] | None:
+    def update_context_scalars(self, peer, active_count: int, unclaimed_count: int,
+                               total_pieces: int, avail_count: int | None = None):
+        """O(1) scalar context refresh for hot paths that skip building SchedulingContext."""
+        self._last_active_ratio = _clamp(active_count / max(1, self.max_slots), 0.0, 1.0)
+        if total_pieces > 0:
+            self._last_total_pieces = total_pieces
+            self._last_rem_frac = _clamp(unclaimed_count / total_pieces, 0.0, 1.0)
+            if avail_count is not None and peer in self.peers:
+                self.peers[peer].avail_frac = _clamp(avail_count / total_pieces, 0.0, 1.0)
+
+    def _remember_context(self, context, peer=None):
+        """Cache lightweight scalar context signals so context-free calls match inference."""
+        if context is None:
+            return
+        self._last_context_unexplored = context.unexplored_count
+        self._last_max_connections = context.max_connections
+        self._last_remaining_bytes = self._remaining_bytes(context)
+        self._active_peers_snapshot = tuple(context.active)
+        self._last_active_ratio = _clamp(len(context.active) / max(1, self.max_slots), 0.0, 1.0)
+        if context.total_pieces > 0:
+            self._last_total_pieces = context.total_pieces
+            self._last_rem_frac = _clamp(context.unclaimed_count / context.total_pieces, 0.0, 1.0)
+            if peer is not None and peer in context.avail_counts:
+                self._state(peer).avail_frac = _clamp(
+                    context.avail_counts[peer] / context.total_pieces, 0.0, 1.0)
+
+    def _features(self, peer, now: float, context=None, *,
+                  allow_fallback: bool = False) -> tuple[list[float], float] | None:
         """Build dimensionless 12-D feature vector and log_prior for peer."""
         st = self.peers.get(peer)
         if st is None:
             return None
+        mu_log, _, _ = self._swarm_log_stats()
         prior = st.prior_rate(now)
         if prior is None or prior <= 0:
-            return None
+            if not allow_fallback:
+                return None
+            prior = math.exp(mu_log)
 
-        mu_log, _, _ = self._swarm_log_stats()
         log_prior = math.log(prior)
         short_r = st.short_rate or prior
         ver_r = st.verified_rate or prior
@@ -725,17 +918,23 @@ class NeuralPolicy:
         ewma_rtt = st.ewma_rtt if st.ewma_rtt is not None else min_rtt
         bdp_blocks = max(1.0, prior * min_rtt / BLOCK_SIZE)
 
-        avail_frac = 1.0
-        active_ratio = 0.5
-        rem_frac = 0.5
+        avail_frac = st.avail_frac
+        active_ratio = self._last_active_ratio
+        rem_frac = self._last_rem_frac
         if context is not None:
-            if context.total_pieces > 0 and peer in context.avail_counts:
-                avail_frac = _clamp(context.avail_counts[peer] / context.total_pieces, 0.0, 1.0)
-            active_ratio = _clamp(len(context.active) / max(1, self.max_slots), 0.0, 1.0)
             if context.total_pieces > 0:
+                self._last_total_pieces = context.total_pieces
                 rem_frac = _clamp(context.unclaimed_count / context.total_pieces, 0.0, 1.0)
+                self._last_rem_frac = rem_frac
+                if peer in context.avail_counts:
+                    avail_frac = _clamp(context.avail_counts[peer] / context.total_pieces, 0.0, 1.0)
+                    st.avail_frac = avail_frac
+            active_ratio = _clamp(len(context.active) / max(1, self.max_slots), 0.0, 1.0)
+            self._last_active_ratio = active_ratio
 
         staleness = max(0.0, now - st.last_active_at) if st.last_active_at > 0 else 0.0
+        expected_rtt = min_rtt + (max(0, st.last_inflight - 1) * BLOCK_SIZE) / max(prior, 32768.0)
+        pending_excess = max(0.0, st.oldest_pending - max(ewma_rtt, expected_rtt, 0.05))
         snub_frac = _clamp(st.snubbed / max(1, st.pending_depth), 0.0, 1.0)
         x = [
             math.tanh(0.5 * (math.log(max(short_r, 1.0)) - mu_log)),
@@ -746,8 +945,8 @@ class NeuralPolicy:
             math.tanh(0.5 * math.log(max(st.last_window, 1.0) / bdp_blocks)),
             math.tanh(st.jitter),
             2.0 * avail_frac - 1.0,
-            math.tanh(0.5 * st.failures + 2.0 * snub_frac),
-            math.tanh(0.5 * math.log(1.0 + staleness)),
+            math.tanh(0.5 * st.failures + 2.0 * snub_frac + 0.35 * st.choke_events),
+            math.tanh(0.5 * math.log(1.0 + max(staleness, pending_excess))),
             2.0 * active_ratio - 1.0,
             2.0 * rem_frac - 1.0,
         ]
@@ -830,11 +1029,20 @@ class NeuralPolicy:
         st.start_stream(now)
         self.live_peers_seen.add(peer)
         self.evicted_peers.discard(peer)
+        self._remember_context(context, peer)
         built = self._features(peer, now, context)
         if built is not None:
             x, log_prior = built
             _, phi = self.net.predict_rate_fast(x)
             st.pending_x, st.pending_phi, st.pending_log_prior = x, phi, log_prior
+        else:
+            # First stream of an unseen peer: snapshot causal features for hazard
+            # tracking so first-piece stalls/completions train w_hazard, while
+            # keeping pending_x None so w_rate never trains on a swarm-mean guess.
+            fb = self._features(peer, now, context, allow_fallback=True)
+            if fb is not None:
+                _, phi = self.net.predict_rate_fast(fb[0])
+                st.pending_x, st.pending_phi, st.pending_log_prior = None, phi, None
 
     def record_telemetry(self, peer, piece_index, size, rtt, inflight, now, piece_size=0):
         st = self._state(peer)
@@ -873,13 +1081,19 @@ class NeuralPolicy:
         self._maybe_end_epoch(now)
 
     def _check_shared_bottleneck(self, goodput: float) -> bool:
-        """Detect correlated unexplained cross-peer queuing delay (ISP bufferbloat).
+        """Detect shared local-link bufferbloat via RFC 8382 cross-peer delay correlation.
 
         Subtracts each peer's expected healthy pipelining serialization time
         (inflight * BLOCK_SIZE / rate) so full BDP pipelines never false-trigger.
+        Separates synchronized local ISP queuing (throttles globally) from
+        uncorrelated remote seeder congestion (damps/isolates only those peers).
         """
+        self._epoch_seq += 1
+        seq = self._epoch_seq
         checked = bloated = 0
+        excesses = []
         candidates = self._active_peers_snapshot or tuple(self.peers)
+        peer_metrics: list[tuple[object, PeerTelemetry, float, bool]] = []
         for peer in candidates:
             st = self.peers.get(peer)
             if st is None or st.min_rtt is None or st.ewma_rtt is None or st.blocks_seen < 4:
@@ -889,22 +1103,110 @@ class NeuralPolicy:
                 continue
             checked += 1
             expected_rtt = st.min_rtt + (max(0, st.last_inflight - 1) * BLOCK_SIZE) / max(rate, 32768.0)
-            excess = st.ewma_rtt - expected_rtt
-            if excess > 0.080 and st.ewma_rtt / max(expected_rtt, 0.01) > 1.50:
+            excess = max(0.0, st.ewma_rtt - expected_rtt)
+            is_bloated = excess > 0.080 and st.ewma_rtt / max(expected_rtt, 0.01) > 1.50
+            if is_bloated:
                 bloated += 1
-        if checked < 4:
-            return False
-        frac = bloated / checked
-        if frac >= 0.70 and (self.reference is None or goodput <= self.reference * 0.98):
+                excesses.append(excess)
+            st.queue_history.append((seq, excess))
+            peer_metrics.append((peer, st, excess, is_bloated))
+
+        # RFC 8382-inspired O(P*M) cross-peer queuing synchronization index:
+        # for K standardized peer queuing series z_i(t), the exact mean pairwise
+        # Pearson correlation is r_bar = (K * Var(mean_z) - 1) / (K - 1).
+        r_bar: float | None = None
+        peer_corr: dict = {}
+        group_recent_q = 0.0
+        group_mean_q = 0.0
+        min_common = 4
+        window_epochs = tuple(range(max(1, seq - 7), seq + 1))
+        if len(window_epochs) >= min_common and len(peer_metrics) >= 3:
+            aligned_raw: list[tuple[object, PeerTelemetry, list[float]]] = []
+            epoch_maps = []
+            for peer, st, _, _ in peer_metrics:
+                emap = dict(st.queue_history)
+                if seq in emap:
+                    epoch_maps.append((peer, st, emap))
+            common_epochs = [
+                e for e in window_epochs
+                if sum(1 for _, _, emap in epoch_maps if e in emap) >= 3
+            ]
+            if len(common_epochs) >= min_common:
+                m = len(common_epochs)
+                for peer, st, emap in epoch_maps:
+                    if all(e in emap for e in common_epochs):
+                        aligned_raw.append((peer, st, [emap[e] for e in common_epochs]))
+                z_series: list[tuple[object, PeerTelemetry, list[float], float, float]] = []
+                for peer, st, vals in aligned_raw:
+                    mu = sum(vals) / m
+                    var = sum((v - mu) ** 2 for v in vals) / m
+                    std = math.sqrt(var)
+                    if std >= 0.004:  # >= 4 ms variation needed for meaningful correlation
+                        z_series.append((peer, st, [(v - mu) / std for v in vals], mu, vals[-1]))
+                k = len(z_series)
+                if k >= 3:
+                    z_bar = [sum(entry[2][t] for entry in z_series) / k for t in range(m)]
+                    var_z_bar = sum(v * v for v in z_bar) / m
+                    r_bar = _clamp((k * var_z_bar - 1.0) / (k - 1), -1.0, 1.0)
+                    group_mean_q = sum(entry[3] for entry in z_series) / k
+                    group_recent_q = sum(entry[4] for entry in z_series) / k
+                    for peer, _, zs, _, _ in z_series:
+                        z_other = [(k * z_bar[t] - zs[t]) / (k - 1) for t in range(m)]
+                        var_other = sum(v * v for v in z_other) / m
+                        if var_other > 1e-12:
+                            cov = sum(zs[t] * z_other[t] for t in range(m)) / m
+                            peer_corr[peer] = _clamp(cov / math.sqrt(var_other), -1.0, 1.0)
+        self.sbd_correlation = r_bar
+
+        frac = bloated / checked if checked > 0 else 0.0
+        # Path A: Synchronized moderate-or-high queuing across >=3 peers (RFC 8382).
+        correlated_bloat = (
+            r_bar is not None
+            and r_bar >= 0.55
+            and group_recent_q > 0.020
+            and group_recent_q >= 0.90 * group_mean_q
+            and (self.reference is None or goodput <= self.reference * 1.01)
+        )
+        # Path B: Sustained pinned saturation fallback (flat queues or early epochs),
+        # suppressed when multi-epoch correlation proves congestion is independent.
+        uncorrelated_remote = r_bar is not None and r_bar < 0.20
+        saturated_bloat = (
+            checked >= 4
+            and frac >= 0.70
+            and not uncorrelated_remote
+            and (self.reference is None or goodput <= self.reference * 0.98)
+        )
+
+        if correlated_bloat or saturated_bloat:
             self.bufferbloat_events += 1
-            self.congestion_scale = max(0.75, self.congestion_scale * 0.90)
-            # Invalidate window caches so active streams drain excess queues promptly.
-            for peer in candidates:
-                st = self.peers.get(peer)
-                if st is not None:
-                    st.cached_window = None
+            excesses.sort()
+            med_excess = excesses[len(excesses) // 2] if excesses else group_recent_q
+            # Severe home-router queueing (>200 ms excess) backs off harder and
+            # reaches a 0.35 floor so DNS/browsing stay responsive.
+            factor = 0.65 if med_excess > 0.200 else 0.80
+            self.congestion_scale = max(0.35, self.congestion_scale * factor)
+            # Invalidate window caches and drop upward probes so queues drain promptly.
+            for peer, st, _, _ in peer_metrics:
+                st.isolated_congestion = False
+                st.cached_window = None
+                st.probe_window = 0
+            self.isolated_congestion_peers = 0
             return True
-        if frac < 0.30 and self.congestion_scale < 1.0:
+
+        # Not a shared local bottleneck: isolate individually congested remote peers
+        # so only their pipelines back off while healthy peers stay at full speed.
+        iso_count = 0
+        for peer, st, _, is_bloated in peer_metrics:
+            r_i = peer_corr.get(peer)
+            isolated_now = is_bloated and ((r_i is not None and r_i < 0.25) or frac < 0.50 or uncorrelated_remote)
+            if isolated_now != st.isolated_congestion:
+                st.isolated_congestion = isolated_now
+                st.cached_window = None
+            if st.isolated_congestion:
+                iso_count += 1
+        self.isolated_congestion_peers = iso_count
+
+        if self.congestion_scale < 1.0 and frac < 0.30 and (r_bar is None or r_bar < 0.45):
             self.congestion_scale = min(1.0, self.congestion_scale + 0.05)
         return False
 
@@ -928,12 +1230,14 @@ class NeuralPolicy:
             self.reference = goodput if self.reference is None else max(
                 goodput, 0.5 * self.reference + 0.5 * goodput)
         if congested:
-            # Local link is genuinely bufferbloated: pause expansion and gently trim excess slots.
-            floor_slots = min(self.accepted, max(8, self.start_slots // 2))
+            # Local link is genuinely bufferbloated: pause expansion and trim
+            # concurrent streams down toward a router-friendly floor (4).
+            floor_slots = min(self.accepted, max(4, self.start_slots // 3))
             if self.slots > floor_slots and (self.reference is None or goodput <= self.reference * 0.98):
-                self.slots = max(floor_slots, self.slots - 2)
+                trim = max(2, self.slots // 4)
+                self.slots = max(floor_slots, self.slots - trim)
                 self.accepted = min(self.accepted, self.slots)
-            self.cooldown = max(self.cooldown, 2)
+            self.cooldown = max(self.cooldown, 3)
         elif self.cooldown:
             self.cooldown -= 1
         elif not self.trial and self.slots < self.max_slots:
@@ -949,10 +1253,13 @@ class NeuralPolicy:
         if len(self.connect_times) >= 3:
             ordered = sorted(self.connect_times)
             cp90 = ordered[min(len(ordered) - 1, int(0.9 * len(ordered)))]
+        win_lin, haz_lin = self.net.get_linear_priors()
         self.priors.save(
             connect_p90_s=cp90,
             accepted_slots=self.accepted if self.history else None,
             source_yield=self.discovery.buckets if self.discovery.total_attempts >= 4 else None,
+            win_linear=win_lin if self.net.window_updates >= 4 else None,
+            hazard_linear=haz_lin if self.net.hazard_updates >= 4 else None,
         )
 
     def observe(self, peer, size, seconds):
@@ -978,20 +1285,30 @@ class NeuralPolicy:
         win_seconds = st.accum_verified_seconds
         st.accum_verified_bytes = 0
         st.accum_verified_seconds = 0.0
+        util_samples = st.accum_util_samples
+        avg_inflight = (st.accum_inflight_sum / util_samples) if util_samples > 0 else float(st.last_inflight)
+        avg_util = (st.accum_util_sum / util_samples) if util_samples > 0 else (st.last_inflight / max(1, st.last_window))
+        st.accum_inflight_sum = 0.0
+        st.accum_util_sum = 0.0
+        st.accum_util_samples = 0
 
         # Train FlowNet using the causal pre-window features before mutating verified_rate.
         actual_rate = max(1.0, win_bytes / win_seconds)
         prev_verified = st.last_verified_rate
+        if st.pending_phi is not None:
+            self.net.update_hazard(st.pending_phi, stalled=False)
         if st.pending_x is not None and st.pending_log_prior is not None:
             residual_target = math.log(actual_rate) - st.pending_log_prior
-            self.net.update_rate(st.pending_x, residual_target)
-            if st.pending_phi is not None:
-                self.net.update_hazard(st.pending_phi, stalled=False)
-                if st.min_rtt is not None and st.ewma_rtt is not None:
-                    q_infl = math.log(max(st.ewma_rtt, 1e-4) / max(st.min_rtt, 1e-4))
-                    util = st.last_inflight / max(1, st.last_window)
-                    r_gain = (actual_rate - prev_verified) / max(prev_verified, 1.0) if prev_verified else 0.0
-                    self.net.update_window(st.pending_phi, q_infl, util, r_gain)
+            dur_w = _clamp(win_seconds / 0.5, 0.25, 4.0)
+            jitter_pen = 1.0 / (1.0 + 0.5 * st.jitter)
+            sample_weight = _clamp(dur_w * jitter_pen, 0.25, 4.0)
+            self.net.update_rate(st.pending_x, residual_target, sample_weight)
+            if st.pending_phi is not None and st.min_rtt is not None and st.ewma_rtt is not None:
+                rate_est = max(st.drain_rate or 0.0, st.short_rate or 0.0, actual_rate, 32768.0)
+                expected_rtt = st.min_rtt + (max(0.0, avg_inflight - 1.0) * BLOCK_SIZE) / rate_est
+                q_infl = max(0.0, math.log(max(st.ewma_rtt, 1e-4) / max(expected_rtt, 1e-4)))
+                r_gain = (actual_rate - prev_verified) / max(prev_verified, 1.0) if prev_verified else 0.0
+                self.net.update_window(st.pending_phi, q_infl, avg_util, r_gain)
 
         st.record_verified(win_bytes, win_seconds, now)
         st.last_verified_rate = actual_rate
@@ -1052,12 +1369,14 @@ class NeuralPolicy:
         return min(base_timeout, limit)
 
     def dial_concurrency(self, max_connections: int) -> int:
-        """Aggressive cold-start peer discovery, then lean steady-state probing."""
-        if len(self.live_peers_seen) < 16:
-            target = 40
+        """Router-safe half-open dial concurrency (prevents home NAT exhaustion)."""
+        if self.congestion_scale < 0.85:
+            return max(1, min(max_connections, 2))
+        if len(self.live_peers_seen) < 8:
+            target = 10
         else:
             p_live = self._p_live()
-            target = 24 if p_live < 0.65 else 16
+            target = 6 if p_live < 0.65 else 4
         return max(1, min(max_connections, target))
 
     def rank_dial_candidates(self, candidates, sources: dict, referrers: dict | None = None):
@@ -1130,14 +1449,18 @@ class NeuralPolicy:
             # amortize syscalls without hoarding on slow or snubbed peers.
             eff_rtt = max(min_rtt, 0.004) if st.snubbed == 0 else min_rtt
             bdp = rate * eff_rtt / BLOCK_SIZE
-            mult = self.net.predict_window_multiplier(phi) * self.congestion_scale
-            win = max(1 if cap == 1 else 2, min(cap, math.ceil(bdp * mult) + 1))
+            iso_scale = 0.80 if st.isolated_congestion else 1.0
+            mult = self.net.predict_window_multiplier(phi) * self.congestion_scale * iso_scale
+            eff_cap = cap if self.congestion_scale >= 0.95 else max(2, int(cap * self.congestion_scale))
+            win = max(1 if eff_cap == 1 else 2, min(eff_cap, math.ceil(bdp * mult) + 1))
             # At a full window the measured rate is window/RTT, so the BDP
             # estimate is self-consistent at any window and cannot discover
             # spare capacity on its own. When the window is already many blocks
             # and the RTT sits at its floor (no queue), probe upward; a rate-
             # limited peer shows queueing delay and keeps the conservative win.
-            if (st.verified_samples > 0 and st.snubbed == 0 and bdp >= 8.0):
+            # Never probe upward while the shared local link or peer is congested.
+            if (self.congestion_scale >= 0.95 and st.verified_samples > 0
+                    and st.snubbed == 0 and not st.isolated_congestion and bdp >= 8.0):
                 floor_rtt = st.min_rtt
                 queued = (st.ewma_rtt is not None
                           and st.ewma_rtt > floor_rtt * 1.5 + 0.01)
@@ -1147,9 +1470,9 @@ class NeuralPolicy:
                     # self-consistent estimate (which would lose the ramp).
                     st.probe_window = max(win, prev * 3 // 4)
                 else:
-                    st.probe_window = min(cap, max(win, prev * 2))
+                    st.probe_window = min(eff_cap, max(win, prev * 2))
                 win = max(win, st.probe_window)
-            elif st.snubbed:
+            elif st.snubbed or st.isolated_congestion or self.congestion_scale < 0.95:
                 st.probe_window = 0
         st.last_window = win
         st.cached_window = win
@@ -1158,6 +1481,7 @@ class NeuralPolicy:
 
     def max_pieces_for(self, peer, context) -> int:
         """Dynamic in-flight piece cap: up to 16 for fast high-BDP peers, 1 for slow/tail."""
+        self._remember_context(context, peer)
         st = self.peers.get(peer)
         if st is None or (st.verified_samples == 0 and st.blocks_seen < 3):
             # Unproven peer: hold at most 1 piece until its speed is measured.
@@ -1189,7 +1513,7 @@ class NeuralPolicy:
         st = self.peers.get(peer)
         if st is None or st.verified_samples == 0:
             return True
-        if st.pending_phi is not None and self.net.predict_hazard(st.pending_phi) > 0.35:
+        if st.pending_phi is not None and self.net.predict_hazard(st.pending_phi) > 0.25:
             return True
         return False
 
@@ -1200,6 +1524,25 @@ class NeuralPolicy:
     def prefer_abundant(self, peer, context) -> bool:
         """Assign abundant pieces to unproven or high-hazard peers; rarest-first to proven peers."""
         return self._prefer_abundant(peer)
+
+    def _prefer_contiguous(self, peer) -> bool:
+        st = self.peers.get(peer)
+        if st is None or st.isolated_congestion:
+            return False
+        if st.verified_samples == 0 and st.blocks_seen < 4:
+            return False
+        return not self._prefer_abundant(peer)
+
+    def prefer_contiguous_fast(self, peer) -> bool:
+        """prefer_contiguous() without a context: true for proven healthy peers."""
+        return self._prefer_contiguous(peer)
+
+    def prefer_contiguous(self, peer, context=None) -> bool:
+        """Keep proven peers on contiguous piece runs within the selected rarity bucket."""
+        return self._prefer_contiguous(peer)
+
+    def record_locality_hit(self):
+        self.locality_hits += 1
 
     def stall_timeout(self, peer, context, idle) -> float | None:
         """Return a tight tail silence deadline when healthy peers can take over a stalled piece.
@@ -1232,9 +1575,12 @@ class NeuralPolicy:
         hazard = self.net.predict_hazard(phi)
         hazard_penalty = 0.55 if optimistic else 0.85
         reliability = max(0.15, 1.0 - hazard_penalty * hazard)
-        # Neural-LinUCB score scaled by learned reliability (1 - hazard).
+        # Neural-LinUCB score scaled by calibrated reliability (1 - hazard).
+        # Fade explicit cold-start failure backoff as hazard head learns so
+        # failures (already encoded in x[8]) are not double-penalized.
         bonus = self.exploration_beta * sigma if optimistic else -0.35 * sigma
-        return math.exp(math.log(max(rate, 1.0)) + bonus) * reliability / (1.0 + fails)
+        prior_fail_weight = 1.0 / (1.0 + 0.2 * self.net.hazard_updates)
+        return math.exp(math.log(max(rate, 1.0)) + bonus) * reliability / (1.0 + prior_fail_weight * fails)
 
     def choose(self, peers, observations):
         unseen = [p for p in peers if p not in self.peers or self.peers[p].prior_rate() is None]
@@ -1244,10 +1590,7 @@ class NeuralPolicy:
         return max(peers, key=lambda p: self._score_peer(p, observations, now, None, optimistic=True))
 
     def choose_with_context(self, peers, observations, context):
-        self._last_context_unexplored = context.unexplored_count
-        self._last_max_connections = context.max_connections
-        self._last_remaining_bytes = self._remaining_bytes(context)
-        self._active_peers_snapshot = tuple(context.active)
+        self._remember_context(context)
         now = context.now if context.now > 0 else self.clock()
 
         known = [p for p in peers if p in self.peers and self.peers[p].prior_rate() is not None]
@@ -1327,14 +1670,14 @@ class NeuralPolicy:
             self._last_context_unexplored = 0
             self._last_max_connections = max_connections
             self._last_remaining_bytes = remaining_bytes
+            if self._last_total_pieces > 0:
+                self._last_rem_frac = _clamp(unclaimed_count / self._last_total_pieces, 0.0, 1.0)
             return True
         return None
 
     def continue_stream(self, peer, context, idle) -> bool:
         """Decide before claiming another piece: stop for tail, faster idle, or +EV exploration."""
-        self._last_context_unexplored = context.unexplored_count
-        self._last_max_connections = context.max_connections
-        self._last_remaining_bytes = self._remaining_bytes(context)
+        self._remember_context(context, peer)
         if (context.unclaimed_count > max(4, 2 * context.concurrency)
                 and not idle and context.unexplored_count == 0):
             return True
@@ -1382,9 +1725,7 @@ class NeuralPolicy:
 
     def abandon(self, peer, rate, context, idle) -> bool:
         """End a slow stream mid-piece for tail stragglers, faster idle, or early slow-probe cut."""
-        self._last_context_unexplored = context.unexplored_count
-        self._last_max_connections = context.max_connections
-        self._last_remaining_bytes = self._remaining_bytes(context)
+        self._remember_context(context, peer)
 
         active = context.active.get(peer)
         if active is None:
@@ -1445,9 +1786,8 @@ class NeuralPolicy:
 
     def evict_idle(self, idle_connected, context, unexplored_count: int):
         """Nominate the slowest idle connected peer to close when at max_connections."""
+        self._remember_context(context)
         self._last_context_unexplored = unexplored_count
-        self._last_max_connections = context.max_connections
-        self._last_remaining_bytes = self._remaining_bytes(context)
         if not idle_connected or unexplored_count <= 0:
             return None
         now = context.now if context.now > 0 else self.clock()
@@ -1468,9 +1808,8 @@ class NeuralPolicy:
 
     def evict_active(self, active_peers, context, unexplored_count: int):
         """Nominate a persistently slow bottom-decile active peer to replace with an unexplored peer."""
+        self._remember_context(context)
         self._last_context_unexplored = unexplored_count
-        self._last_max_connections = context.max_connections
-        self._last_remaining_bytes = self._remaining_bytes(context)
         if unexplored_count <= 0 or len(active_peers) < 8:
             return None
         if context.unclaimed_count <= max(4, context.concurrency // 2):
@@ -1485,7 +1824,7 @@ class NeuralPolicy:
             pred = self.predict_peer_fast(peer, now, context)
             if st is None or pred is None:
                 continue
-            rate = pred[0]
+            rate = pred[0] * (0.75 if st.isolated_congestion else 1.0)
             measured.append(rate)
             act = context.active.get(peer)
             if act is None or st.stream_started <= 0.0 or now - st.stream_started < 4.0:
@@ -1513,6 +1852,96 @@ class NeuralPolicy:
             return worst_peer
         return None
 
+    def should_race_endgame(self, owner, helper, remaining_bytes: int, context) -> bool:
+        """Predict whether racing `helper` on `owner`'s piece cuts tail ETA immediately.
+
+        Uses FlowNet's reliability-adjusted rate + uncertainty estimates so a
+        clearly faster/safer idle helper races without waiting out the fixed
+        endgame silence delay.
+        """
+        if remaining_bytes <= 0 or owner == helper:
+            return False
+        now = context.now if context.now > 0 else self.clock()
+        owner_pred = self.predict_peer(owner, now, context)
+        helper_pred = self.predict_peer(helper, now, context)
+        if owner_pred is None or helper_pred is None:
+            return False
+        o_rate, o_sigma, o_phi = owner_pred
+        h_rate, _, h_phi = helper_pred
+        o_hazard = self.net.predict_hazard(o_phi)
+        h_hazard = self.net.predict_hazard(h_phi)
+        o_lcl = math.exp(math.log(max(o_rate, 1.0)) - 0.35 * o_sigma) * max(0.15, 1.0 - 0.85 * o_hazard)
+        h_eff = h_rate * max(0.15, 1.0 - 0.55 * h_hazard)
+        owner_eta = remaining_bytes / max(o_lcl, 1.0)
+        helper_eta = remaining_bytes / max(h_eff, 1.0)
+        if owner_eta > max(0.20, 2.0 * helper_eta) or (o_hazard > 0.35 and owner_eta > 1.25 * helper_eta):
+            self.predictive_races += 1
+            return True
+        return False
+
+    def estimate_piece_eta(self, owner, remaining_bytes: int, now: float | None = None) -> float | None:
+        """Fast remaining-ETA estimate for ranking single-owner pieces to co-download."""
+        if remaining_bytes <= 0:
+            return 0.0
+        now = self.clock() if now is None else now
+        pred = self.predict_peer_fast(owner, now)
+        if pred is None:
+            return None
+        rate, _ = pred
+        st = self.peers.get(owner)
+        if st is not None and st.isolated_congestion:
+            rate *= 0.75
+        return remaining_bytes / max(rate, 1.0)
+
+    def should_split_piece(self, owner, helper, unrequested_bytes: int,
+                           piece_size: int, context) -> bool:
+        """Decide whether `helper` should co-download the back half of `owner`'s large piece mid-download.
+
+        Only triggers on large pieces (>= 512 KiB) with substantial unrequested tail
+        when the owner is a slow/high-hazard straggler so healthy fast peers retain
+        Tier 2 streaming SHA-1 and GIL-free reactor auto-step.
+        """
+        if owner == helper or piece_size < 512 * 1024:
+            return False
+        if unrequested_bytes < max(256 * 1024, piece_size // 2):
+            return False
+        now = context.now if (context is not None and context.now > 0) else self.clock()
+        o_st = self.peers.get(owner)
+        if o_st is None:
+            return False
+        if o_st.verified_samples == 0 and o_st.blocks_seen < 4:
+            if o_st.stream_started <= 0.0 or now - o_st.stream_started < 0.5:
+                return False
+        owner_pred = self.predict_peer(owner, now, context)
+        helper_pred = self.predict_peer(helper, now, context)
+        if owner_pred is None or helper_pred is None:
+            return False
+        o_rate, _, o_phi = owner_pred
+        h_rate, _, h_phi = helper_pred
+        o_hazard = self.net.predict_hazard(o_phi)
+        h_hazard = self.net.predict_hazard(h_phi)
+        o_eff = o_rate * max(0.15, 1.0 - 0.70 * o_hazard) * (0.75 if o_st.isolated_congestion else 1.0)
+        h_eff = h_rate * max(0.15, 1.0 - 0.55 * h_hazard)
+        owner_eta = unrequested_bytes / max(o_eff, 1.0)
+        helper_eta = unrequested_bytes / max(h_eff, 1.0)
+        faster_enough = (
+            owner_eta >= 3.0 * helper_eta
+            or (o_hazard >= 0.40 and owner_eta >= 2.0 * helper_eta)
+        )
+        if not faster_enough:
+            return False
+        rem_torrent_eta = float("inf")
+        if context is not None:
+            goodput = self._instant_goodput(now)
+            if goodput and goodput > 0:
+                rem_torrent_eta = self._remaining_bytes(context) / goodput
+        if owner_eta >= 3.0 or (owner_eta >= 0.50 and owner_eta >= 0.65 * rem_torrent_eta):
+            return True
+        return False
+
+    def record_mid_split(self):
+        self.mid_splits += 1
+
     def diagnostics(self) -> dict:
         measured = [p for p, st in self.peers.items() if st.prior_rate() is not None]
         windows = sorted(self.pipeline_for(p) for p in measured)
@@ -1523,8 +1952,13 @@ class NeuralPolicy:
             abandons=self.abandons,
             explorer_cuts=self.explorer_cuts,
             tail_stalls=self.tail_stalls,
+            predictive_races=self.predictive_races,
+            mid_splits=self.mid_splits,
+            locality_hits=self.locality_hits,
             bufferbloat_events=self.bufferbloat_events,
             congestion_scale=round(self.congestion_scale, 3),
+            sbd_correlation=round(self.sbd_correlation, 3) if self.sbd_correlation is not None else None,
+            isolated_congestion_peers=self.isolated_congestion_peers,
             evictions=self.evictions,
             active_evictions=self.active_evictions,
             tail_stops=self.stops,

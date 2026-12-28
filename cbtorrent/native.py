@@ -29,7 +29,7 @@ import threading
 import weakref
 from pathlib import Path
 
-ABI_VERSION = 13
+ABI_VERSION = 16
 BLOCK = 16 * 1024
 READ_LOW_WATER = 1024 * 1024
 WRITE_HIGH_WATER = 1024 * 1024
@@ -46,6 +46,17 @@ SERVE_NEED_DATA, SERVE_STOP, SERVE_FULL, SERVE_BUDGET, SERVE_UNKNOWN_PIECE = 0, 
 SERVE_ALL = 0xFFFF_FFFF
 SERVE_BUDGET_FRAMES = 256
 
+UTP_EV_ACCEPT = 1 << 0
+UTP_EV_CONNECTED = 1 << 1
+UTP_EV_READABLE = 1 << 2
+UTP_EV_WRITABLE = 1 << 3
+UTP_EV_EOF = 1 << 4
+UTP_EV_ERROR = 1 << 5
+UTP_EV_CLOSED = 1 << 6
+
+UTP_ERR_NONE, UTP_ERR_RESET, UTP_ERR_TIMEOUT, UTP_ERR_CLOSED = 0, 1, 2, 3
+UTP_STATE_SYN_SENT, UTP_STATE_CONNECTED, UTP_STATE_CLOSING, UTP_STATE_CLOSED = 0, 1, 2, 3
+
 _PACKAGE_DIR = Path(__file__).resolve().parent
 _LIB_NAMES = ("cbcore.dll",) if os.name == "nt" else ("libcbcore.so", "libcbcore.dylib")
 
@@ -59,7 +70,9 @@ class PieceState(_c.Structure):
     _fields_ = [
         ("data", _vp), ("recv_bits", _vp), ("inflight_bits", _vp),
         ("received_bytes", _u64), ("last_progress", _f64), ("size", _u32), ("nblocks", _u32),
-        ("recv_count", _u32), ("inflight_count", _u32), ("raced", _u32), ("_pad", _u32),
+        ("recv_count", _u32), ("inflight_count", _u32), ("raced", _u32),
+        ("hashed_blocks", _u32), ("sha_done", _u32),
+        ("sha_state", _u32 * 5), ("digest", _c.c_uint8 * 20), ("_pad", _u32),
     ]
 
 
@@ -111,6 +124,28 @@ class WriteCompletion(_c.Structure):
     _fields_ = [("tag", _u64), ("index", _u32), ("rc", _i32)]
 
 
+class UtpEvent(_c.Structure):
+    """Mirror of utp.zig UtpEvent: coalesced stream readiness/lifecycle event."""
+    _fields_ = [
+        ("stream_id", _u64), ("flags", _u32), ("err", _i32),
+        ("remote_port", _c.c_uint16), ("is_v6", _c.c_uint8), ("_pad", _c.c_uint8),
+        ("remote_ip", _c.c_uint8 * 16),
+    ]
+
+
+class UtpStreamInfo(_c.Structure):
+    """Mirror of utp.zig UtpStreamInfo: buffer depths, cwnd, and stats."""
+    _fields_ = [
+        ("recv_buffered", _u64), ("send_buffered", _u64), ("inflight_bytes", _u64),
+        ("advertised_wnd", _u32), ("state", _u32),
+        ("cwnd", _f64), ("srtt", _f64),
+        ("fast_retransmits", _u32), ("timeout_retransmits", _u32),
+        ("timeouts", _u32), ("sacked_packets", _u32),
+        ("seq_nr", _c.c_uint16), ("recv_id", _c.c_uint16), ("send_id", _c.c_uint16),
+        ("err", _c.c_int16), ("reorder_count", _u32), ("_pad", _u32),
+    ]
+
+
 _EVENT = struct.Struct("=IIIId")
 
 _SIGNATURES = {
@@ -133,9 +168,10 @@ _SIGNATURES = {
     "cb_store_rehash": (_i64, [_vp, _u32, _vp, _i32, _c.POINTER(_u32)]),
     "cb_store_close": (_i32, [_vp, _i32]),
     "cb_store_async_start": (_i64, [_vp, _u32]),
-    "cb_store_submit_write": (_i32, [_vp, _u32, _vp, _sz, _u64]),
+    "cb_store_submit_write": (_i32, [_vp, _u32, _vp, _sz, _u64, _vp]),
     "cb_store_poll_writes": (_u32, [_vp, _c.POINTER(WriteCompletion), _u32]),
     "cb_write_completion_size": (_u32, []),
+    "cb_file_preallocate": (_i32, [_i64, _u64]),
     "cb_conn_new": (_vp, [_i64, _u32]),
     "cb_conn_free": (None, [_vp]),
     "cb_conn_mark_closed": (None, [_vp]),
@@ -155,6 +191,8 @@ _SIGNATURES = {
     "cb_conn_send_block": (_i64, [_vp, _vp, _u32, _u32, _u32, _u64]),
     "cb_conn_serve_allow": (_i32, [_vp, _vp, _u32]),
     "cb_conn_serve": (_i64, [_vp, _vp, _u32, _u64, _c.POINTER(ServeResult)]),
+    "cb_conn_set_serve_auto": (None, [_vp, _i32, _vp, _u64]),
+    "cb_conn_drain_serve_auto": (_i64, [_vp, _c.POINTER(ServeResult)]),
     "cb_conn_pending_len": (_u32, [_vp]),
     "cb_conn_pending_get": (_i64, [_vp, _u32, _u32]),
     "cb_conn_pending_put": (_i32, [_vp, _u32, _u32, _u32, _f64]),
@@ -175,6 +213,7 @@ _SIGNATURES = {
     "cb_conn_drain": (_i64, [_vp, _u32, _vp, _u32, _f64, _c.POINTER(LinkStats), _i32]),
     "cb_conn_step": (_i64, [_vp, _u32, _i32, _f64, _i32, _u32, _vp, _u32, _c.POINTER(StepResult)]),
     "cb_conn_link_start": (None, [_vp]),
+    "cb_conn_set_auto_step": (None, [_vp, _i32, _u32, _i32, _i32, _f64]),
     "cb_link_stats_size": (_u32, []),
     "cb_piece_state_size": (_u32, []),
     "cb_step_result_size": (_u32, []),
@@ -186,9 +225,11 @@ _SIGNATURES = {
     "cb_flownet_predict_full": (_f64, [_vp, _vp, _vp, _c.POINTER(_f64)]),
     "cb_flownet_predict_window": (_f64, [_vp, _vp]),
     "cb_flownet_predict_hazard": (_f64, [_vp, _vp]),
-    "cb_flownet_update_rate": (_f64, [_vp, _vp, _f64]),
+    "cb_flownet_update_rate": (_f64, [_vp, _vp, _f64, _f64]),
     "cb_flownet_update_window": (_i32, [_vp, _vp, _f64, _f64, _f64]),
     "cb_flownet_update_hazard": (_f64, [_vp, _vp, _i32]),
+    "cb_flownet_get_linear_priors": (None, [_vp, _vp, _vp]),
+    "cb_flownet_set_linear_priors": (None, [_vp, _vp, _vp]),
     "cb_reactor_new": (_vp, []),
     "cb_reactor_free": (None, [_vp]),
     "cb_reactor_fd": (_i64, [_vp]),
@@ -197,6 +238,20 @@ _SIGNATURES = {
     "cb_reactor_del": (None, [_vp, _vp]),
     "cb_reactor_set_want": (None, [_vp, _vp, _u64]),
     "cb_reactor_poll": (_u32, [_vp, _c.POINTER(ReactorEvent), _u32]),
+    "cb_utp_create": (_vp, [_i64, _i32, _u32, _i32]),
+    "cb_utp_destroy": (None, [_vp]),
+    "cb_utp_wake_fd": (_i64, [_vp]),
+    "cb_utp_poll_events": (_u32, [_vp, _c.POINTER(UtpEvent), _u32]),
+    "cb_utp_connect": (_u64, [_vp, _vp, _c.c_uint8, _c.c_uint16, _c.c_uint16]),
+    "cb_utp_write": (_i64, [_vp, _u64, _vp, _sz]),
+    "cb_utp_read": (_i64, [_vp, _u64, _vp, _sz]),
+    "cb_utp_close_stream": (None, [_vp, _u64, _i32]),
+    "cb_utp_drop_stream": (None, [_vp, _u64]),
+    "cb_utp_stream_info": (_i32, [_vp, _u64, _c.POINTER(UtpStreamInfo)]),
+    "cb_utp_set_config": (None, [_vp, _u32, _i32, _i32]),
+    "cb_utp_raw_send": (_i32, [_vp, _vp, _c.c_uint8, _c.c_uint16, _vp, _sz]),
+    "cb_utp_event_size": (_u32, []),
+    "cb_utp_stream_info_size": (_u32, []),
 }
 
 
@@ -241,6 +296,12 @@ def _load():
         if lib.cb_write_completion_size() != _c.sizeof(WriteCompletion):
             raise OSError(f"{path} has WriteCompletion size {lib.cb_write_completion_size()}, "
                           f"expected {_c.sizeof(WriteCompletion)}; rebuild it")
+        if lib.cb_utp_event_size() != _c.sizeof(UtpEvent):
+            raise OSError(f"{path} has UtpEvent size {lib.cb_utp_event_size()}, "
+                          f"expected {_c.sizeof(UtpEvent)}; rebuild it")
+        if lib.cb_utp_stream_info_size() != _c.sizeof(UtpStreamInfo):
+            raise OSError(f"{path} has UtpStreamInfo size {lib.cb_utp_stream_info_size()}, "
+                          f"expected {_c.sizeof(UtpStreamInfo)}; rebuild it")
         return lib, path
     raise OSError("libcbcore not found (tried " + ", ".join(tried) + ")")
 
@@ -345,6 +406,15 @@ def sha1(data) -> bytes:
     return out.raw
 
 
+def piece_accept(state_address: int, offset: int, block) -> bool:
+    """Copy a block into a native PieceState and advance incremental SHA-1."""
+    arg, _keep = _address(block)
+    rc = lib.cb_piece_accept(state_address, offset, arg, len(block))
+    if rc < 0:
+        raise ValueError("block outside piece layout")
+    return bool(rc)
+
+
 # --------------------------------------------------------------------- rc4
 
 _RC4_SCRATCH_MAX = 4 * 1024 * 1024
@@ -422,7 +492,7 @@ def create_hashes(root, rels, lengths, piece_length, threads) -> bytes:
 
 class NativeFlowNet:
     """SIMD-accelerated OnlineFlowNet backed by native/src/flownet.zig."""
-    __slots__ = ("_h", "_x", "_phi", "_sigma", "_sigma_ref")
+    __slots__ = ("_h", "_x", "_phi", "_lin_w", "_lin_h", "_sigma", "_sigma_ref")
 
     def __init__(self, w1_flat, prior_lambda, noise_var, forgetting, lr, weight_decay):
         arr = (_f64 * len(w1_flat))(*w1_flat)
@@ -431,7 +501,9 @@ class NativeFlowNet:
             raise MemoryError("cannot allocate native FlowNet")
         self._h = handle
         self._x = (_f64 * 12)()
-        self._phi = (_f64 * 17)()
+        self._phi = (_f64 * 21)()
+        self._lin_w = (_f64 * 13)()
+        self._lin_h = (_f64 * 13)()
         self._sigma = _f64(0.0)
         self._sigma_ref = _c.byref(self._sigma)
 
@@ -446,7 +518,7 @@ class NativeFlowNet:
     def encode(self, x):
         lib.cb_flownet_encode(self._h, self._load_x(x), self._phi)
         phi = list(self._phi)
-        return phi, phi[1:]
+        return phi, phi[13:]
 
     def predict_rate_fast(self, x):
         delta = lib.cb_flownet_predict_fast(self._h, self._load_x(x), self._phi)
@@ -462,8 +534,8 @@ class NativeFlowNet:
     def predict_hazard(self, phi):
         return lib.cb_flownet_predict_hazard(self._h, self._load_phi(phi))
 
-    def update_rate(self, x, residual_target):
-        return lib.cb_flownet_update_rate(self._h, self._load_x(x), residual_target)
+    def update_rate(self, x, residual_target, sample_weight=1.0):
+        return lib.cb_flownet_update_rate(self._h, self._load_x(x), residual_target, sample_weight)
 
     def update_window(self, phi, queue_inflation, utilization, rate_gain):
         return bool(lib.cb_flownet_update_window(
@@ -471,6 +543,21 @@ class NativeFlowNet:
 
     def update_hazard(self, phi, stalled):
         return lib.cb_flownet_update_hazard(self._h, self._load_phi(phi), int(bool(stalled)))
+
+    def get_linear_priors(self):
+        lib.cb_flownet_get_linear_priors(self._h, self._lin_w, self._lin_h)
+        return list(self._lin_w), list(self._lin_h)
+
+    def set_linear_priors(self, win_linear=None, hazard_linear=None):
+        w_ptr = None
+        if win_linear is not None:
+            self._lin_w[:] = win_linear
+            w_ptr = self._lin_w
+        h_ptr = None
+        if hazard_linear is not None:
+            self._lin_h[:] = hazard_linear
+            h_ptr = self._lin_h
+        lib.cb_flownet_set_linear_priors(self._h, w_ptr, h_ptr)
 
     def __del__(self):
         handle = getattr(self, "_h", None)
@@ -508,13 +595,14 @@ class NativeStore:
         self._async_tag = 0
         self._async_inflight = {}
         self._async_buf = (WriteCompletion * 64)()
+        self._serve_conns = weakref.WeakSet()
 
     def _start_async(self, loop):
         if self._async_fd >= 0:
             return
         if not self._h:
             raise OSError("storage is closed")
-        threads = min(4, max(2, os.cpu_count() or 2))
+        threads = min(8, max(2, os.cpu_count() or 2))
         fd = lib.cb_store_async_start(self._h, threads)
         if fd < 0:
             raise error_for(fd)
@@ -539,17 +627,28 @@ class NativeStore:
                 if entry is not None:
                     entry[2](c.index, c.rc)
 
-    def submit_write(self, index, data, callback):
-        """Queue a GIL-free SHA-1 verify + positional write on the Zig worker pool."""
+    def submit_write(self, index, data, callback, *, prehashed_digest=None):
+        """Queue a GIL-free SHA-1 verify + positional write on the Zig worker pool.
+
+        When `prehashed_digest` (20 bytes from PieceState streaming SHA-1) is given,
+        the worker checks the precomputed digest directly instead of re-reading
+        the piece from RAM.
+        """
         if not self._h:
             raise OSError("storage is closed")
         if self._async_fd < 0:
             self._start_async(asyncio.get_running_loop())
         arg, keep = _address(data)
+        d_arg = None
+        d_keep = None
+        if prehashed_digest is not None:
+            if len(prehashed_digest) != 20:
+                raise ValueError("prehashed_digest must be 20 bytes")
+            d_arg, d_keep = _address(prehashed_digest)
         self._async_tag += 1
         tag = self._async_tag
-        self._async_inflight[tag] = (data, keep, callback)
-        rc = lib.cb_store_submit_write(self._h, index, arg, len(data), tag)
+        self._async_inflight[tag] = (data, keep, callback, d_keep)
+        rc = lib.cb_store_submit_write(self._h, index, arg, len(data), tag, d_arg)
         if rc < 0:
             self._async_inflight.pop(tag, None)
             raise error_for(rc)
@@ -592,6 +691,12 @@ class NativeStore:
         return self._h
 
     def close(self, *, sync=False):
+        for conn in list(self._serve_conns):
+            try:
+                conn.set_serve_auto(False)
+            except Exception:
+                pass
+        self._serve_conns.clear()
         if self._async_fd >= 0 and self._async_io is not None:
             try:
                 self._async_io.remove_reader(self._async_fd)
@@ -983,7 +1088,9 @@ class NativeConnection:
         # (Peer answers REQUESTs here); returns True when it consumed frames.
         # An exception disables it.
         self.on_data = None
-        self.served_epoch = 0  # bumped whenever on_data consumed frames
+        self.served_epoch = 0
+        self._auto_stepping = False  # bumped whenever on_data consumed frames
+        self._serve_auto_store = None
         self.encrypted = False  # set once set_ciphers() installs a tx cipher
         self._serve = ServeResult()
         self._serve_ref = _c.byref(self._serve)
@@ -1048,6 +1155,10 @@ class NativeConnection:
                 # Stop the shortcut; the woken reader hits the same error in
                 # its own task (receive()), where it is reported normally.
                 self.on_data = None
+        if self._serve_auto_store is not None and not self._finalized:
+            queued = lib.cb_conn_queued(self._h)
+            if queued > 0:
+                self._after_queue(queued)
         if result & 1:
             self._eof = True
             self._stop_reading()
@@ -1077,6 +1188,10 @@ class NativeConnection:
                 # Stop the shortcut; the woken reader hits the same error in
                 # its own task (receive()), where it is reported normally.
                 self.on_data = None
+        if self._serve_auto_store is not None and not self._finalized:
+            queued = lib.cb_conn_queued(self._h)
+            if queued > 0:
+                self._after_queue(queued)
         if result & 1:
             self._eof = True
             self._stop_reading()
@@ -1084,7 +1199,8 @@ class NativeConnection:
             self._stop_reading()  # back-pressure until the parser catches up
         if (result & 1 or result & 2
                 or (self._read_waiter is not None
-                    and lib.cb_conn_buffered(self._h) >= self._read_want)):
+                    and (self._auto_stepping
+                         or lib.cb_conn_buffered(self._h) >= self._read_want))):
             self._wake_reader()
 
     def _maybe_resume_reading(self):
@@ -1296,6 +1412,7 @@ class NativeConnection:
     def close(self) -> None:
         if self._closing:
             return
+        self.set_serve_auto(False)
         self._closing = True
         self._stop_reading()
         self._eof = True  # no further reads; wake anyone waiting for data
@@ -1372,6 +1489,37 @@ class NativeConnection:
             self._maybe_resume_reading()
         return status, result.consumed, result.blocks, result.payload, result.index
 
+    def set_serve_auto(self, enabled: bool, store=None, write_limit=WRITE_HIGH_WATER) -> None:
+        """Toggle GIL-free steady-state upload serving on the Zig reactor thread."""
+        prev = getattr(self, "_serve_auto_store", None)
+        want = bool(enabled and store is not None and store.handle and not self.encrypted
+                    and not self._closing and self._reactor is not None)
+        if prev is not None and (not want or prev is not store):
+            prev._serve_conns.discard(self)
+            self._serve_auto_store = None
+        if self._h:
+            lib.cb_conn_set_serve_auto(
+                self._h, int(want), store.handle if want else None, int(write_limit))
+        if want:
+            store._serve_conns.add(self)
+            self._serve_auto_store = store
+
+    def drain_serve_auto(self):
+        """Harvest (consumed, blocks, payload, queued) accumulated by reactorAutoServe."""
+        if not self._h:
+            return 0, 0, 0, 0
+        result = self._serve
+        err = lib.cb_conn_drain_serve_auto(self._h, self._serve_ref)
+        if err < 0:
+            raise error_for(err)
+        if result.blocks:
+            self._after_queue(result.queued)
+            if self._exc is not None:
+                raise self._exc
+        if result.consumed and not self._reading:
+            self._maybe_resume_reading()
+        return result.consumed, result.blocks, result.payload, result.queued
+
     def cancel(self, index, offset) -> int:
         n = lib.cb_conn_cancel(self._h, index, offset)
         if n > 0:
@@ -1431,6 +1579,13 @@ class NativeConnection:
     def link_start(self):
         """Restart the arrival window for a new stream on this connection."""
         lib.cb_conn_link_start(self._h)
+
+    def set_auto_step(self, enabled: bool, limit: int, choked: bool, telemetry: bool, py_now: float):
+        """Arm or disarm Zig reactor steady-state auto-step (acts as a lock barrier)."""
+        self._auto_stepping = bool(enabled and not choked and limit > 0)
+        lib.cb_conn_set_auto_step(
+            self._h, int(bool(enabled)), max(0, int(limit)),
+            int(bool(choked)), int(bool(telemetry)), float(py_now))
 
     def slot_add(self, index, buffer, steal):
         slot = lib.cb_conn_slot_add(self._h, index, buffer.state_address, int(steal))
@@ -1539,6 +1694,163 @@ class NativePending:
         lib.cb_conn_pending_clear(self._h)
 
 
+def preallocate_file(fh, length: int) -> bool:
+    """Reserve contiguous extents via libcbcore (Windows NTFS FileAllocationInfo / Linux fallocate).
+
+    Returns True on success, False if unavailable or unsupported by the filesystem.
+    """
+    if lib is None or not _enabled or length <= 0:
+        return False
+    try:
+        fd = fh.fileno()
+        if os.name == "nt":
+            import msvcrt
+            handle_or_fd = msvcrt.get_osfhandle(fd)
+        else:
+            handle_or_fd = fd
+        return lib.cb_file_preallocate(int(handle_or_fd), int(length)) == 0
+    except OSError:
+        return False
+
+
+def _pack_ip(host: str):
+    if host.startswith("::ffff:"):
+        host = host[7:]
+    if ":" in host:
+        return socket.inet_pton(socket.AF_INET6, host), 1
+    return socket.inet_pton(socket.AF_INET, host) + b"\x00" * 12, 0
+
+
+def _unpack_ip(ip_bytes, is_v6: bool) -> str:
+    raw = bytes(ip_bytes)
+    if is_v6:
+        host = socket.inet_ntop(socket.AF_INET6, raw[:16])
+        return host[7:] if host.startswith("::ffff:") else host
+    return socket.inet_ntop(socket.AF_INET, raw[:4])
+
+
+class NativeUtpMux:
+    """Python binding to utp.zig UtpMux (dedicated GIL-free UDP uTP engine)."""
+
+    def __init__(self, loop, sock: socket.socket, *, max_connections: int,
+                 accept_enabled: bool, on_events):
+        is_v6 = sock.family == socket.AF_INET6
+        handle = lib.cb_utp_create(
+            sock.fileno(), int(is_v6), int(max_connections), int(bool(accept_enabled)))
+        if not handle:
+            raise OSError("cannot start native uTP engine")
+        self._h = handle
+        self._loop = loop
+        self._sock = sock
+        self._on_events = on_events
+        self._fd = lib.cb_utp_wake_fd(handle)
+        self._events = (UtpEvent * MAX_EVENTS)()
+        self._info = UtpStreamInfo()
+        self._info_ref = _c.byref(self._info)
+        self._read_buf = bytearray(256 * 1024)
+        self._closed = False
+        self._io = _io_watcher(loop)
+        self._io.add_reader(self._fd, self._on_readable)
+
+    def _on_readable(self):
+        if self._closed or not self._h:
+            return
+        while self._h and not self._closed:
+            n = lib.cb_utp_poll_events(self._h, self._events, MAX_EVENTS)
+            if not n:
+                break
+            batch = []
+            for i in range(n):
+                ev = self._events[i]
+                addr = (_unpack_ip(ev.remote_ip, bool(ev.is_v6)), ev.remote_port)
+                batch.append((ev.stream_id, ev.flags, ev.err, addr))
+            self._on_events(batch)
+
+    def connect(self, host: str, port: int, recv_id: int) -> int:
+        ip_bytes, is_v6 = _pack_ip(host)
+        return int(lib.cb_utp_connect(self._h, ip_bytes, is_v6, int(port), int(recv_id)))
+
+    def write(self, stream_id: int, data) -> int:
+        arg, _keep = _address(data)
+        return int(lib.cb_utp_write(self._h, stream_id, arg, len(data)))
+
+    def read(self, stream_id: int, n: int):
+        """Returns (bytes_or_none, status): status > 0 bytes, 0 empty, -1 EOF, < -1 err."""
+        want = min(max(1, n), 256 * 1024) if n > 0 else 256 * 1024
+        if len(self._read_buf) < want:
+            self._read_buf = bytearray(want)
+        arg, _keep = _address(self._read_buf)
+        rc = int(lib.cb_utp_read(self._h, stream_id, arg, want))
+        if rc > 0:
+            return bytes(self._read_buf[:rc]), rc
+        return b"", rc
+
+    def close_stream(self, stream_id: int, *, reset: bool = False) -> None:
+        if self._h:
+            lib.cb_utp_close_stream(self._h, stream_id, int(bool(reset)))
+
+    def drop_stream(self, stream_id: int) -> None:
+        if self._h:
+            lib.cb_utp_drop_stream(self._h, stream_id)
+
+    def stream_info(self, stream_id: int):
+        if not self._h:
+            return None
+        if lib.cb_utp_stream_info(self._h, stream_id, self._info_ref) != 0:
+            return None
+        info = self._info
+        return dict(
+            recv_buffered=info.recv_buffered,
+            send_buffered=info.send_buffered,
+            inflight_bytes=info.inflight_bytes,
+            advertised_wnd=info.advertised_wnd,
+            state=info.state,
+            cwnd=info.cwnd,
+            srtt=None if info.srtt < 0 else info.srtt,
+            fast_retransmits=info.fast_retransmits,
+            timeout_retransmits=info.timeout_retransmits,
+            timeouts=info.timeouts,
+            sacked_packets=info.sacked_packets,
+            seq_nr=info.seq_nr,
+            recv_id=info.recv_id,
+            send_id=info.send_id,
+            err=info.err,
+            reorder_count=info.reorder_count,
+        )
+
+    def set_config(self, *, max_rto_ms: int = 0, drop_type_mask: int = -1,
+                   accept_enabled: int = -1) -> None:
+        if self._h:
+            lib.cb_utp_set_config(self._h, int(max_rto_ms), int(drop_type_mask), int(accept_enabled))
+
+    def raw_send(self, host: str, port: int, data) -> int:
+        if not self._h:
+            return -1
+        ip_bytes, is_v6 = _pack_ip(host)
+        arg, _keep = _address(data)
+        return int(lib.cb_utp_raw_send(self._h, ip_bytes, is_v6, int(port), arg, len(data)))
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._fd >= 0 and self._io is not None:
+            try:
+                self._io.remove_reader(self._fd)
+            except Exception:
+                pass
+            self._fd = -1
+        handle, self._h = self._h, None
+        if handle and lib is not None:
+            lib.cb_utp_destroy(handle)
+
+    def __del__(self):
+        handle = getattr(self, "_h", None)
+        if handle and lib is not None:
+            self._h = None
+            lib.cb_utp_destroy(handle)
+
+
 async def open_connection(host, port):
     """Connect like asyncio.open_connection, returning (conn, conn)."""
     loop = asyncio.get_running_loop()
@@ -1560,6 +1872,8 @@ async def open_connection(host, port):
             raise
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if hasattr(socket, "TCP_NOTSENT_LOWAT"):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 32768)
         except OSError:
             pass
         try:
@@ -1592,6 +1906,11 @@ class NativeServer:
             try:
                 client.setblocking(False)
                 client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if hasattr(socket, "TCP_NOTSENT_LOWAT"):
+                    try:
+                        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 32768)
+                    except OSError:
+                        pass
                 conn = NativeConnection(self._loop, client)
             except BaseException:
                 client.close()

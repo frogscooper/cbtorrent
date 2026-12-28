@@ -124,6 +124,7 @@ class FastClaimDownloadTests(unittest.IsolatedAsyncioTestCase):
         report = await download(
             torrent, [("127.0.0.1", port)], out, policy=policy,
             use_trackers=False, use_dht=False, use_pex=False,
+            use_lsd=False, port_mapping=False, listen_host="127.0.0.1",
             timeout=5, piece_timeout=20, concurrency=2, max_connections=4)
         self.assertTrue(report["complete"])
         return out

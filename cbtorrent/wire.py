@@ -77,10 +77,13 @@ class _FastTcpProtocol(asyncio.Protocol):
         sock = transport.get_extra_info("socket")
         if sock is not None:
             try:
-                # Keep TCP_NODELAY for instant REQUEST transmission, but do NOT set
-                # SO_RCVBUF: on Linux, setting SO_RCVBUF disables kernel TCP receive
-                # window auto-tuning (tcp_moderate_rcvbuf) and throttles high-RTT peers.
+                # Keep TCP_NODELAY for instant REQUEST transmission, and bound
+                # unsent kernel send-queue bytes via TCP_NOTSENT_LOWAT so upload
+                # bursts never bloat RTT and stall download ACKs/REQUESTs.
+                # Do NOT set SO_RCVBUF: on Linux it disables receive auto-tuning.
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if hasattr(socket, "TCP_NOTSENT_LOWAT"):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 32768)
             except OSError:
                 pass
 
@@ -370,6 +373,8 @@ class NativePieceBuffer:
         state.recv_count = 0
         state.inflight_count = 0
         state.raced = 0
+        state.hashed_blocks = 0
+        state.sha_done = 0
         state.last_progress = perf_counter()
         self.owners.clear()
         self.invalid = False
@@ -404,6 +409,11 @@ class NativePieceBuffer:
         return max(0, state.nblocks - state.recv_count - state.inflight_count)
 
     def accept(self, offset, block):
+        if native.lib is not None:
+            accepted = native.piece_accept(self.state_address, offset, block)
+            if accepted:
+                self.last_progress = perf_counter()
+            return accepted
         self.in_flight.discard(offset)
         if offset in self.received:
             return False
@@ -540,7 +550,7 @@ def parse_hashes(payload):
 
 class Peer:
     def __init__(self, reader, writer, torrent, metrics: Metrics, timeout: float, *,
-                 pex=None, upload_source=None, on_upload_interest=None):
+                 pex=None, holepunch=None, upload_source=None, on_upload_interest=None):
         self.reader, self.writer = reader, writer
         self.torrent, self.metrics, self.timeout = torrent, metrics, timeout
         self.available_mask = 0
@@ -559,6 +569,7 @@ class Peer:
         self.pending = {}
         self.extensions = MetadataServer(torrent) if hasattr(torrent, "info_bytes") else None
         self.pex = pex
+        self.holepunch = holepunch
         self.upload_source = upload_source
         # Verified source whose REQUESTs the native core may answer itself
         # while this peer is unchoked and interested (see _serve_step).
@@ -704,6 +715,7 @@ class Peer:
             return
         self.am_choking = choke
         await self.send(message(0 if choke else 1))
+        self._sync_serve_auto()
 
     async def advertise_have(self, index: int):
         if self.advertise_have_nowait(index):
@@ -798,16 +810,98 @@ class Peer:
         self.fast_ext = bool(reply[27] & 0x04)
         self.v2_ext = bool(reply[27] & 0x10)
         if reply[25] & 0x10:
-            await self.send(extension_handshake(self.extensions.info, pex=self.pex is not None))
+            await self.send(extension_handshake(
+                self.extensions.info, pex=self.pex is not None,
+                holepunch=self.holepunch is not None))
         await self.send(message(2))
         self.handshake_done = True
+
+    async def adopt_handshaken(self, *, fast_ext: bool, remote_ext: bool,
+                               remote_id: int | None = None,
+                               remote_reqq: int | None = None,
+                               early_frames=()):
+        """Adopt a TCP/uTP connection that already completed BT handshake during magnet resolution."""
+        self.fast_ext = bool(fast_ext)
+        if self.extensions is not None and remote_id is not None:
+            self.extensions.remote_id = remote_id
+        if remote_reqq is not None:
+            self.remote_reqq = remote_reqq
+        if remote_ext and (self.pex is not None or self.holepunch is not None
+                           or (self.extensions is not None and self.extensions.info)):
+            await self.send(extension_handshake(
+                self.extensions.info if self.extensions is not None else b"",
+                pex=self.pex is not None,
+                holepunch=self.holepunch is not None))
+        await self.send(message(2))
+        self.handshake_done = True
+        for kind, payload in early_frames:
+            await self._apply_control_frame(kind, payload)
+
+    async def _apply_control_frame(self, kind: int, payload: bytes):
+        """Apply one non-extended control/bitfield/fast frame (used by receive and warm handoff)."""
+        if kind in (0, 1, 2, 3):
+            if payload:
+                raise ValueError("invalid control message")
+            if kind in (0, 1):
+                self.choked = kind == 0
+            elif kind == 2:
+                self.peer_interested = True
+                if self.on_upload_interest is not None:
+                    self.on_upload_interest()
+                self._sync_serve_auto()
+            else:
+                self.peer_interested = False
+                self._sync_serve_auto()
+            self.seen_message = True
+        elif kind == 4:
+            if len(payload) != 4:
+                raise ValueError("invalid have message")
+            index = struct.unpack("!I", payload)[0]
+            self.torrent.piece_size(index)
+            self.available_mask |= 1 << index
+            self.seen_message = True
+        elif kind == 5:
+            count = len(self.torrent.hashes)
+            if self._got_bitfield or self.seen_message or len(payload) != (count + 7) // 8:
+                raise ValueError("invalid bitfield")
+            if count % 8 and payload[-1] & ((1 << (8 - count % 8)) - 1):
+                raise ValueError("nonzero spare bitfield bits")
+            self._got_bitfield = True
+            self.available_mask = int.from_bytes(payload.translate(_BIT_REVERSE), "little")
+            await self._offer_missing_pieces()
+            self.seen_message = True
+        elif kind in (13, 14, 15, 17) and self.fast_ext:
+            if kind == 13 and len(payload) == 4:
+                index = struct.unpack("!I", payload)[0]
+                self.torrent.piece_size(index)
+                if len(self.suggested) < MAX_FAST_PIECES:
+                    self.suggested.add(index)
+            elif kind == 14 and not payload and not self._got_bitfield and not self.seen_message:
+                self._got_bitfield = True
+                self.available_mask = self._full_mask
+                self.seen_message = True
+            elif kind == 15 and not payload and not self._got_bitfield and not self.seen_message:
+                self._got_bitfield = True
+                self.available_mask = 0
+                await self._offer_missing_pieces()
+                self.seen_message = True
+            elif kind == 17 and len(payload) == 4:
+                index = struct.unpack("!I", payload)[0]
+                self.torrent.piece_size(index)
+                bit = 1 << index
+                if not (self.allowed_fast_mask & bit) and self.allowed_fast_mask.bit_count() < MAX_FAST_PIECES:
+                    self.allowed_fast_mask |= bit
 
     async def receive(self):
         nc = self._nc
         if nc is not None:
             # One native call per complete frame; the limit was set in __init__.
-            while (size := nc.frame_len()) < 0:
-                await self._ensure_buf(nc.need())
+            try:
+                while (size := nc.frame_len()) < 0:
+                    await self._ensure_buf(nc.need())
+            finally:
+                if self.serve_source is not None:
+                    self._flush_serve_auto_stats()
             if size == 13 and self.serve_source is not None and not self.am_choking and self.peer_interested:
                 if await self._serve_head():
                     # Answered REQUESTs only. Return like a keep-alive so the
@@ -866,6 +960,20 @@ class Peer:
                     self.metrics.pex_received_bytes += size + 4
                     self.metrics.pex_messages_received += 1
                     self.pex.receive(payload[1:])
+            if self.holepunch is not None:
+                if payload[0] == 0:
+                    reserved = tuple(x for x in (
+                        self.extensions.remote_id if self.extensions is not None else 0,
+                        self.pex.remote_id if self.pex is not None else 0,
+                    ) if x)
+                    self.holepunch.negotiate(payload[1:], reserved)
+                elif payload[0] == 3:
+                    try:
+                        hp_reply = self.holepunch.receive(payload[1:])
+                    except ValueError:
+                        hp_reply = None
+                    if hp_reply is not None:
+                        await self.send(hp_reply)
             return kind, payload  # Extension handshake may precede the bitfield.
         if kind == 7 and len(payload) >= 8:
             self.metrics.payload_received_bytes += len(payload) - 8
@@ -878,8 +986,10 @@ class Peer:
                 self.peer_interested = True
                 if self.on_upload_interest is not None:
                     self.on_upload_interest()
+                self._sync_serve_auto()
             else:
                 self.peer_interested = False
+                self._sync_serve_auto()
         elif kind == 4:
             if len(payload) != 4:
                 raise ValueError("invalid have message")
@@ -998,6 +1108,43 @@ class Peer:
         """Fast-protocol data callback: answer new REQUESTs without waking a task."""
         return self._serve_step_py()[0]
 
+    def _flush_serve_auto_stats(self) -> None:
+        """Harvest bytes served directly on the Zig reactor thread into Python metrics."""
+        nc = self._nc
+        if nc is None:
+            return
+        try:
+            consumed, blocks, payload, _queued = nc.drain_serve_auto()
+        except Exception:
+            return
+        if consumed:
+            self.seen_message = True
+            self.metrics.wire_received_bytes += consumed
+            self.received_bytes += consumed
+            sent = 13 * blocks + payload
+            self.metrics.wire_sent_bytes += sent
+            self.sent_bytes += sent
+            self.metrics.uploaded_bytes += payload
+
+    def _sync_serve_auto(self) -> None:
+        """Enable GIL-free reactor auto-serve when unchoked, interested, plaintext, and backed by NativeStore."""
+        nc = self._nc
+        if nc is None:
+            return
+        source = self.serve_source
+        if source is not None and not self.am_choking and self.peer_interested and not nc.encrypted:
+            store = getattr(source, "native_store", None)
+            if store is not None and store.handle:
+                if self._serve_store is None:
+                    self._serve_store = store
+                    if len(source.verified) == store.npieces:
+                        nc.serve_allow(store)
+                if self._serve_store is store:
+                    nc.set_serve_auto(True, store, SERVE_WRITE_LIMIT)
+                    return
+        nc.set_serve_auto(False)
+        self._flush_serve_auto_stats()
+
     def enable_serving(self, source):
         """Let this connection answer REQUESTs for `source` from its data callback.
 
@@ -1009,6 +1156,7 @@ class Peer:
         self.serve_source = source
         if self._nc is not None:
             self._nc.on_data = self._on_native_data
+            self._sync_serve_auto()
         elif self._fast_proto is not None:
             self._fast_proto.on_data = self._on_fast_data
 
@@ -1200,11 +1348,16 @@ class Peer:
         try:
             while buffer.missing_bytes:
                 if probing and probe_sent and not self.pending:
-                    wait = stall_delay - (perf_counter() - buffer.last_progress)
-                    if wait > 0:
-                        await asyncio.sleep(wait)
-                        continue
-                    probing = False
+                    if len(buffer.owners) <= 1:
+                        # The original owner disconnected or abandoned the piece;
+                        # finish the remaining blocks immediately at full pipeline.
+                        probing = False
+                    else:
+                        wait = stall_delay - (perf_counter() - buffer.last_progress)
+                        if wait > 0:
+                            await asyncio.sleep(min(wait, 0.1))
+                            continue
+                        probing = False
                 limit = 0 if probing and probe_sent else (1 if probing else pipeline)
                 can_request = not self.choked or bool(self.allowed_fast_mask & (1 << index))
                 batch = bytearray()
@@ -1536,6 +1689,7 @@ class Peer:
 
         try:
             need_claim = True
+            after_auto = False
             piece_cap = max_pieces if not callable(max_pieces) else 1
             while True:
                 choked = self.choked
@@ -1550,7 +1704,7 @@ class Peer:
                     allowed_synced = False
 
                 limit = window()
-                if need_claim or not hand:
+                if (need_claim or not hand) and not after_auto:
                     need_claim = False
                     for e in tuple(hand):
                         e_idx, e_buf, e_slot, _ = e
@@ -1614,6 +1768,7 @@ class Peer:
                     if not hand:
                         return
 
+                after_auto = False
                 drain_budget = max(32, limit)
                 events, res = nc.step(limit, choked, perf_counter(), telemetry, drain_budget)
                 if res.consumed_bytes:
@@ -1675,7 +1830,21 @@ class Peer:
                 if res.drain_status == native.DRAIN_NEED_DATA:
                     if need_claim and (window() > limit or (not exhausted and len(hand) < piece_cap)):
                         continue
-                    await self._ensure_buf(res.need_bytes)
+                    can_auto = (
+                        not choked and nc._reactor is not None
+                        and not any(e[1].raced for e in hand)
+                    )
+                    if can_auto and not nc._eof and nc._exc is None:
+                        if nc.buffered < res.need_bytes:
+                            nc.set_auto_step(True, limit, False, telemetry, perf_counter())
+                            try:
+                                async with asyncio.timeout(self.timeout):
+                                    await nc._wait_data(res.need_bytes)
+                            finally:
+                                nc.set_auto_step(False, 0, False, False, 0.0)
+                            after_auto = True
+                    else:
+                        await self._ensure_buf(res.need_bytes)
                     continue
                 if res.drain_status == native.DRAIN_NON_PIECE:
                     kind, payload = await self.receive()
@@ -1696,6 +1865,7 @@ class Peer:
                                     raise ConnectionError("peer rejected block request")
                     continue
         finally:
+            nc.set_auto_step(False, 0, False, False, 0.0)
             try:
                 had_pending = nc.pending_len() > 0
                 cbytes, ccount = nc.cancel_all()  # also clears in-flight marks
@@ -1712,6 +1882,9 @@ class Peer:
             self.pending.clear()
 
     async def close(self):
+        if self._nc is not None:
+            self._nc.set_serve_auto(False)
+            self._flush_serve_auto_stats()
         callback, self.on_close = self.on_close, None
         if callback is not None:
             callback(self)

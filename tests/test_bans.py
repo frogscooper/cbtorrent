@@ -97,7 +97,9 @@ class PersistentBanDownloadTests(unittest.IsolatedAsyncioTestCase):
         bans = PeerBans(path)
         with self.assertRaises(DownloadError):
             await download(torrent, [("127.0.0.1", bad_port)], self.root / "bad.bin",
-                           bans=bans, timeout=5, piece_timeout=10, concurrency=2, max_connections=2)
+                           bans=bans, use_trackers=False, use_dht=False, use_lsd=False,
+                           port_mapping=False, listen_host="127.0.0.1",
+                           timeout=5, piece_timeout=10, concurrency=2, max_connections=2)
         self.assertTrue(bans.is_banned(("127.0.0.1", bad_port)))
         self.assertTrue(PeerBans(path).is_banned(("127.0.0.1", bad_port)))
 
@@ -108,7 +110,9 @@ class PersistentBanDownloadTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(good.close)
         report = await download(
             torrent, [("127.0.0.1", bad_port), ("127.0.0.1", good_port)],
-            self.root / "good.bin", bans=PeerBans(path), timeout=5, concurrency=2, max_connections=2)
+            self.root / "good.bin", bans=PeerBans(path), use_trackers=False, use_dht=False,
+            use_lsd=False, port_mapping=False, listen_host="127.0.0.1",
+            timeout=5, concurrency=2, max_connections=2)
         self.assertTrue(report["complete"])
         self.assertEqual(report["hash_failures"], 0)
         self.assertEqual((self.root / "good.bin").read_bytes(), payload)

@@ -10,13 +10,14 @@ const flownet = @import("flownet.zig");
 
 const create = @import("create.zig");
 const reactor = @import("reactor.zig");
+const utp = @import("utp.zig");
 
 const Store = store.Store;
 const Conn = conn.Conn;
 const PieceState = conn.PieceState;
 const Event = conn.Event;
 
-pub const ABI_VERSION: u32 = 13;
+pub const ABI_VERSION: u32 = 16;
 
 const E_NOMEM: i32 = if (builtin.os.tag == .windows) -14 else -@as(i32, @intFromEnum(std.posix.E.NOMEM));
 
@@ -119,8 +120,15 @@ export fn cb_store_async_start(s: *Store, threads: u32) i64 {
     return s.asyncStart(threads);
 }
 
-export fn cb_store_submit_write(s: *Store, index: u32, data: [*]const u8, len: usize, tag: u64) i32 {
-    return s.asyncSubmit(index, data, len, tag);
+export fn cb_store_submit_write(
+    s: *Store,
+    index: u32,
+    data: [*]const u8,
+    len: usize,
+    tag: u64,
+    prehashed: ?*const [20]u8,
+) i32 {
+    return s.asyncSubmit(index, data, len, tag, prehashed);
 }
 
 export fn cb_store_poll_writes(s: *Store, out: [*]store.WriteCompletion, max: u32) u32 {
@@ -129,6 +137,10 @@ export fn cb_store_poll_writes(s: *Store, out: [*]store.WriteCompletion, max: u3
 
 export fn cb_write_completion_size() u32 {
     return @sizeOf(store.WriteCompletion);
+}
+
+export fn cb_file_preallocate(handle_or_fd: i64, length: u64) i32 {
+    return store.preallocateFile(handle_or_fd, length);
 }
 
 // ------------------------------------------------------------------- conn
@@ -216,6 +228,16 @@ export fn cb_conn_serve_allow(c: *Conn, s: *const Store, index: u32) i32 {
 /// Answer buffered REQUESTs from the store; see Conn.serve. Status or error.
 export fn cb_conn_serve(c: *Conn, s: *Store, max_frames: u32, write_limit: u64, out: *conn.ServeResult) i64 {
     return c.serve(s, max_frames, write_limit, out);
+}
+
+/// Toggle GIL-free steady-state upload serving on the Zig reactor thread.
+export fn cb_conn_set_serve_auto(c: *Conn, enabled: i32, s: ?*Store, write_limit: u64) void {
+    c.setServeAuto(enabled != 0, s, write_limit);
+}
+
+/// Harvest stats accumulated by reactorAutoServe without running serve().
+export fn cb_conn_drain_serve_auto(c: *Conn, out: *conn.ServeResult) i64 {
+    return c.drainAutoServe(out);
 }
 
 export fn cb_conn_pending_len(c: *Conn) u32 {
@@ -325,6 +347,17 @@ export fn cb_conn_link_start(c: *Conn) void {
     c.linkStart();
 }
 
+export fn cb_conn_set_auto_step(
+    c: *Conn,
+    enabled: i32,
+    limit: u32,
+    choked: i32,
+    telemetry: i32,
+    py_now: f64,
+) void {
+    c.setAutoStep(enabled != 0, limit, choked != 0, telemetry != 0, py_now);
+}
+
 /// sizeof(conn.LinkStats) so Python can check its ctypes mirror at load time.
 export fn cb_link_stats_size() u32 {
     return @sizeOf(conn.LinkStats);
@@ -387,8 +420,13 @@ export fn cb_flownet_predict_hazard(f: *const flownet.FlowNet, phi: *const [flow
     return f.predictHazard(phi);
 }
 
-export fn cb_flownet_update_rate(f: *flownet.FlowNet, x: *const [flownet.INPUT_DIM]f64, residual_target: f64) f64 {
-    return f.updateRate(x, residual_target);
+export fn cb_flownet_update_rate(
+    f: *flownet.FlowNet,
+    x: *const [flownet.INPUT_DIM]f64,
+    residual_target: f64,
+    sample_weight: f64,
+) f64 {
+    return f.updateRate(x, residual_target, sample_weight);
 }
 
 export fn cb_flownet_update_window(
@@ -403,6 +441,22 @@ export fn cb_flownet_update_window(
 
 export fn cb_flownet_update_hazard(f: *flownet.FlowNet, phi: *const [flownet.PHI_DIM]f64, stalled: i32) f64 {
     return f.updateHazard(phi, stalled != 0);
+}
+
+export fn cb_flownet_get_linear_priors(
+    f: *const flownet.FlowNet,
+    win_out: *[flownet.LINEAR_DIM]f64,
+    hazard_out: *[flownet.LINEAR_DIM]f64,
+) void {
+    f.getLinearPriors(win_out, hazard_out);
+}
+
+export fn cb_flownet_set_linear_priors(
+    f: *flownet.FlowNet,
+    win_in: ?*const [flownet.LINEAR_DIM]f64,
+    hazard_in: ?*const [flownet.LINEAR_DIM]f64,
+) void {
+    f.setLinearPriors(win_in, hazard_in);
 }
 
 // ---------------------------------------------------------------- reactor
@@ -445,6 +499,64 @@ export fn cb_reactor_poll(r: *reactor.Reactor, out: [*]reactor.Event, max: u32) 
     return @intCast(r.poll(out[0..max]));
 }
 
+// -------------------------------------------------------------------- utp
+
+export fn cb_utp_create(fd: i64, is_v6: i32, max_conns: u32, accept_enabled: i32) ?*utp.UtpMux {
+    return utp.UtpMux.create(conn.socketFromInt(fd), is_v6 != 0, max_conns, accept_enabled != 0);
+}
+
+export fn cb_utp_destroy(m: *utp.UtpMux) void {
+    m.destroy();
+}
+
+export fn cb_utp_wake_fd(m: *const utp.UtpMux) i64 {
+    return m.wakeFd();
+}
+
+export fn cb_utp_poll_events(m: *utp.UtpMux, out: [*]utp.UtpEvent, max: u32) u32 {
+    return m.pollEvents(out, max);
+}
+
+export fn cb_utp_connect(m: *utp.UtpMux, ip: [*]const u8, is_v6: u8, port: u16, recv_id: u16) u64 {
+    return m.connect(ip, is_v6 != 0, port, recv_id);
+}
+
+export fn cb_utp_write(m: *utp.UtpMux, stream_id: u64, data: [*]const u8, len: usize) i64 {
+    return m.write(stream_id, data, len);
+}
+
+export fn cb_utp_read(m: *utp.UtpMux, stream_id: u64, out: [*]u8, max: usize) i64 {
+    return m.read(stream_id, out, max);
+}
+
+export fn cb_utp_close_stream(m: *utp.UtpMux, stream_id: u64, reset: i32) void {
+    m.closeStream(stream_id, reset != 0);
+}
+
+export fn cb_utp_drop_stream(m: *utp.UtpMux, stream_id: u64) void {
+    m.dropStream(stream_id);
+}
+
+export fn cb_utp_stream_info(m: *utp.UtpMux, stream_id: u64, out: *utp.UtpStreamInfo) i32 {
+    return m.streamInfo(stream_id, out);
+}
+
+export fn cb_utp_set_config(m: *utp.UtpMux, max_rto_ms: u32, drop_type_mask: i32, accept_enabled: i32) void {
+    m.setConfig(max_rto_ms, drop_type_mask, accept_enabled);
+}
+
+export fn cb_utp_raw_send(m: *utp.UtpMux, ip: [*]const u8, is_v6: u8, port: u16, data: [*]const u8, len: usize) i32 {
+    return m.rawSend(ip, is_v6 != 0, port, data, len);
+}
+
+export fn cb_utp_event_size() u32 {
+    return @sizeOf(utp.UtpEvent);
+}
+
+export fn cb_utp_stream_info_size() u32 {
+    return @sizeOf(utp.UtpStreamInfo);
+}
+
 test {
     _ = sha1;
     _ = store;
@@ -453,4 +565,5 @@ test {
     _ = create;
     _ = flownet;
     _ = reactor;
+    _ = utp;
 }

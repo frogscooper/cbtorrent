@@ -27,6 +27,22 @@ from .filepaths import reject_symlinks
 MAX_OPEN_FILES = 64
 
 
+def _preallocate(fh, length: int) -> None:
+    """Reserve contiguous extents on POSIX (posix_fallocate) and Windows (NTFS FileAllocationInfo)."""
+    if length <= 0:
+        return
+    if (1 << 20) <= length <= (64 << 30):
+        if hasattr(os, "posix_fallocate"):
+            try:
+                os.posix_fallocate(fh.fileno(), 0, length)
+                return
+            except OSError:
+                pass
+        elif native.active() and native.preallocate_file(fh, length):
+            return
+    fh.truncate(length)
+
+
 class Storage:
     def __init__(self, torrent, output, *, resume=False):
         self.torrent = torrent
@@ -64,11 +80,15 @@ class Storage:
             saved = self.part.stat()
             if not stat.S_ISREG(saved.st_mode) or saved.st_nlink != 1:
                 raise ValueError("partial payload must be a regular file with no hard links")
-        self.stream = self.part.open("r+b" if resume and self.part.exists() else "x+b", buffering=0)
+        creating = not (resume and self.part.exists())
+        self.stream = self.part.open("x+b" if creating else "r+b", buffering=0)
         if native.active() and not self.torrent.v2_only:
             # Size first, then hash: bytes past the old end read as zeros and fail
             # verification unless the torrent's piece really is all zeros.
-            self.stream.truncate(self.torrent.length)
+            if creating:
+                _preallocate(self.stream, self.torrent.length)
+            else:
+                self.stream.truncate(self.torrent.length)
             self.stream.close()
             self.stream = None
             self._open_native([self.part.name], [self.torrent.length], self.part.parent, resume)
@@ -79,7 +99,10 @@ class Storage:
                 data = self.stream.read(self.torrent.piece_size(index))
                 if self.torrent.matches_piece(index, data):
                     self.verified.add(index)
-        self.stream.truncate(self.torrent.length)
+        if creating:
+            _preallocate(self.stream, self.torrent.length)
+        else:
+            self.stream.truncate(self.torrent.length)
 
     def _init_multifile(self, *, resume: bool):
         if self.part.exists():
@@ -118,7 +141,7 @@ class Storage:
             else:
                 with target.open("x+b", buffering=0) as fh:
                     if file.length:
-                        fh.truncate(file.length)
+                        _preallocate(fh, file.length)
 
         if native.active() and not self.torrent.v2_only:
             self._open_native(["/".join(f.path) for f in self.torrent.files],
@@ -271,7 +294,7 @@ class Storage:
         self._verify_hash(index, data)
         self._write_verified(index, data)
 
-    def submit_native_write(self, index, data, on_done):
+    def submit_native_write(self, index, data, on_done, *, prehashed_digest=None):
         """Queue verify+write on Zig's native async worker pool (zero Task/Future per piece)."""
         store = self.native_store
         if store is None:
@@ -282,7 +305,7 @@ class Storage:
                 self.verified.add(idx)
             on_done(idx, rc)
 
-        store.submit_write(index, data, _done)
+        store.submit_write(index, data, _done, prehashed_digest=prehashed_digest)
 
     async def write_async(self, index, data):
         """Hash on a parallel GIL-releasing SHA-1 pool, then write on a serialized I/O thread.

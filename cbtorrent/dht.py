@@ -225,6 +225,10 @@ class DhtNode:
         self._closed = False
         self._lost = asyncio.Event()
         self._credit, self._credit_time = 100.0, clock()
+        # Outbound UDP query token bucket (prevents home-router NAT UDP floods;
+        # bypassed on loopback so local unit tests run at full speed).
+        self._out_rate, self._out_burst = 12.0, 6.0
+        self._out_tokens, self._out_time = self._out_burst, clock()
         self.errors = []
         self._query_errors = 0
 
@@ -276,11 +280,29 @@ class DhtNode:
         self._transport.sendto(packet, address)
         self.metrics.dht_sent_bytes += len(packet)
 
+    async def _pace_outbound(self, address):
+        try:
+            if ipaddress.ip_address(address[0]).is_loopback:
+                return
+        except ValueError:
+            pass
+        while True:
+            now = self.clock()
+            if now > self._out_time:
+                self._out_tokens = min(
+                    self._out_burst, self._out_tokens + (now - self._out_time) * self._out_rate)
+                self._out_time = now
+            if self._out_tokens >= 1.0 - 1e-9:
+                self._out_tokens = max(0.0, self._out_tokens - 1.0)
+                return
+            await asyncio.sleep(max(0.005, (1.0 - self._out_tokens) / self._out_rate))
+
     async def query(self, address, method, args):
         address = endpoint(*address, self.family)  # resolve names separately, before matching replies
         try:
             async with asyncio.timeout(self.query_timeout):
                 async with self._slots:
+                    await self._pace_outbound(address)
                     tid = os.urandom(4)
                     while tid in self._pending:
                         tid = os.urandom(4)
@@ -621,7 +643,8 @@ class DhtDiscovery:
         for family in families:
             host = bind_host if bind_host not in (None, "", "0.0.0.0", "::") else None
             self.nodes[family] = DhtNode(bootstrap=bootstrap, bind_host=host, family=family,
-                                         query_timeout=min(2.0, timeout), metrics=metrics)
+                                         query_timeout=min(2.0, timeout), max_inflight=4,
+                                         metrics=metrics)
         if not self.nodes:
             raise ValueError("DHT needs at least one address family")
         self.torrent, self.port, self.timeout = torrent, port, timeout

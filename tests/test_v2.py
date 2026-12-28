@@ -297,7 +297,8 @@ class V2OnlyDownloadTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(seeder.close)
         out = self.root / "out.bin"
         report = await download(torrent, [("127.0.0.1", port)], out, use_trackers=False,
-                                use_dht=False, use_pex=False, concurrency=2, max_connections=2)
+                                use_dht=False, use_pex=False, use_lsd=False, port_mapping=False,
+                                listen_host="127.0.0.1", concurrency=2, max_connections=2)
         self.assertTrue(report["complete"])
         self.assertEqual(report["hash_failures"], 0)
         self.assertEqual(out.read_bytes(), payload)
@@ -434,7 +435,8 @@ class V2MagnetTests(unittest.IsolatedAsyncioTestCase):
         out = self.root / "out.bin"
         report = await download_magnet(
             magnet, [("127.0.0.1", port)], out, metadata_timeout=10.0, timeout=5.0,
-            piece_timeout=10.0, use_trackers=False, listen_host="127.0.0.1")
+            piece_timeout=10.0, use_dht=False, use_trackers=False, use_lsd=False,
+            port_mapping=False, listen_host="127.0.0.1")
         self.assertTrue(report["complete"])
         self.assertEqual(report["hash_failures"], 0)
         self.assertEqual(out.read_bytes(), payload)

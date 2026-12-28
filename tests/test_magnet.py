@@ -167,6 +167,19 @@ class MagnetMetadataTests(unittest.IsolatedAsyncioTestCase):
         source = FileSource(self.torrent, self.source)
         self.addCleanup(source.close)
         seeder = SeedServer(self.torrent, source)
+        orig_serve = seeder._serve
+
+        async def delayed_serve(reader, writer):
+            # Let the lying metadata peer answer round 1 before the native
+            # seeder finishes all metadata blocks on its own.
+            try:
+                await asyncio.sleep(0.15)
+            except BaseException:
+                writer.close()
+                raise
+            await orig_serve(reader, writer)
+
+        seeder._serve = delayed_serve
         port = await seeder.start("127.0.0.1", 0)
         self.addAsyncCleanup(seeder.close)
         bad = [await self.peer("lie"), await self.peer("silent"), await self.peer("no-bep9")]
@@ -174,7 +187,7 @@ class MagnetMetadataTests(unittest.IsolatedAsyncioTestCase):
         report = await download_magnet(
             self.magnet, [p.address for p in bad] + [("127.0.0.1", port)], out,
             metadata_timeout=10.0, timeout=3.0, piece_timeout=10.0, use_trackers=False,
-            listen_host="127.0.0.1")
+            use_dht=False, use_lsd=False, port_mapping=False, listen_host="127.0.0.1")
         self.assertTrue(report["complete"])
         self.assertEqual(report["metadata"]["metadata_banned"], 1)
         for path in self.source.iterdir():
@@ -265,7 +278,7 @@ class MagnetMetadataTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch("cbtorrent.magnet.download", payload):
             task = asyncio.create_task(download_magnet(
                 magnet, [], self.root / "cancelled", metadata_timeout=10.0, timeout=3.0,
-                listen_host="127.0.0.1"))
+                use_dht=False, use_lsd=False, port_mapping=False, listen_host="127.0.0.1"))
             await asyncio.wait_for(payload_done.wait(), 5.0)
             await asyncio.sleep(0.05)
             self.assertFalse(task.done())  # waiting on the deferred stop announce

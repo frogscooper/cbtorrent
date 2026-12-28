@@ -1347,3 +1347,156 @@ small files.
 
 **Try yourself:** Run `test_v2_magnet_download_from_a_local_seeder` and log
 each range request - the indexes step through power-of-two blocks.
+
+## [#60 - FlowNet v2 and Tier 1 WAN speed upgrades](https://github.com/frogscooper/cbtorrent/pull/60)
+
+**What changed:** Fixed five online learning bugs in FlowNet, upgraded it to a
+wide-and-deep multi-task network (Zig ABI 14), and added five WAN speed
+features: Happy Eyeballs TCP/uTP racing, reciprocity-aware dynamic upload slots
+with `TCP_NOTSENT_LOWAT`, magnet-to-download warm peer handoff, FlowNet
+predictive endgame, and BEP 55 `ut_holepunch`.
+
+**How it works:** `OnlineFlowNet` now concatenates a direct 12-feature linear
+skip with 8 nonlinear hidden units (`phi` length 21), trains the rate head with
+heteroscedastic prior-anchored RLS so forgetting never stalls, and updates the
+encoder via a 4-step mini-batch replay buffer with multi-task hazard/window
+gradients and hidden-only drift inflation. On the wire, `client.py` races TCP
+and uTP after a 200 ms stagger, adopts handshaken `WarmPeer` connections from
+`magnet.py`, coordinates BEP 55 holepunch over active uTP relays, and launches
+immediate endgame races when a ready helper cuts a slow owner's predicted ETA.
+
+**Tradeoff:** Bumps native `ABI_VERSION` to 14 (requires rebuilding the Zig
+library), and warm magnet handoff only applies to plaintext/auto TCP connections
+so `encryption=require` and `transport=utp` never bypass MSE or uTP.
+
+**Read first:** `OnlineFlowNet` in `cbtorrent/neural.py` (mirrored in
+`native/src/flownet.zig`), `_connect_happy_eyeballs` in `cbtorrent/client.py`,
+`cbtorrent/holepunch.py`, and `tests/test_policy.py` + `tests/test_tier1.py`.
+
+**Try yourself:** Run `python -m unittest tests/test_tier1.py -v` and inspect
+`test_download_magnet_reuses_warm_peer_without_reconnecting` to see one TCP
+connection carry both BEP 9 metadata and payload pieces without reconnecting.
+
+## [#62 - Tier 2 native data-plane upgrades (ABI 15)](https://github.com/frogscooper/cbtorrent/pull/62)
+
+**What changed:** Cut per-block Python wakeups and cold-RAM SHA-1 passes in the
+native Zig data plane: streaming incremental SHA-1 inside `PieceState`, a
+16 MiB write-through LRU upload cache, POSIX `posix_fallocate` preallocation,
+BDP-scaled async write queues, and GIL-free steady-state auto-step on the Zig
+reactor thread.
+
+**How it works:** As `PieceState.accept()` copies each 16 KiB block into RAM,
+it immediately hashes contiguous blocks with SHA-NI (or portable fallback) while
+the bytes are hot in L1/L2 cache, passing the 20-byte digest to `AsyncWriter`
+so disk workers verify in nanoseconds without re-reading the piece. When Python
+waits in `_download_stream_native`, `Conn.reactorAutoStep()` pumps, hashes,
+refills `REQUEST`s, and flushes straight from the reactor thread, waking Python
+only on piece completion, control frames, dry slots, backpressure, or every 16
+blocks. Freshly verified writes also warm active upload cache windows directly.
+
+**Tradeoff:** Bumps native `ABI_VERSION` to 15 (requiring a Zig rebuild). Raced
+pieces always bypass streaming prehash and reactor auto-step so multi-owner
+`CANCEL`s and full hash verification remain untouched.
+
+**Read first:** `sha1.zig` (`updateBlocks`/`finish`), `PieceState.accept` and
+`Conn.reactorAutoStep` in `native/src/conn.zig`, `store.zig` (`cacheWriteThrough`),
+and `Tier2NativeDataPlaneTests` in `tests/test_native.py`.
+
+**Try yourself:** Run `CBTORRENT_NATIVE=require python -m unittest tests/test_native.py -k Tier2 -v`
+and trace `test_reactor_auto_step_drains_hashes_and_refills_gil_free` to watch
+blocks 2 and 3 get requested while Python's waiter stays asleep.
+
+## [#64 — Home-router safety: dial pacing, bounded uTP races, DHT pacing & test isolation](https://github.com/frogscooper/cbtorrent/pull/64)
+
+**What changed:** Fixed both the live-WAN connection floods and the test-suite
+router/WAN leaks that could knock out household internet: added WAN dial/DHT
+pacing, bounded Happy Eyeballs uTP races, deeper FlowNet bufferbloat backoff, a
+`local_only` guard in `client.py`, and full isolation across `tests/` and
+`benchmark.py`.
+
+**How it works:** `DialPacer` paces non-loopback peer dials in `client.py` and
+`magnet.py` to `10/sec` (burst `4`), while `FlowNetPolicy.dial_concurrency`
+caps half-open dials (`10` cold-start, `4–6` steady, `2` congested).
+`_connect_happy_eyeballs` raises the stagger to `0.35 s` and limits speculative
+uTP races to `4` concurrent attempts (preserving immediate uTP fallback on TCP
+error). `DhtNode` paces WAN UDP queries to `12/sec` (`4` in-flight/family).
+`FlowNetPolicy` backs `congestion_scale` down to `0.35`, disables upward
+`probe_window` doubling while congested, and trims upload slots to `2`.
+`client.download()` now detects loopback-only sessions (`local_only`) and skips
+`PortMapper` (UPnP/PCP/NAT-PMP) and LAN `LsdDiscovery`; every test and
+benchmark call now disables DHT/LSD/port-mapping, enforced by an AST guard.
+
+**Tradeoff:** WAN cold-start ramps over 1–2 s instead of firing 40+ SYNs at
+once; loopback bypasses all pacers so local benchmarks keep full speed.
+
+**Read first:** `DialPacer` and `local_only` in `cbtorrent/client.py`,
+`_check_shared_bottleneck` in `cbtorrent/neural.py`, `_pace_outbound` in
+`cbtorrent/dht.py`, and `tests/test_router_safety.py`.
+
+**Try yourself:** Run `python -m unittest tests/test_router_safety.py -v` and
+inspect `test_suite_never_leaks_router_or_wan_discovery` to see how the AST
+guard prevents future tests from hitting your router or public DHT.
+
+## [#63 — Tier 3A FlowNet scheduling: locality affinity, RFC 8382 SBD & large-piece splitting](https://github.com/frogscooper/cbtorrent/pull/63)
+
+**What changed:** Upgraded FlowNet scheduling and congestion control with
+extent-aligned contiguous piece runs for proven peers, RFC 8382 cross-peer
+queuing-delay correlation for shared-bottleneck detection, and mid-download
+back-half splitting of stalled large pieces (`>= 512 KiB`).
+
+**How it works:** Inside the winning rarity bucket, `_pick_piece_from_mask`
+keeps proven healthy peers stepping sequentially (`last_piece + 1` or same
+extent) while steering fresh claims away from other peers' active extents so
+disk writes and the 16 MiB write-through upload cache stay sequential.
+`_check_shared_bottleneck` tracks per-epoch BDP-adjusted excess queuing per peer
+and computes the exact O(P·M) average pairwise Pearson correlation across peers:
+synchronized waves (`r >= 0.55`, excess `> 20 ms`) throttle `congestion_scale`
+globally, while uncorrelated remote congestion (`r < 0.20`) only damps and
+deprioritizes the affected peer (`isolated_congestion`). When a slow or
+high-hazard peer holds a large piece with `>= 50%` unrequested tail,
+`should_split_piece` lets a faster helper co-download from the back without
+duplicating requests.
+
+**Tradeoff:** Rarest-first always takes precedence over locality, and
+mid-download splitting only targets genuine slow large-piece stragglers so
+healthy fast peers retain Tier 2 streaming SHA-1 and GIL-free reactor auto-step.
+
+**Read first:** `_check_shared_bottleneck`, `prefer_contiguous`, and
+`should_split_piece` in `cbtorrent/neural.py`, `_pick_piece_from_mask` and
+`find_stealable_piece` in `cbtorrent/client.py`, and `tests/test_tier3a.py`.
+
+**Try yourself:** Run `python -m unittest tests/test_tier3a.py -v` and inspect
+`test_uncorrelated_remote_congestion_does_not_throttle_globally` versus
+`test_synchronized_moderate_queue_wave_triggers_rfc8382_sbd` to see how
+cross-peer delay correlation separates local ISP bufferbloat from remote stalls.
+
+## [#65 — Tier 3B native core: Zig BEP 29 uTP, GIL-free upload serving & Windows NTFS preallocation (ABI 16)](https://github.com/frogscooper/cbtorrent/pull/65)
+
+**What changed:** Moved BEP 29 uTP framing, SACK, RACK fast retransmit, LEDBAT
+congestion control, and batched UDP I/O into `native/src/utp.zig`; added
+GIL-free steady-state upload serving (`Conn.reactorAutoServe`) on the Zig
+reactor thread; and closed the Windows disk-preallocation parity gap with NTFS
+`SetFileInformationByHandle(FileAllocationInfo + FileEndOfFileInfo)`.
+
+**How it works:** `UtpMux` runs one dedicated Zig I/O thread per UDP socket
+(`epoll` + `recvmmsg`/`sendmmsg` on Linux, `WSAPoll` on Windows, `poll` on
+macOS/BSD) and wakes Python over a coalesced `store.notifyPair` pipe only at
+stream read/write/accept boundaries. On plaintext unchoked upload connections,
+`Reactor.handleReady` invokes `Conn.reactorAutoServe` directly after `pump()` to
+serve `REQUEST`s from `store.zig`'s 16 MiB LRU cache and flush `PIECE` frames
+without waking Python (harvesting exact byte stats via `drainAutoServe`, and
+disarming safely before `NativeStore.close`). `storage._preallocate` calls
+`cb_file_preallocate` on Windows so NTFS reserves contiguous extents like
+Linux's `posix_fallocate`.
+
+**Tradeoff:** Bumps native `ABI_VERSION` to 16 (requiring a Zig rebuild). uTP
+endpoints with custom test `drop_hook`s or clocks still run the pure-Python
+engine in `cbtorrent/utp.py`, keeping deterministic packet-fault tests intact.
+
+**Read first:** `native/src/utp.zig`, `Conn.reactorAutoServe` in
+`native/src/conn.zig`, `preallocateFile` in `native/src/store.zig`, and
+`Tier3BNativeTests` in `tests/test_native.py`.
+
+**Try yourself:** Run `CBTORRENT_NATIVE=require python -m unittest tests/test_native.py -k Tier3B -v`
+and inspect `test_reactor_auto_serve_uploads_gil_free_and_store_close_is_safe`
+to see 64 KiB served from `NativeStore` while Python's waiter stays asleep.

@@ -31,6 +31,8 @@ import struct
 # time.monotonic ticks every ~15.6 ms (too coarse for LEDBAT delay samples).
 from time import perf_counter
 
+from . import native
+
 UTP_VERSION = 1
 
 ST_DATA = 0
@@ -868,6 +870,274 @@ class UtpWriter:
         return default
 
 
+class _BufLenProxy:
+    __slots__ = ("_fn",)
+
+    def __init__(self, fn):
+        self._fn = fn
+
+    def __len__(self) -> int:
+        return int(self._fn())
+
+
+def _native_utp_error(code: int) -> Exception:
+    if code == native.UTP_ERR_TIMEOUT:
+        return TimeoutError("uTP connection timed out")
+    return ConnectionResetError("uTP connection reset by peer")
+
+
+class _NativeUtpConn:
+    """Thin Python stream handle backed by utp.zig UtpMux."""
+
+    def __init__(self, endpoint: "UtpEndpoint", mux: "native.NativeUtpMux",
+                 stream_id: int, remote: tuple):
+        self.endpoint = endpoint
+        self._mux = mux
+        self.stream_id = stream_id
+        self.remote = remote
+        self._loop = endpoint._loop
+        self._connected_fut = self._loop.create_future()
+        self._read_event = asyncio.Event()
+        self._drain_event = asyncio.Event()
+        self._drain_event.set()
+        self._closed_event = asyncio.Event()
+        self._closing = False
+        self._closed = False
+        self._eof = False
+        self._error: BaseException | None = None
+        self._read_stash = bytearray()
+        self._write_stash = bytearray()
+        info = mux.stream_info(stream_id) or {}
+        self.recv_id = info.get("recv_id", 0)
+        self.send_id = info.get("send_id", 0)
+        self._recv_buf = _BufLenProxy(self._recv_buffered)
+        self._send_buf = _BufLenProxy(self._send_buffered)
+        self.reader = _NativeUtpReader(self)
+        self.writer = _NativeUtpWriter(self)
+
+    def _info(self) -> dict:
+        if self._mux is None or self._mux._closed:
+            return {}
+        return self._mux.stream_info(self.stream_id) or {}
+
+    @property
+    def seq_nr(self) -> int:
+        return self._info().get("seq_nr", 0)
+
+    @property
+    def _inflight_bytes(self) -> int:
+        return self._info().get("inflight_bytes", 0)
+
+    @property
+    def _reorder(self) -> dict:
+        n = self._info().get("reorder_count", 0)
+        return {} if n == 0 else {i: None for i in range(n)}
+
+    def _advertised_wnd(self) -> int:
+        if self._closed:
+            return 0
+        return self._info().get("advertised_wnd", 0)
+
+    def _recv_buffered(self) -> int:
+        return len(self._read_stash) + self._info().get("recv_buffered", 0)
+
+    def _send_buffered(self) -> int:
+        return len(self._write_stash) + self._info().get("send_buffered", 0)
+
+    def _push_write_stash(self) -> None:
+        if not self._write_stash or self._closed or self._mux._closed:
+            return
+        rc = self._mux.write(self.stream_id, self._write_stash)
+        if rc > 0:
+            del self._write_stash[:rc]
+        elif rc < 0:
+            self._fail(_native_utp_error(-rc))
+
+    def queue_write(self, data: bytes) -> None:
+        if self._error is not None:
+            raise self._error
+        if self._closed or self._closing:
+            raise ConnectionResetError("uTP stream is closed")
+        if not data:
+            return
+        if MAX_RTO != 4.0 and self._mux is not None:
+            self._mux.set_config(max_rto_ms=max(80, int(MAX_RTO * 1000)))
+        if self._write_stash:
+            self._write_stash.extend(data)
+            self._push_write_stash()
+        else:
+            rc = self._mux.write(self.stream_id, data)
+            if rc < 0:
+                err = _native_utp_error(-rc)
+                self._fail(err)
+                raise err
+            if rc < len(data):
+                self._write_stash.extend(data[rc:])
+        if self._send_buffered() >= MAX_SEND_BUF // 2:
+            self._drain_event.clear()
+
+    async def drain(self) -> None:
+        while True:
+            self._push_write_stash()
+            if self._error is not None:
+                raise self._error
+            if self._closed:
+                raise ConnectionResetError("uTP stream is closed")
+            if not self._write_stash and self._info().get("send_buffered", 0) < MAX_SEND_BUF // 2:
+                return
+            self._drain_event.clear()
+            await self._drain_event.wait()
+
+    def close(self) -> None:
+        if self._closed or self._closing:
+            return
+        self._closing = True
+        self._push_write_stash()
+        if self._mux is not None and not self._mux._closed:
+            self._mux.close_stream(self.stream_id, reset=False)
+
+    def send_reset_and_close(self) -> None:
+        if not self._closed:
+            if self._mux is not None and not self._mux._closed:
+                self._mux.close_stream(self.stream_id, reset=True)
+            self._finish_close()
+
+    def _fail(self, exc: BaseException) -> None:
+        if self._error is None:
+            self._error = exc
+        if not self._connected_fut.done():
+            self._connected_fut.set_exception(exc)
+        self._finish_close()
+
+    def _finish_close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._eof = True
+        self._read_event.set()
+        self._drain_event.set()
+        self._closed_event.set()
+        self.endpoint._unregister_native(self)
+
+
+class _NativeUtpReader:
+    """StreamReader-compatible async interface over `_NativeUtpConn`."""
+
+    def __init__(self, conn: _NativeUtpConn):
+        self._conn = conn
+
+    def _pull_into_stash(self, want: int) -> int:
+        conn = self._conn
+        if conn._mux is None or conn._mux._closed:
+            conn._eof = True
+            return -1
+        chunk, rc = conn._mux.read(conn.stream_id, want)
+        if rc > 0:
+            conn._read_stash.extend(chunk)
+        elif rc == -1:
+            conn._eof = True
+        elif rc < -1:
+            conn._fail(_native_utp_error(-(rc + 1)))
+        return rc
+
+    async def readexactly(self, n: int) -> bytes:
+        if n < 0:
+            raise ValueError("readexactly size must be non-negative")
+        if n == 0:
+            return b""
+        conn = self._conn
+        while len(conn._read_stash) < n:
+            rc = self._pull_into_stash(n - len(conn._read_stash))
+            if len(conn._read_stash) >= n:
+                break
+            if rc > 0:
+                continue
+            if conn._error is not None and not conn._read_stash:
+                raise conn._error
+            if conn._eof:
+                partial = bytes(conn._read_stash)
+                conn._read_stash.clear()
+                raise asyncio.IncompleteReadError(partial, n)
+            conn._read_event.clear()
+            await conn._read_event.wait()
+        out = bytes(conn._read_stash[:n])
+        del conn._read_stash[:n]
+        return out
+
+    async def read(self, n: int = -1) -> bytes:
+        conn = self._conn
+        while not conn._read_stash:
+            rc = self._pull_into_stash(n if n > 0 else 256 * 1024)
+            if conn._read_stash:
+                break
+            if rc > 0:
+                continue
+            if conn._error is not None:
+                raise conn._error
+            if conn._eof:
+                return b""
+            conn._read_event.clear()
+            await conn._read_event.wait()
+        if n < 0 or n >= len(conn._read_stash):
+            out = bytes(conn._read_stash)
+            conn._read_stash.clear()
+        else:
+            out = bytes(conn._read_stash[:n])
+            del conn._read_stash[:n]
+        return out
+
+    def at_eof(self) -> bool:
+        return self._conn._eof and not self._conn._read_stash
+
+
+class _NativeUtpWriter:
+    """StreamWriter-compatible async interface over `_NativeUtpConn`."""
+
+    def __init__(self, conn: _NativeUtpConn):
+        self._conn = conn
+
+    def write(self, data: bytes) -> None:
+        self._conn.queue_write(data)
+
+    async def drain(self) -> None:
+        await self._conn.drain()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    async def wait_closed(self) -> None:
+        try:
+            async with asyncio.timeout(0.5):
+                await self._conn._closed_event.wait()
+        except TimeoutError:
+            pass
+        self._conn._finish_close()
+        if self._conn._mux is not None and not self._conn._mux._closed:
+            self._conn._mux.drop_stream(self._conn.stream_id)
+
+    def is_closing(self) -> bool:
+        return self._conn._closing or self._conn._closed
+
+    def get_extra_info(self, name, default=None):
+        if name == "peername":
+            return self._conn.remote
+        if name == "sockname":
+            return self._conn.endpoint.sockname
+        if name == "utp":
+            return True
+        if name == "utp_stats":
+            info = self._conn._info()
+            return dict(
+                fast_retransmits=info.get("fast_retransmits", 0),
+                timeout_retransmits=info.get("timeout_retransmits", 0),
+                timeouts=info.get("timeouts", 0),
+                sacked_packets=info.get("sacked_packets", 0),
+                cwnd=int(info.get("cwnd", INIT_CWND)),
+                rto=info.get("srtt") or 0.4,
+            )
+        return default
+
+
 class _UtpProtocol(asyncio.DatagramProtocol):
     """Fallback receive path for loops without `add_reader` (one datagram per callback)."""
 
@@ -889,15 +1159,17 @@ class UtpEndpoint:
                  drop_hook=None):
         if max_connections < 1:
             raise ValueError("max_connections must be >= 1")
-        self.on_accept = on_accept
+        self._on_accept_cb = on_accept
         self.max_connections = max_connections
         self.clock = clock
-        self._drop_hook = drop_hook  # Optional test hook for packet loss / delay simulation.
+        self._drop_hook_cb = drop_hook  # Optional test hook for packet loss / delay simulation.
         self.transport: asyncio.DatagramTransport | None = None  # fallback path only
         self.sockname: tuple | None = None
         self._sock: socket.socket | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._reader_mode = False
+        self._native_mux = None
+        self._native_streams: dict[int, _NativeUtpConn] = {}
         self._sendq: deque = deque()
         self._conns: dict[tuple, UtpConnection] = {}
         self._batch: dict[UtpConnection, None] = {}
@@ -907,6 +1179,31 @@ class UtpEndpoint:
         self._closed = False
         self._family: int | None = None
 
+    @property
+    def on_accept(self):
+        return self._on_accept_cb
+
+    @on_accept.setter
+    def on_accept(self, cb):
+        self._on_accept_cb = cb
+        if self._native_mux is not None:
+            self._native_mux.set_config(accept_enabled=1 if cb is not None else 0)
+
+    @property
+    def _drop_hook(self):
+        return self._drop_hook_cb
+
+    @_drop_hook.setter
+    def _drop_hook(self, hook):
+        self._drop_hook_cb = hook
+        if self._native_mux is not None:
+            mask = 0
+            if hook is not None and getattr(hook, "rate", 0.0) >= 1.0:
+                for t in getattr(hook, "types", (ST_DATA, ST_FIN, ST_STATE)):
+                    if 0 <= t < 8:
+                        mask |= 1 << t
+            self._native_mux.set_config(drop_type_mask=mask)
+
     async def start(self, host: str = "0.0.0.0", port: int = 0) -> int:
         loop = self._loop = asyncio.get_running_loop()
         infos = await loop.getaddrinfo(host, port, type=socket.SOCK_DGRAM, flags=socket.AI_PASSIVE)
@@ -914,6 +1211,12 @@ class UtpEndpoint:
             raise OSError(f"cannot resolve {host!r}")
         family, _, proto, _, addr = infos[0]
         sock = socket.socket(family, socket.SOCK_DGRAM, proto)
+        use_native = (
+            native.active()
+            and self._drop_hook_cb is None
+            and self.clock is perf_counter
+            and type(self) is UtpEndpoint
+        )
         try:
             sock.setblocking(False)
             for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
@@ -928,6 +1231,16 @@ class UtpEndpoint:
                 except OSError:
                     pass
             sock.bind(addr)
+            if use_native:
+                self._native_mux = native.NativeUtpMux(
+                    loop, sock, max_connections=self.max_connections,
+                    accept_enabled=self._on_accept_cb is not None,
+                    on_events=self._on_native_events,
+                )
+                self._sock = sock
+                self.sockname = sock.getsockname()
+                self._family = sock.family
+                return self.sockname[1]
             loop.add_reader(sock.fileno(), self._read_ready)
         except NotImplementedError:
             # No add_reader (Windows Proactor). Keep our socket so the family
@@ -950,6 +1263,43 @@ class UtpEndpoint:
         self._family = self._socket().family
         self._ticker = asyncio.create_task(self._tick_loop())
         return self.sockname[1]
+
+    def _on_native_events(self, batch) -> None:
+        if self._closed or self._native_mux is None:
+            return
+        for stream_id, flags, err, addr in batch:
+            conn = self._native_streams.get(stream_id)
+            if flags & native.UTP_EV_ACCEPT:
+                if conn is None:
+                    conn = _NativeUtpConn(self, self._native_mux, stream_id, addr)
+                    self._native_streams[stream_id] = conn
+                    self._conns[(addr, conn.recv_id)] = conn
+                    if self._on_accept_cb is not None:
+                        self._on_accept_cb(conn.reader, conn.writer)
+            if conn is None:
+                continue
+            if flags & native.UTP_EV_CONNECTED:
+                if not conn._connected_fut.done():
+                    conn._connected_fut.set_result(None)
+            if flags & native.UTP_EV_READABLE:
+                conn._read_event.set()
+            if flags & native.UTP_EV_WRITABLE:
+                conn._push_write_stash()
+                conn._drain_event.set()
+            if flags & native.UTP_EV_EOF:
+                conn._eof = True
+                conn._read_event.set()
+            if flags & native.UTP_EV_ERROR:
+                conn._fail(_native_utp_error(err))
+            elif flags & native.UTP_EV_CLOSED:
+                conn._finish_close()
+
+    def _unregister_native(self, conn: _NativeUtpConn) -> None:
+        key = (conn.remote, conn.recv_id)
+        if self._conns.get(key) is conn:
+            del self._conns[key]
+        if self._native_streams.get(conn.stream_id) is conn:
+            del self._native_streams[conn.stream_id]
 
     def _socket(self) -> socket.socket:
         if self._sock is not None:
@@ -1024,6 +1374,10 @@ class UtpEndpoint:
     def _raw_send(self, data, addr: tuple) -> None:
         """Send one datagram, bypassing `drop_hook` (tests re-inject delayed packets here)."""
         if self._closed:
+            return
+        if self._native_mux is not None:
+            norm = self._peer_address(addr)
+            self._native_mux.raw_send(norm[0], norm[1], data)
             return
         if not self._reader_mode:
             if self.transport is not None and not self.transport.is_closing():
@@ -1134,6 +1488,22 @@ class UtpEndpoint:
         else:
             raise OSError("could not allocate uTP connection id")
 
+        if self._native_mux is not None:
+            stream_id = self._native_mux.connect(norm_addr[0], norm_addr[1], recv_id)
+            if not stream_id:
+                raise OSError("could not start native uTP connection")
+            conn = _NativeUtpConn(self, self._native_mux, stream_id, norm_addr)
+            self._native_streams[stream_id] = conn
+            self._conns[(norm_addr, recv_id)] = conn
+            try:
+                async with asyncio.timeout(timeout):
+                    await conn._connected_fut
+            except BaseException:
+                conn.send_reset_and_close()
+                self._native_mux.drop_stream(stream_id)
+                raise
+            return conn.reader, conn.writer
+
         send_id = (recv_id + 1) & 0xFFFF
         conn = UtpConnection(self, norm_addr, recv_id=recv_id, send_id=send_id, initiator=True)
         self._conns[(norm_addr, recv_id)] = conn
@@ -1154,7 +1524,11 @@ class UtpEndpoint:
         for conn in tuple(self._conns.values()):
             conn._finish_close()
         self._conns.clear()
+        self._native_streams.clear()
         self._batch.clear()
+        if self._native_mux is not None:
+            self._native_mux.close()
+            self._native_mux = None
         if self._ticker is not None:
             self._ticker.cancel()
             try:

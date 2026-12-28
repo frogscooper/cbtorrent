@@ -12,17 +12,17 @@ from time import perf_counter
 from urllib.parse import parse_qsl, urlsplit
 
 from .bencode import decode, encode
-from .client import DownloadError, download
+from .client import DialPacer, DownloadError, download
 from .dht import DEFAULT_BOOTSTRAP, DhtNode
 from .diagnostics import describe_error, install_reset_filter
 from .extensions import (BLOCK, MAX_EXTENDED, METADATA_ID, extended,
-                         handshake, metadata_message, negotiation, reserved)
+                         handshake, metadata_message, negotiate_handshake, reserved)
 from .metainfo import Torrent, V2_BLOCK, merkle_levels
 from .metadata_cache import verified_metadata
 from .metrics import Metrics
 from .tracker import announce
 from .wire import (MAX_HASH_LENGTH, MAX_PROOF_LAYERS, PROTOCOL, Peer, hash_request,
-                   message, parse_hash_request, parse_hashes)
+                   message, open_fast_connection, parse_hash_request, parse_hashes)
 
 
 def endpoint(value):
@@ -114,11 +114,32 @@ def load_source(source):
     return Torrent.load(Path(source))
 
 
-MAX_METADATA_PEERS = 16  # concurrent metadata connections
-METADATA_SLOTS = 2      # outstanding BEP 9 requests per peer; spreads blocks
+MAX_METADATA_PEERS = 8  # default concurrent metadata connections (router-safe)
+MAX_METADATA_CONCURRENCY = 16  # hard upper bound for caller-requested concurrency
+METADATA_SLOTS = 6      # max outstanding BEP 9 requests per peer on large metadata
 STALL_SECONDS = 0.5     # a block outstanding this long may also go to any idle peer
 MAX_COPIES = 3          # live requests for one block across peers
 TICK_SECONDS = 0.1      # request-timeout and stall checks
+MAX_EARLY_FRAMES = 64   # bounded non-extended frames captured for warm handoff
+
+
+@dataclass
+class WarmPeer:
+    """An open, handshaken metadata connection ready to hand off to payload download."""
+    reader: object
+    writer: object
+    fast_ext: bool
+    remote_ext: bool
+    remote_id: int | None
+    remote_reqq: int | None
+    early_frames: tuple
+
+    async def close(self):
+        try:
+            self.writer.close()
+            await self.writer.wait_closed()
+        except OSError:
+            pass
 
 
 class MetadataViolation(ValueError):
@@ -133,6 +154,9 @@ class MetadataConnection:
         self.started = perf_counter()
         self.peer = None
         self.remote_id = None
+        self.remote_reqq = None
+        self.fast_ext = False
+        self.early_frames = []
         self.size = None
         self.pending = {}  # piece -> (round, sent_at)
         self.handshake_seconds = None  # BitTorrent handshake reply time
@@ -232,11 +256,14 @@ class MetadataAssembler:
         now = perf_counter()
         missing = [p for p in range(self.count) if p not in self.blocks]
         sends = []
+        # Adaptive per-peer pipeline: keep 2 on small metadata so blocks split
+        # across peers, and scale up to METADATA_SLOTS on larger multi-file info dicts.
+        slot_limit = max(2, min(METADATA_SLOTS, self.count // 4)) if self.count >= 12 else 2
         for conn in sorted((c for c in self.conns.values() if self.eligible(c)),
                            key=MetadataConnection.rank):
             if conn.oldest_pending(now) >= self.request_timeout:
                 continue  # Stalled: no new work until it answers.
-            while len(conn.pending) < METADATA_SLOTS:
+            while len(conn.pending) < slot_limit:
                 # A request still pending from an earlier round is never reissued:
                 # its reply would otherwise look like an unsolicited duplicate.
                 piece = next((p for p in missing if not self.requests.get(p) and p not in conn.pending), None)
@@ -368,18 +395,21 @@ class MetadataAssembler:
             raise own_error
 
 
-async def metadata_peer(assembler, conn, *, timeout):
+async def metadata_peer(assembler, conn, *, timeout, warm_peers: dict | None = None):
     """Exchange BEP 9 metadata with one peer until it closes or the swarm is done.
 
     The peer only stores untrusted blocks in the shared assembler; `timeout`
     bounds the dial, every read, and (through `expire`) each outstanding request.
+    When `warm_peers` is provided, connections that finish cleanly at a frame
+    boundary on verified metadata are preserved for zero-RTT payload handoff.
     """
     magnet, metrics = assembler.magnet, assembler.metrics
     async with asyncio.timeout(timeout):
-        reader, writer = await asyncio.open_connection(*conn.address, limit=MAX_EXTENDED)
+        reader, writer = await open_fast_connection(*conn.address)
     metrics.connections += 1
     peer = Peer(reader, writer, magnet, metrics, timeout)
     conn.peer = peer
+    handed_off = False
     try:
         peer_id = b"-CB0002-" + os.urandom(12)
         await peer.send(PROTOCOL + reserved(bool(magnet.v2_info_hash)) + magnet.info_hash + peer_id)
@@ -390,11 +420,12 @@ async def metadata_peer(assembler, conn, *, timeout):
         if not reply[25] & 0x10:
             raise ValueError("peer does not support metadata for this magnet")
         fast_ext = bool(reply[27] & 0x04)
+        conn.fast_ext = fast_ext
         await peer.send(handshake())
         # Bounds chatter as well as bytes. Deadlines also cover trickles.
         for _ in range(4096):
             if assembler.found.done():
-                return
+                break
             length = struct.unpack("!I", await peer.read(4))[0]
             # A bitfield can precede metadata; enough room for the maximum v1 layout.
             if length > 128 * 1024:
@@ -410,13 +441,15 @@ async def metadata_peer(assembler, conn, *, timeout):
                         or (kind == 4 and len(payload) == 4) or kind == 5
                         or (fast_ext and ((kind in (14, 15) and not payload)
                                           or (kind in (13, 17) and len(payload) == 4)))):
+                    if len(conn.early_frames) < MAX_EARLY_FRAMES:
+                        conn.early_frames.append((kind, payload))
                     continue
                 raise ValueError("unexpected message during metadata exchange")
             if not payload:
                 raise ValueError("empty extended message")
             identifier, body = payload[0], payload[1:]
             if identifier == 0:
-                new_id, new_size = negotiation(body)
+                new_id, new_size, new_reqq = negotiate_handshake(body)
                 if new_id == 0 or (new_id is None and conn.remote_id is None):
                     raise ValueError("peer disabled metadata exchange")
                 if new_size is not None and conn.size is not None and new_size != conn.size:
@@ -425,6 +458,8 @@ async def metadata_peer(assembler, conn, *, timeout):
                     conn.remote_id = new_id
                 if new_size is not None:
                     conn.size = new_size
+                if new_reqq is not None:
+                    conn.remote_reqq = new_reqq
                 if conn.size is None:
                     raise ValueError("peer has no metadata to share")
                 if not conn.ready:
@@ -449,13 +484,32 @@ async def metadata_peer(assembler, conn, *, timeout):
             await assembler.flush()
             if conn.address in assembler.banned:
                 raise ValueError("peer's metadata failed the info hash")
-        raise ValueError("metadata message budget exceeded")
+            if assembler.found.done():
+                break
+        else:
+            raise ValueError("metadata message budget exceeded")
+        if (warm_peers is not None and assembler.found.done()
+                and not assembler.found.cancelled() and assembler.found.exception() is None
+                and conn.address not in assembler.banned
+                and not peer.writer.is_closing()
+                and len(warm_peers) < MAX_METADATA_PEERS):
+            warm_peers[conn.address] = WarmPeer(
+                reader=peer.reader,
+                writer=peer.writer,
+                fast_ext=conn.fast_ext,
+                remote_ext=True,
+                remote_id=conn.remote_id,
+                remote_reqq=conn.remote_reqq,
+                early_frames=tuple(conn.early_frames),
+            )
+            handed_off = True
     except MetadataViolation:
         assembler.ban(conn.address)
         raise
     finally:
         assembler.closed(conn)
-        await peer.close()
+        if not handed_off:
+            await peer.close()
 
 
 def handoff_order(addresses, conns, banned):
@@ -593,7 +647,7 @@ async def fetch_piece_layers(manifest, addresses, *, timeout=10.0, metrics=None)
 async def resolve(magnet, peers=(), *, timeout=60.0, peer_timeout=10.0,
                   use_trackers=True, use_dht=True, dht_bootstrap=None,
                   concurrency=8, listen_host="0.0.0.0", metadata_cache=None,
-                  request_timeout=None, deferred=None):
+                  request_timeout=None, deferred=None, warm_peers: dict | None = None):
     """Fetch and verify the info dictionary from up to `concurrency` peers at once.
 
     Returns (torrent, addresses, report); addresses are ranked for the payload
@@ -606,8 +660,8 @@ async def resolve(magnet, peers=(), *, timeout=60.0, peer_timeout=10.0,
         raise ValueError("metadata timeouts must be positive and finite")
     if len(peers) > 200:
         raise ValueError("too many explicit peers")
-    if type(concurrency) is not int or not 1 <= concurrency <= MAX_METADATA_PEERS:
-        raise ValueError(f"metadata concurrency must be 1..{MAX_METADATA_PEERS}")
+    if type(concurrency) is not int or not 1 <= concurrency <= MAX_METADATA_CONCURRENCY:
+        raise ValueError(f"metadata concurrency must be 1..{MAX_METADATA_CONCURRENCY}")
     metrics = Metrics()
     metrics.start()
     cache_errors = []
@@ -683,7 +737,7 @@ async def resolve(magnet, peers=(), *, timeout=60.0, peer_timeout=10.0,
 
     async def connection(conn):
         try:
-            await metadata_peer(assembler, conn, timeout=peer_timeout)
+            await metadata_peer(assembler, conn, timeout=peer_timeout, warm_peers=warm_peers)
         except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
             metrics.peer_failures += 1
             error_note(error)
@@ -697,12 +751,18 @@ async def resolve(magnet, peers=(), *, timeout=60.0, peer_timeout=10.0,
             queue.task_done()
 
     async def dialer():
-        # Dials in discovery order, up to `concurrency` peers in flight.
+        # Dials in discovery order, paced to protect home router NAT tables.
+        pacer = DialPacer()
         children = set()
         try:
             while True:
                 address = await queue.get()
                 await slots.acquire()
+                try:
+                    await pacer.acquire(address)
+                except BaseException:
+                    slots.release()
+                    raise
                 conn = conns[address] = MetadataConnection(address)
                 conn.task = asyncio.create_task(connection(conn))
                 children.add(conn.task)
@@ -810,6 +870,15 @@ async def resolve(magnet, peers=(), *, timeout=60.0, peer_timeout=10.0,
         except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
             error_note(f"v2 piece layers: {describe_error(error)}")
             torrent = None
+    if warm_peers is not None and torrent is None:
+        for wp in tuple(warm_peers.values()):
+            await wp.close()
+        warm_peers.clear()
+    elif warm_peers is not None:
+        for bad in tuple(assembler.banned):
+            wp = warm_peers.pop(bad, None)
+            if wp is not None:
+                await wp.close()
     if torrent is not None and metadata_cache is not None:
         await cache_call(metadata_cache.put, torrent)
     report = metrics.report(complete=torrent is not None)
@@ -837,13 +906,19 @@ async def download_magnet(magnet, peers, output, *, metadata_timeout=60.0,
                           metadata_cache=None, **options):
     started = perf_counter()
     deferred = []  # tracker "stopped" announces overlap the payload download
+    can_warm = (
+        options.get("encryption", "off") in ("off", "auto")
+        and options.get("transport", "tcp") in ("tcp", "auto")
+    )
+    warm_peers = {} if can_warm else None
     torrent, addresses, metadata = await resolve(
         magnet, peers, timeout=metadata_timeout, peer_timeout=min(options.get("timeout", 15.0), 10.0),
         use_trackers=options.get("use_trackers", True), use_dht=options.get("use_dht", False),
         dht_bootstrap=options.get("dht_bootstrap"),
         concurrency=min(8, options.get("max_connections", 16)),
         listen_host=options.get("listen_host", "0.0.0.0"), metadata_cache=metadata_cache,
-        deferred=deferred)
+        deferred=deferred, warm_peers=warm_peers)
+    metadata["warm_peers_handed_off"] = len(warm_peers) if warm_peers else 0
     try:
         on_metadata = options.pop("on_metadata", None)
         if on_metadata:
@@ -862,11 +937,17 @@ async def download_magnet(magnet, peers, output, *, metadata_timeout=60.0,
             return report
 
         try:
+            if warm_peers:
+                options = dict(options, warm_peers=warm_peers)
             return combined(await download(torrent, addresses, output, **options))
         except DownloadError as error:
             combined(error.report)
             raise
     finally:
+        if warm_peers:
+            for wp in tuple(warm_peers.values()):
+                await wp.close()
+            warm_peers.clear()
         # Each announce has its own short deadline; cancel them if we are cancelled.
         try:
             await asyncio.gather(*deferred, return_exceptions=True)
