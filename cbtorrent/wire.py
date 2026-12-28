@@ -1867,6 +1867,26 @@ class Peer:
         finally:
             nc.set_auto_step(False, 0, False, False, 0.0)
             try:
+                # Flush any blocks/bytes that reactorAutoStep already drained
+                # into LinkState before exit; otherwise the next link_start()
+                # wipes batch_bytes and undercounts payload_received_bytes.
+                _, f_res = nc.step(0, True, perf_counter(), False, 0)
+                if f_res.consumed_bytes:
+                    metrics.wire_received_bytes += f_res.consumed_bytes
+                    self.received_bytes += f_res.consumed_bytes
+                if f_res.sent_bytes:
+                    account_sent(f_res.sent_bytes)
+                f_stats = f_res.stats
+                if f_stats.blocks or f_stats.raced_bytes or f_stats.no_entry_bytes:
+                    metrics.payload_received_bytes += (
+                        f_stats.bytes + f_stats.raced_bytes + f_stats.no_entry_bytes
+                    )
+                    metrics.endgame_duplicate_bytes += (
+                        f_stats.raced_bytes + f_stats.no_entry_bytes
+                    )
+            except (OSError, ValueError, ConnectionError):
+                pass
+            try:
                 had_pending = nc.pending_len() > 0
                 cbytes, ccount = nc.cancel_all()  # also clears in-flight marks
                 if ccount:
