@@ -13,14 +13,14 @@ from time import perf_counter
 import unittest
 from unittest import mock
 
-from cbtorrent.bencode import encode
+from cbtorrent.bencode import decode, encode
 from cbtorrent.client import _connect_happy_eyeballs, download
 from cbtorrent.holepunch import (
     ERR_NO_SELF, ERR_NO_SUPPORT, ERR_NOT_CONNECTED, MSG_CONNECT, MSG_ERROR,
     MSG_RENDEZVOUS, HolepunchSession, pack_message, parse_message,
 )
 from cbtorrent.magnet import Magnet, download_magnet
-from cbtorrent.metainfo import create
+from cbtorrent.metainfo import Torrent, create
 from cbtorrent.neural import FlowNetPolicy
 from cbtorrent.policy import Observation, SchedulingContext
 from cbtorrent.seeder import FileSource, SeedServer
@@ -354,6 +354,93 @@ class HolepunchTests(unittest.TestCase):
         now[0] = 1.0
         sess.receive(pack_message(MSG_CONNECT, ("203.0.113.22", 6884)))
         self.assertEqual(len(events), before + 1)
+
+
+class SeedServerHolepunchTests(unittest.IsolatedAsyncioTestCase):
+    def _make_torrent(self, *, private=False):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        src = root / "data.bin"
+        src.write_bytes(b"hello bep55" * 1024)
+        dest = root / "data.torrent"
+        torrent = create(src, dest, piece_length=16384)
+        if private:
+            raw = decode(dest.read_bytes())
+            raw[b"info"][b"private"] = 1
+            torrent = Torrent.from_bytes(encode(raw))
+        source = FileSource(torrent, src)
+        self.addCleanup(source.close)
+        return torrent, source
+
+    def _fake_peer(self, addr, *, handshaken=True, closing=False, remote_id=7):
+        class _Writer:
+            def get_extra_info(self, name):
+                return addr if name == "peername" else None
+
+            def is_closing(self):
+                return closing
+
+        class _Peer:
+            def __init__(self, writer):
+                self.writer = writer
+                self.handshaken = handshaken
+                self.holepunch = HolepunchSession(addr)
+                self.holepunch.remote_id = remote_id
+                self.sent = []
+
+            def send_nowait(self, frame):
+                self.sent.append(frame)
+                return False
+
+        return _Peer(_Writer())
+
+    async def test_private_torrent_disables_holepunch(self):
+        torrent, source = self._make_torrent(private=True)
+        seeder = SeedServer(torrent, source, holepunch=True)
+        self.assertFalse(seeder.enable_holepunch)
+        peer = self._fake_peer(("127.0.0.1", 40001))
+        self.assertIsNone(seeder._make_holepunch(peer.writer))
+
+    async def test_seeder_mediates_rendezvous_and_errors(self):
+        torrent, source = self._make_torrent(private=False)
+        seeder = SeedServer(torrent, source, holepunch=True)
+        self.assertTrue(seeder.enable_holepunch)
+
+        addr_a = ("127.0.0.1", 40001)
+        addr_b = ("127.0.0.1", 40002)
+        addr_c = ("127.0.0.1", 40003)
+
+        peer_a = self._fake_peer(addr_a, remote_id=7)
+        peer_a.holepunch = seeder._make_holepunch(peer_a.writer)
+        peer_a.holepunch.remote_id = 7
+        seeder._holepunch_peers[addr_a] = peer_a
+
+        # ERR_NO_SELF when requesting oneself.
+        reply = peer_a.holepunch.receive(pack_message(MSG_RENDEZVOUS, addr_a))
+        self.assertEqual(parse_message(reply[6:]), (MSG_ERROR, addr_a, ERR_NO_SELF))
+
+        # ERR_NOT_CONNECTED when target is not connected to the seeder.
+        reply = peer_a.holepunch.receive(pack_message(MSG_RENDEZVOUS, addr_b))
+        self.assertEqual(parse_message(reply[6:]), (MSG_ERROR, addr_b, ERR_NOT_CONNECTED))
+
+        # ERR_NO_SUPPORT when target did not negotiate ut_holepunch.
+        peer_c = self._fake_peer(addr_c, remote_id=0)
+        peer_c.holepunch = seeder._make_holepunch(peer_c.writer)
+        peer_c.holepunch.remote_id = 0
+        seeder._holepunch_peers[addr_c] = peer_c
+        reply = peer_a.holepunch.receive(pack_message(MSG_RENDEZVOUS, addr_c))
+        self.assertEqual(parse_message(reply[6:]), (MSG_ERROR, addr_c, ERR_NO_SUPPORT))
+
+        # Successful mediation sends MSG_CONNECT to both peers.
+        peer_b = self._fake_peer(addr_b, remote_id=9)
+        peer_b.holepunch = seeder._make_holepunch(peer_b.writer)
+        peer_b.holepunch.remote_id = 9
+        seeder._holepunch_peers[addr_b] = peer_b
+        reply = peer_a.holepunch.receive(pack_message(MSG_RENDEZVOUS, addr_b))
+        self.assertEqual(parse_message(reply[6:]), (MSG_CONNECT, addr_b, 0))
+        self.assertEqual(len(peer_b.sent), 1)
+        self.assertEqual(parse_message(peer_b.sent[0][6:]), (MSG_CONNECT, addr_a, 0))
 
 
 if __name__ == "__main__":

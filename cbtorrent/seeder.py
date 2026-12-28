@@ -14,6 +14,8 @@ from .metainfo import V2_BLOCK, merkle_levels, merkle_proof
 from .metrics import Metrics
 from .mse import accept_stream
 from .filepaths import open_payload, reject_symlinks
+from .holepunch import ERR_NOT_CONNECTED, ERR_NO_SELF, ERR_NO_SUPPORT, HolepunchSession
+from .pex import contact
 from .utp import UtpEndpoint
 from .wire import (BLOCK_SIZE, HASH_FIELDS, PROTOCOL, Peer, hashes_message, message,
                    parse_hash_request, start_fast_server)
@@ -221,7 +223,8 @@ class FileSource:
 class SeedServer:
     def __init__(self, torrent, source, *, metrics=None, peer_id=None, max_clients=32,
                  timeout=30.0, rate=0, latency=0.0, pex_factory=None, delay=0.0,
-                 encryption="off", enable_utp=False, enable_tcp=True, ipv6=True):
+                 encryption="off", enable_utp=False, enable_tcp=True, ipv6=True,
+                 holepunch=False):
         """rate and latency serialize each block (a slow peer). delay is a pipelined
         network delay standing in for round-trip time: a reply is sent no earlier
         than delay after its request arrived, while rate still limits the link."""
@@ -243,6 +246,8 @@ class SeedServer:
         self.enable_tcp = enable_tcp
         self.ipv6 = ipv6
         self.pex_factory = pex_factory if not torrent.private else None
+        self.enable_holepunch = bool(holepunch) and not torrent.private
+        self._holepunch_peers = {}
         self.server = None
         self.server6 = None  # the IPv6 half of a wildcard (dual-stack) listener
         self.utp = None
@@ -282,6 +287,37 @@ class SeedServer:
                 actual_port = utp_port
         return actual_port
 
+    def _make_holepunch(self, writer):
+        if not self.enable_holepunch:
+            return None
+        info = writer.get_extra_info("peername")
+        if not info or len(info) < 2:
+            return None
+        remote = contact(info[0], info[1])
+        if remote is None:
+            return None
+
+        def on_rendezvous(requester, target):
+            if requester is None:
+                return None
+            req_peer = self._holepunch_peers.get(requester)
+            if requester == target:
+                return req_peer.holepunch.make_error(target, ERR_NO_SELF) if (req_peer and req_peer.holepunch) else None
+            target_peer = self._holepunch_peers.get(target)
+            if target_peer is None or not target_peer.handshaken or target_peer.writer.is_closing():
+                return req_peer.holepunch.make_error(target, ERR_NOT_CONNECTED) if (req_peer and req_peer.holepunch) else None
+            if target_peer.holepunch is None or not target_peer.holepunch.remote_id:
+                return req_peer.holepunch.make_error(target, ERR_NO_SUPPORT) if (req_peer and req_peer.holepunch) else None
+            msg_to_target = target_peer.holepunch.make_connect(requester)
+            if msg_to_target is not None:
+                try:
+                    target_peer.send_nowait(msg_to_target)
+                except OSError:
+                    pass
+            return req_peer.holepunch.make_connect(target) if (req_peer and req_peer.holepunch) else None
+
+        return HolepunchSession(remote, on_rendezvous=on_rendezvous)
+
     def _accept(self, reader, writer):
         if len(self.tasks) >= self.max_clients:
             writer.close()
@@ -306,8 +342,10 @@ class SeedServer:
                 )
                 self.metrics.wire_sent_bytes += m_sent
                 self.metrics.wire_received_bytes += m_recv
+            hp = self._make_holepunch(writer)
             peer = Peer(reader, writer, self.torrent, self.metrics, self.timeout,
-                        pex=self.pex_factory(writer) if self.pex_factory else None)
+                        pex=self.pex_factory(writer) if self.pex_factory else None,
+                        holepunch=hp)
             reply = await peer.read(68)
             if reply[:20] != PROTOCOL or reply[28:48] != self.torrent.info_hash or reply[48:] == self.peer_id:
                 raise ValueError("invalid incoming handshake")
@@ -318,7 +356,11 @@ class SeedServer:
             peer.handshaken = True
             self.metrics.incoming_peers += 1
             if reply[25] & 0x10:
-                await peer.send(extension_handshake(peer.extensions.info, pex=peer.pex is not None))
+                await peer.send(extension_handshake(
+                    peer.extensions.info,
+                    pex=peer.pex is not None,
+                    holepunch=peer.holepunch is not None,
+                ))
             if peer.fast_ext and len(self.source.verified) == len(self.torrent.hashes):
                 await peer.send(message(14))  # BEP 6 HAVE_ALL
             elif peer.fast_ext and not self.source.verified:
@@ -329,6 +371,8 @@ class SeedServer:
                     bitfield[index // 8] |= 128 >> (index % 8)
                 await peer.send(message(5, bitfield))
             self.peers.add(peer)
+            if peer.holepunch is not None and peer.holepunch.remote is not None:
+                self._holepunch_peers[peer.holepunch.remote] = peer
             throttled = bool(self.delay or self.latency or self.rate)
             if not throttled and not encrypted:
                 # The connection's data callback answers REQUEST bursts itself
@@ -451,6 +495,9 @@ class SeedServer:
         finally:
             if peer is not None:
                 self.peers.discard(peer)
+                if peer.holepunch is not None and peer.holepunch.remote is not None:
+                    if self._holepunch_peers.get(peer.holepunch.remote) is peer:
+                        self._holepunch_peers.pop(peer.holepunch.remote, None)
                 await peer.close()
             else:
                 writer.close()
