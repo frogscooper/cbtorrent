@@ -137,38 +137,37 @@ network is usually the bottleneck, so expect lower CPU and faster resume rather
 than faster downloads. What remains per block is the Python stream loop and the
 policy's own telemetry work.
 
-On the `experiment/zig-flownet-speed` branch, native connections aggregate that
-telemetry in Zig. `LinkState` in `native/src/conn.zig` keeps the same rolling
-arrival window and RTT/rate EWMAs as `PeerTelemetry.record_block`, plus real
-request-table counters: pending depth, snubbed requests, oldest outstanding
-request, and choke/unchoke transitions. `drain` folds every accepted block into
-one `LinkStats` struct and, in summary mode, emits events only for piece
-completion or raced pieces, so Python updates FlowNet once per drain batch
-instead of once per block; the hazard feature now includes the measured snub
-fraction. `PeerTelemetry.record_batch` copies Zig's per-block RTT, rate, and
-jitter estimators directly in O(1), and `PieceState.last_progress` is updated in
-Zig on every accepted block. At ABI 9, `Conn.step` fuses `drain` → `refill` →
-`flush` into one FFI call per wakeup, and `Store`'s `AsyncWriter` verifies and
-writes completed pieces on a Zig worker pool with batched self-pipe completions.
-At ABI 10, `OnlineFlowNet` (`native/src/flownet.zig`) runs the 12→16→17 residual
-MLP, Sherman-Morrison RLS covariance update, Adam encoder update, and
-window/hazard heads in Zig SIMD (~41× faster `update_rate`).
-The `benchmark` CLI also includes a
-`--suite throughput` suite (unlimited-rate 64 KiB, 256 KiB, and 1 MiB scenarios
-plus a 12 ms propagation-delay WAN scenario) with `median_throughput_mib_s`
-reported in summary JSON.
-reports. The pure-Python path still records every block, and FlowNet's dense
-layers now use `math.sumprod`.
+Native connections aggregate that telemetry in Zig. `LinkState` in
+`native/src/conn.zig` keeps the same rolling arrival window and RTT/rate EWMAs
+as `PeerTelemetry.record_block`, plus real request-table counters: pending
+depth, snubbed requests, oldest outstanding request, and choke/unchoke
+transitions. `drain` folds every accepted block into one `LinkStats` struct and,
+in summary mode, emits events only for piece completion or raced pieces, so
+Python updates FlowNet once per drain batch instead of once per block; the
+hazard feature now includes the measured snub fraction.
+`PeerTelemetry.record_batch` copies Zig's per-block RTT, rate, and jitter
+estimators directly in O(1), and `PieceState.last_progress` is updated in Zig on
+every accepted block. `Conn.step` fuses `drain` → `refill` → `flush` into one
+FFI call per wakeup, and `Store`'s `AsyncWriter` verifies and writes completed
+pieces on a Zig worker pool with batched self-pipe completions. `OnlineFlowNet`
+(`native/src/flownet.zig`) runs the neural model and updates in Zig SIMD. The
+`benchmark` CLI also includes a `--suite throughput` suite (unlimited-rate
+64 KiB, 256 KiB, and 1 MiB scenarios plus a 12 ms propagation-delay WAN
+scenario) with `median_throughput_mib_s` reported in summary JSON reports. The
+pure-Python path still records every block, and FlowNet's dense layers now use
+`math.sumprod`.
 
-On `perf/zig-io-thread`, native TCP connections hand their sockets to one
-dedicated Zig reactor thread (`native/src/reactor.zig`, ABI 9). It waits with
-`epoll` on Linux or `poll` elsewhere, pumps bytes into each connection's receive
-buffer off the asyncio thread (including MSE/PE RC4), and wakes Python through a
-single coalesced self-pipe only when a reader's `read_want` is met or the peer
-reaches EOF/error. `Conn` guards its receive buffer with a mutex, and
+Native TCP connections hand their sockets to one dedicated Zig reactor thread
+(`native/src/reactor.zig`). It waits with `epoll` on Linux, `WSAPoll` on
+Windows, or `poll` elsewhere, pumps bytes into each connection's receive buffer
+off the asyncio thread (including MSE/PE RC4), and wakes Python through a
+single coalesced wake channel only when a reader's `read_want` is met or the
+peer reaches EOF/error. `Conn` guards its receive buffer with a mutex, and
 deregistration synchronizes with the reactor before a socket closes or a `Conn`
 is freed. `CBTORRENT_REACTOR=off` keeps the previous per-connection asyncio
-reader.
+reader. The current native core uses `ABI_VERSION = 16` (see `CHANGELOG.md` for
+the Tier 2/3B upgrades including incremental SHA-1, the 16 MiB LRU upload
+cache, GIL-free steady-state step/serve, and Zig BEP 29 uTP).
 
 Downloader CPU outside the data plane is measured with
 `benchmarks/profile_download.py` (`profile` for a cProfile of one download,
