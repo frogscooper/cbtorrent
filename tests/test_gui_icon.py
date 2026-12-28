@@ -52,11 +52,18 @@ def _gui_unavailable(testcase, reason):
     testcase.skipTest(reason)
 
 
-def _require_display(testcase):
+def _import_tk(testcase):
     try:
         import tkinter as tk
     except ImportError as error:
         _gui_unavailable(testcase, f"tkinter is not installed: {error}")
+        return None
+    return tk
+
+
+def _require_display(testcase):
+    tk = _import_tk(testcase)
+    if tk is None:
         return
     try:
         probe = tk.Tk()
@@ -67,10 +74,8 @@ def _require_display(testcase):
 
 
 def _tk_root(testcase):
-    try:
-        import tkinter as tk
-    except ImportError as error:
-        _gui_unavailable(testcase, f"tkinter is not installed: {error}")
+    tk = _import_tk(testcase)
+    if tk is None:
         return None
     try:
         root = tk.Tk()
@@ -124,17 +129,17 @@ class WindowIconTests(unittest.TestCase):
             apply_window_icon(object())
 
     def test_png_failure_is_ignored(self):
+        root = _tk_root(self)
         import tkinter as tk
 
-        root = _tk_root(self)
         with patch("tkinter.PhotoImage", side_effect=tk.TclError("bad png")):
             apply_window_icon(root)
         self.assertFalse(hasattr(root, "_cbtorrent_icon_images"))
 
     def test_apply_window_icon_uses_small_pngs_and_default_flag(self):
+        root = _tk_root(self)
         import tkinter as tk
 
-        root = _tk_root(self)
         calls = []
         original = tk.Wm.iconphoto
 
@@ -208,7 +213,7 @@ class CreateWindowIconTests(unittest.TestCase):
         self.assertIn("tkinter", str(caught.exception))
 
     def test_display_failure_is_still_a_clean_exit(self):
-        import tkinter as tk
+        tk = _import_tk(self)
 
         with patch.object(tk, "Tk", side_effect=tk.TclError("no display")):
             with self.assertRaises(SystemExit) as caught:
@@ -218,9 +223,9 @@ class CreateWindowIconTests(unittest.TestCase):
         self.assertIn("tkinter", message)
 
     def test_broken_icon_does_not_report_no_display(self):
+        _require_display(self)
         import tkinter as tk
 
-        _require_display(self)
         with tempfile.TemporaryDirectory() as tmp:
             with patch("tkinter.PhotoImage", side_effect=tk.TclError("bad png")):
                 window = create_window(
