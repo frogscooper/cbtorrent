@@ -1207,7 +1207,10 @@ class NeuralPolicy:
         self.isolated_congestion_peers = iso_count
 
         if self.congestion_scale < 1.0 and frac < 0.30 and (r_bar is None or r_bar < 0.45):
-            self.congestion_scale = min(1.0, self.congestion_scale + 0.05)
+            # Recover faster once shared queueing clears (r_bar < 0.35), while
+            # staying cautious (+0.05) when correlation is still borderline.
+            step = 0.10 if (r_bar is None or r_bar < 0.35) else 0.05
+            self.congestion_scale = min(1.0, self.congestion_scale + step)
         return False
 
     def _maybe_end_epoch(self, now):

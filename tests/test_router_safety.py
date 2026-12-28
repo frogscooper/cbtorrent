@@ -138,6 +138,18 @@ class FlowNetRouterSafetyTests(unittest.TestCase):
         _ = policy.pipeline_for(peers[0])
         self.assertEqual(policy.peers[peers[0]].probe_window, 0)
 
+        # Once queues clear cleanly across peers for a couple epochs,
+        # congestion_scale recovers at +0.10/epoch.
+        before_recovery = policy.congestion_scale
+        for p in peers[:6]:
+            st = policy.peers[p]
+            st.ewma_rtt = st.min_rtt
+            st.queue_history.clear()
+        policy._last_sbd_corr = None
+        clock[0] += 0.6
+        policy.record_bytes(4 * 1024 * 1024)
+        self.assertAlmostEqual(policy.congestion_scale, min(1.0, before_recovery + 0.10), places=3)
+
 
 class DhtRouterSafetyTests(unittest.IsolatedAsyncioTestCase):
     async def test_dht_outbound_pacer_and_discovery_inflight_cap(self):
