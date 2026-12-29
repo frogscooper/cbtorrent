@@ -282,3 +282,121 @@ async def _dual(one):
     # Each family's list is already capped at 200; keep both.
     peers = tuple(dict.fromkeys(p for r in results for p in r.peers))[:400]
     return Announce(peers, min(r.interval for r in results), sum(r.response_bytes for r in results))
+
+
+def scrape_url(announce_url: str) -> str:
+    """Derive a BEP 48 HTTP(S) scrape URL from an announce URL."""
+    parts = urlsplit(announce_url)
+    path = parts.path
+    slash = path.rfind("/")
+    tail = path[slash + 1:]
+    if not tail.startswith("announce"):
+        raise ValueError("tracker URL does not support BEP 48 scrape conversion")
+    new_path = path[:slash + 1] + "scrape" + tail[len("announce"):]
+    return parts._replace(path=new_path, query="", fragment="").geturl()
+
+
+def parse_scrape_response(raw: bytes, info_hash: bytes) -> dict[str, int]:
+    """Parse a BEP 48 bencoded scrape response for one info_hash."""
+    if len(info_hash) != 20:
+        raise ValueError("invalid info_hash length")
+    data = decode(raw, max_size=MAX_RESPONSE)
+    if not isinstance(data, dict):
+        raise ValueError("invalid scrape response")
+    if b"failure reason" in data:
+        reason = data[b"failure reason"]
+        raise ValueError(reason.decode("utf-8", "replace") if isinstance(reason, bytes) else str(reason))
+    files = data.get(b"files")
+    if not isinstance(files, dict):
+        raise ValueError("scrape response missing files dict")
+    entry = files.get(info_hash)
+    if not isinstance(entry, dict):
+        raise ValueError("scrape response missing requested info_hash")
+    def _num(key):
+        val = entry.get(key, 0)
+        return val if type(val) is int and val >= 0 else 0
+    return {
+        "complete": _num(b"complete"),
+        "incomplete": _num(b"incomplete"),
+        "downloaded": _num(b"downloaded"),
+    }
+
+
+async def scrape(url: str, info_hash: bytes, *, timeout: float = 10.0) -> dict[str, int]:
+    """Query BEP 48 HTTP(S) or BEP 15 UDP scrape counts for one info_hash."""
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("tracker timeout must be positive and finite")
+    if len(info_hash) != 20:
+        raise ValueError("invalid info_hash length")
+    parts = urlsplit(url)
+    if parts.scheme == "udp":
+        host = (parts.hostname or "").strip("[]")
+        port = parts.port or 80
+        if not host or not 1 <= port <= 65535:
+            raise ValueError("invalid UDP tracker URL")
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_DGRAM)
+        sock.setblocking(False)
+        loop = asyncio.get_running_loop()
+        try:
+            async with asyncio.timeout(timeout * 2):
+                infos = await loop.getaddrinfo(host, port, family=family, type=socket.SOCK_DGRAM)
+                target = infos[0][4]
+                tx = int.from_bytes(os.urandom(4), "big")
+                await loop.sock_sendto(sock, struct.pack("!QII", UDP_MAGIC, 0, tx) + b"", target)
+                while True:
+                    reply = await loop.sock_recv(sock, 2048)
+                    if len(reply) >= 16:
+                        action, r_tx, conn_id = struct.unpack("!IIQ", reply[:16])
+                        if action == 0 and r_tx == tx:
+                            break
+                tx = int.from_bytes(os.urandom(4), "big")
+                await loop.sock_sendto(sock, struct.pack("!QII", conn_id, 2, tx) + info_hash, target)
+                while True:
+                    reply = await loop.sock_recv(sock, 2048)
+                    if len(reply) >= 20:
+                        action, r_tx = struct.unpack("!II", reply[:8])
+                        if action == 2 and r_tx == tx:
+                            seeders, completed, leechers = struct.unpack("!III", reply[8:20])
+                            return {"complete": seeders, "downloaded": completed, "incomplete": leechers}
+                        if action == 3 and r_tx == tx:
+                            raise ValueError(reply[8:].decode("utf-8", "replace"))
+        finally:
+            sock.close()
+    target_url = scrape_url(url) if parts.path.rsplit("/", 1)[-1].startswith("announce") else url
+    t_parts = urlsplit(target_url)
+    if t_parts.scheme not in ("http", "https"):
+        raise ValueError("unsupported tracker scrape scheme")
+    host = (t_parts.hostname or "").strip("[]")
+    port = t_parts.port or (443 if t_parts.scheme == "https" else 80)
+    query = urlencode({"info_hash": info_hash})
+    path = (t_parts.path or "/") + (f"?{t_parts.query}&{query}" if t_parts.query else f"?{query}")
+    use_ssl = t_parts.scheme == "https"
+    async with asyncio.timeout(timeout):
+        reader, writer = await asyncio.open_connection(
+            host, port, ssl=use_ssl, server_hostname=host if use_ssl else None)
+        try:
+            req = (
+                f"GET {path} HTTP/1.0\r\n"
+                f"Host: {t_parts.netloc}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            writer.write(req)
+            await writer.drain()
+            raw = await reader.read(MAX_RESPONSE + 1)
+            if len(raw) > MAX_RESPONSE:
+                raise ValueError("scrape response exceeds limit")
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+    header, sep, body = raw.partition(b"\r\n\r\n")
+    if not sep:
+        raise ValueError("malformed HTTP scrape response")
+    status_line = header.split(b"\r\n", 1)[0]
+    parts_line = status_line.split(b" ", 2)
+    if len(parts_line) < 2 or not parts_line[1].startswith(b"2"):
+        raise ValueError(f"tracker scrape HTTP error: {status_line.decode('latin-1', 'replace')}")
+    return parse_scrape_response(body, info_hash)
