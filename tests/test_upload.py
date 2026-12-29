@@ -8,18 +8,21 @@ stays bounded when the peer stops reading, and CANCEL removes queued requests.
 """
 import asyncio
 import contextlib
+import errno
 import hashlib
 import random
 import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from cbtorrent import native
 from cbtorrent.metainfo import Torrent, create
 from cbtorrent.metrics import Metrics
 from cbtorrent.seeder import FileSource, SeedServer
 from cbtorrent.storage import Storage
+from cbtorrent.utp import UtpEndpoint
 from cbtorrent.wire import (BLOCK_SIZE, PROTOCOL, SERVE_WRITE_LIMIT, Peer, PieceBuffer, message,
                            open_fast_connection)
 
@@ -267,6 +270,65 @@ class SeedServerUploadTests(UploadFixture):
         peer._nc.encrypted = True
         self.assertEqual(peer._serve_step(), (False, native.SERVE_STOP))
         self.assertIsNone(peer._serve_store)  # nothing was allowed on the connection
+
+    async def test_ephemeral_shared_listen_lets_udp_choose_the_port(self):
+        # Windows TCP ephemeral ports can sit in a Hyper-V UDP excluded range.
+        # Asking UDP for port 0 lets the OS pick a port UDP is allowed to bind.
+        source = FileSource(self.torrent, self.src)
+        self.addCleanup(source.close)
+        server = SeedServer(self.torrent, source, enable_utp=True)
+        seen = []
+        real_start = UtpEndpoint.start
+
+        async def capture_udp_port(endpoint, host="0.0.0.0", port=0):
+            seen.append(port)
+            return await real_start(endpoint, host, port)
+
+        with mock.patch.object(UtpEndpoint, "start", capture_udp_port):
+            port = await server.start("127.0.0.1", 0)
+        self.addAsyncCleanup(server.close)
+        self.assertEqual(seen, [0])
+        self.assertEqual(server.server.sockets[0].getsockname()[1], port)
+        self.assertEqual(server.utp.sockname[1], port)
+
+    async def test_ephemeral_listen_retries_when_udp_bind_is_denied(self):
+        # Windows can refuse a UDP bind with WSAEACCES (WinError 10013).
+        source = FileSource(self.torrent, self.src)
+        self.addCleanup(source.close)
+        server = SeedServer(self.torrent, source, enable_utp=True)
+        calls = {"n": 0}
+        real_start = UtpEndpoint.start
+
+        async def deny_first_udp_bind(endpoint, host="0.0.0.0", port=0):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise PermissionError(errno.EACCES, "denied")
+            return await real_start(endpoint, host, port)
+
+        with mock.patch.object(UtpEndpoint, "start", deny_first_udp_bind):
+            port = await server.start("127.0.0.1", 0)
+        self.addAsyncCleanup(server.close)
+        self.assertGreater(port, 0)
+        self.assertGreaterEqual(calls["n"], 2)
+
+    async def test_explicit_listen_port_does_not_retry_udp_bind_denial(self):
+        source = FileSource(self.torrent, self.src)
+        self.addCleanup(source.close)
+        probe = SeedServer(self.torrent, source)
+        port = await probe.start("127.0.0.1", 0)
+        await probe.close()
+        server = SeedServer(self.torrent, source, enable_utp=True)
+        calls = {"n": 0}
+
+        async def deny_udp_bind(endpoint, host="0.0.0.0", port=0):
+            calls["n"] += 1
+            raise PermissionError(errno.EACCES, "denied")
+
+        with mock.patch.object(UtpEndpoint, "start", deny_udp_bind):
+            with self.assertRaises(PermissionError):
+                await server.start("127.0.0.1", port)
+        self.assertEqual(calls["n"], 1)
+        await server.close()
 
 
 class PeerUploadTests(UploadFixture):

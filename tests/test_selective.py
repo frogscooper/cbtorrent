@@ -49,29 +49,30 @@ class SelectiveDownloadTests(unittest.IsolatedAsyncioTestCase):
                 torrent.selected_pieces([99])
 
     async def test_selective_download_fetches_only_wanted_pieces(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            torrent, src, expected = self._build_multifile_torrent(root)
-            by_name = {"/".join(f.path): idx for idx, f in enumerate(torrent.files)}
-            source = FileSource(torrent, src)
-            self.addCleanup(source.close)
-            seeder = SeedServer(torrent, source)
-            port = await seeder.start("127.0.0.1", 0)
-            self.addAsyncCleanup(seeder.close)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        torrent, src, expected = self._build_multifile_torrent(root)
+        by_name = {"/".join(f.path): idx for idx, f in enumerate(torrent.files)}
+        source = FileSource(torrent, src)
+        self.addCleanup(source.close)
+        seeder = SeedServer(torrent, source)
+        port = await seeder.start("127.0.0.1", 0)
+        self.addAsyncCleanup(seeder.close)
 
-            out = root / "out"
-            idx_c = by_name["c.bin"]
-            wanted = torrent.selected_pieces([idx_c])
-            report = await download(
-                torrent, [("127.0.0.1", port)], out,
-                timeout=5.0, piece_timeout=10.0,
-                use_trackers=False, use_dht=False, use_lsd=False,
-                port_mapping=False, listen_host="127.0.0.1",
-                selected_files=[idx_c],
-            )
-            self.assertTrue(report["complete"])
-            self.assertEqual(report["selected_files"], 1)
-            self.assertEqual(report["wanted_pieces"], len(wanted))
-            self.assertEqual(report["verified_bytes"], sum(torrent.piece_size(i) for i in wanted))
-            self.assertEqual((out / "c.bin").read_bytes(), expected["c.bin"])
-            self.assertEqual(report["wasted_payload_bytes"], 0)
+        out = root / "out"
+        idx_c = by_name["c.bin"]
+        wanted = torrent.selected_pieces([idx_c])
+        report = await download(
+            torrent, [("127.0.0.1", port)], out,
+            timeout=5.0, piece_timeout=10.0,
+            use_trackers=False, use_dht=False, use_lsd=False,
+            port_mapping=False, listen_host="127.0.0.1",
+            selected_files=[idx_c],
+        )
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["selected_files"], 1)
+        self.assertEqual(report["wanted_pieces"], len(wanted))
+        self.assertEqual(report["verified_bytes"], sum(torrent.piece_size(i) for i in wanted))
+        self.assertEqual((out / "c.bin").read_bytes(), expected["c.bin"])
+        self.assertEqual(report["wasted_payload_bytes"], 0)

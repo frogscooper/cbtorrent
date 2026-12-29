@@ -5,6 +5,7 @@ injected with the endpoint's `drop_hook`, driven by a seeded RNG, so runs are
 deterministic up to event-loop timing.
 """
 import asyncio
+import errno
 import random
 import socket
 import unittest
@@ -536,6 +537,25 @@ class UtpStreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(p.client._conns, {})
             with self.assertRaises(TimeoutError):
                 await p.c_writer.drain()
+
+    async def test_ephemeral_bind_retries_after_permission_error(self):
+        endpoint = UtpEndpoint()
+        calls = {"n": 0}
+        real_bind = socket.socket.bind
+
+        def deny_first(sock, addr):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise PermissionError(errno.EACCES, "denied")
+            return real_bind(sock, addr)
+
+        try:
+            with mock.patch.object(socket.socket, "bind", deny_first):
+                port = await endpoint.start("127.0.0.1", 0)
+            self.assertGreater(port, 0)
+            self.assertGreaterEqual(calls["n"], 2)
+        finally:
+            await endpoint.close()
 
     async def test_connect_timeout_and_cancellation_release_state(self):
         silent = UtpEndpoint()  # no on_accept: SYNs are ignored

@@ -1500,3 +1500,25 @@ engine in `cbtorrent/utp.py`, keeping deterministic packet-fault tests intact.
 **Try yourself:** Run `CBTORRENT_NATIVE=require python -m unittest tests/test_native.py -k Tier3B -v`
 and inspect `test_reactor_auto_serve_uploads_gil_free_and_store_close_is_safe`
 to see 64 KiB served from `NativeStore` while Python's waiter stays asleep.
+
+## [#66 - Windows CI: temp-dir handles and ephemeral uTP bind](https://github.com/frogscooper/cbtorrent/pull/66)
+
+**What changed:** Windows test jobs failed for two independent reasons. Rate-limit
+and sequential tests deleted a TemporaryDirectory while FileSource still held the
+seed file open. Separately, SeedServer could bind TCP to an ephemeral port that
+Windows then refused for UDP with WinError 10013.
+
+**How it works:** Those tests now register TemporaryDirectory cleanup first, then
+close the seeder and FileSource, so the handle is gone before the directory is
+removed. When listen port is 0 and both TCP and uTP are enabled, SeedServer asks
+UDP to bind port 0 first, then binds TCP to that port. Windows can give TCP an
+ephemeral port that UDP may not use, and TCP-first retries can stay inside that
+reserved cluster. An explicit port still fails immediately. UtpEndpoint also
+retries a port 0 bind if Windows rejects the chosen UDP port.
+
+**Read first:** `SeedServer.start` in `cbtorrent/seeder.py`, then
+`tests/test_ratelimit.py`, `tests/test_sequential.py`, and the retry tests in
+`tests/test_upload.py`.
+
+**Try yourself:** Leave a FileSource open and delete its temp directory. On
+Windows that raises WinError 32. Close the source first and the delete succeeds.
