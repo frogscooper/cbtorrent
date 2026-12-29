@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sha1 = @import("sha1.zig");
+const merkle = @import("merkle.zig");
 const store = @import("store.zig");
 const conn = @import("conn.zig");
 const rc4 = @import("rc4.zig");
@@ -17,7 +18,7 @@ const Conn = conn.Conn;
 const PieceState = conn.PieceState;
 const Event = conn.Event;
 
-pub const ABI_VERSION: u32 = 16;
+pub const ABI_VERSION: u32 = 17;
 
 const E_NOMEM: i32 = if (builtin.os.tag == .windows) -14 else -@as(i32, @intFromEnum(std.posix.E.NOMEM));
 
@@ -35,6 +36,32 @@ export fn cb_sha1_force_portable(on: i32) void {
 
 export fn cb_sha1(data: [*]const u8, len: usize, out: *[20]u8) void {
     sha1.hash(data[0..len], out);
+}
+
+/// Compute BEP 52 SHA-256 Merkle root of one piece into `out`.
+/// Returns 0 on success, -1 on invalid piece_length or len > piece_length.
+export fn cb_v2_piece_root(
+    data: [*]const u8,
+    len: usize,
+    piece_length: u64,
+    single_piece_file: i32,
+    out: *[32]u8,
+) i32 {
+    return if (merkle.pieceRoot(data[0..len], piece_length, single_piece_file != 0, out)) 0 else -1;
+}
+
+/// Verify one piece against a 32-byte BEP 52 SHA-256 Merkle root.
+/// Returns 0 = match, 1 = mismatch, -1 = invalid arguments.
+export fn cb_v2_piece_verify(
+    data: [*]const u8,
+    len: usize,
+    piece_length: u64,
+    single_piece_file: i32,
+    expected: *const [32]u8,
+) i32 {
+    var root: [32]u8 = undefined;
+    if (!merkle.pieceRoot(data[0..len], piece_length, single_piece_file != 0, &root)) return -1;
+    return if (std.mem.eql(u8, &root, expected)) 0 else 1;
 }
 
 // -------------------------------------------------------------------- rc4
@@ -84,9 +111,10 @@ export fn cb_store_open(
     writable: i32,
     check_size: i32,
     max_open: u32,
+    v2: i32,
     err: *i32,
 ) ?*Store {
-    return store.open(root, nfiles, rels, lengths, piece_length, npieces, hashes, writable != 0, check_size != 0, max_open, err);
+    return store.openMode(root, nfiles, rels, lengths, piece_length, npieces, hashes, writable != 0, check_size != 0, max_open, v2 != 0, err);
 }
 
 export fn cb_store_free(s: *Store) void {
@@ -559,6 +587,7 @@ export fn cb_utp_stream_info_size() u32 {
 
 test {
     _ = sha1;
+    _ = merkle;
     _ = store;
     _ = conn;
     _ = rc4;

@@ -29,7 +29,7 @@ import threading
 import weakref
 from pathlib import Path
 
-ABI_VERSION = 16
+ABI_VERSION = 17
 BLOCK = 16 * 1024
 READ_LOW_WATER = 1024 * 1024
 WRITE_HIGH_WATER = 1024 * 1024
@@ -153,6 +153,8 @@ _SIGNATURES = {
     "cb_sha1_accelerated": (_i32, []),
     "cb_sha1_force_portable": (None, [_i32]),
     "cb_sha1": (None, [_vp, _sz, _vp]),
+    "cb_v2_piece_root": (_i32, [_vp, _sz, _u64, _i32, _vp]),
+    "cb_v2_piece_verify": (_i32, [_vp, _sz, _u64, _i32, _vp]),
     "cb_rc4_new": (_vp, [_vp, _sz, _sz]),
     "cb_rc4_clone": (_vp, [_vp]),
     "cb_rc4_free": (None, [_vp]),
@@ -160,7 +162,7 @@ _SIGNATURES = {
     "cb_create_hash": (_i64, [_c.c_char_p, _u32, _c.POINTER(_c.c_char_p), _c.POINTER(_u64),
                               _u64, _u32, _vp]),
     "cb_store_open": (_vp, [_c.c_char_p, _u32, _c.POINTER(_c.c_char_p), _c.POINTER(_u64),
-                            _u64, _u32, _c.c_char_p, _i32, _i32, _u32, _c.POINTER(_i32)]),
+                            _u64, _u32, _c.c_char_p, _i32, _i32, _u32, _i32, _c.POINTER(_i32)]),
     "cb_store_free": (None, [_vp]),
     "cb_store_verify": (_i32, [_vp, _u32, _vp, _sz]),
     "cb_store_verify_write": (_i32, [_vp, _u32, _vp, _sz]),
@@ -406,6 +408,28 @@ def sha1(data) -> bytes:
     return out.raw
 
 
+def v2_piece_root(data, piece_length: int, *, single_piece_file: bool = False) -> bytes:
+    """Compute the 32-byte BEP 52 SHA-256 Merkle root of a piece."""
+    arg, _keep = _address(data)
+    out = _c.create_string_buffer(32)
+    rc = lib.cb_v2_piece_root(arg, len(data), piece_length, int(bool(single_piece_file)), out)
+    if rc < 0:
+        raise ValueError("invalid v2 piece length or data size")
+    return out.raw
+
+
+def v2_piece_verify(data, piece_length: int, expected: bytes, *, single_piece_file: bool = False) -> bool:
+    """True when `data` matches its 32-byte BEP 52 SHA-256 Merkle root."""
+    if len(expected) != 32:
+        raise ValueError("expected v2 piece root must be 32 bytes")
+    arg, _keep = _address(data)
+    exp_arg, _exp_keep = _address(expected)
+    rc = lib.cb_v2_piece_verify(arg, len(data), piece_length, int(bool(single_piece_file)), exp_arg)
+    if rc < 0:
+        return False
+    return rc == 0
+
+
 def piece_accept(state_address: int, offset: int, block) -> bool:
     """Copy a block into a native PieceState and advance incremental SHA-1."""
     arg, _keep = _address(block)
@@ -641,20 +665,25 @@ class NativeStore:
     """Hash-verified positional I/O over files Python already prepared."""
 
     def __init__(self, root, rels, lengths, piece_length, hashes, *, writable, check_size,
-                 max_open=MAX_OPEN_FILES):
+                 max_open=MAX_OPEN_FILES, v2=False):
         if not rels or len(rels) != len(lengths):
             raise ValueError("store needs one length per file")
+        v2 = bool(v2)
+        expected_hash_size = 32 if v2 else 20
         joined = b"".join(hashes)
+        if len(joined) != len(hashes) * expected_hash_size:
+            raise ValueError(f"store hashes must be {expected_hash_size} bytes each")
         encoded = [os.fsencode(rel) for rel in rels]
         rel_array = (_c.c_char_p * len(encoded))(*encoded)
         len_array = (_u64 * len(lengths))(*lengths)
         err = _i32(0)
         handle = lib.cb_store_open(os.fsencode(str(root)), len(encoded), rel_array, len_array,
                                    piece_length, len(hashes), joined, int(writable),
-                                   int(check_size), max_open, _c.byref(err))
+                                   int(check_size), max_open, int(v2), _c.byref(err))
         if not handle:
             raise error_for(err.value, root)
         self._h = handle
+        self.v2 = v2
         self.npieces = len(hashes)
         self.piece_length = piece_length
         self.total = sum(lengths)
@@ -710,7 +739,7 @@ class NativeStore:
         arg, keep = _address(data)
         d_arg = None
         d_keep = None
-        if prehashed_digest is not None:
+        if prehashed_digest is not None and not self.v2:
             if len(prehashed_digest) != 20:
                 raise ValueError("prehashed_digest must be 20 bytes")
             d_arg, d_keep = _address(prehashed_digest)

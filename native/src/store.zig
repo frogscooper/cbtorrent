@@ -8,6 +8,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sha1 = @import("sha1.zig");
+const merkle = @import("merkle.zig");
 
 const is_windows = builtin.os.tag == .windows;
 const posix = std.posix;
@@ -341,9 +342,11 @@ const AsyncWriter = struct {
         defer self.mutex.unlock();
         if (self.stop) return E_CLOSED;
         var job: WriteJob = .{ .index = index, .data = data, .len = len, .tag = tag };
-        if (prehashed) |d| {
-            job.has_digest = true;
-            job.digest = d.*;
+        if (!self.store.v2) {
+            if (prehashed) |d| {
+                job.has_digest = true;
+                job.digest = d.*;
+            }
         }
         self.jobs.append(alloc, job) catch
             return -@as(i32, @intFromEnum(posix.E.NOMEM));
@@ -393,6 +396,7 @@ pub const Store = struct {
     root_fd: Fd,
     writable: bool,
     check_size: bool,
+    v2: bool = false,
     piece_length: u64,
     total: u64,
     npieces: u32,
@@ -417,6 +421,13 @@ pub const Store = struct {
     pub fn pieceSpan(self: *const Store, index: u32) ?struct { start: u64, size: u64 } {
         if (index >= self.npieces) return null;
         const start = @as(u64, index) * self.piece_length;
+        if (self.v2) {
+            const idx = self.firstFile(start);
+            if (idx >= self.files.len) return null;
+            const f = &self.files[idx];
+            if (start < f.offset or start >= f.offset + f.length) return null;
+            return .{ .start = start, .size = @min(self.piece_length, f.offset + f.length - start) };
+        }
         return .{ .start = start, .size = @min(self.piece_length, self.total - start) };
     }
 
@@ -718,6 +729,20 @@ pub const Store = struct {
     }
 
     pub fn verify(self: *const Store, index: u32, data: []const u8) bool {
+        if (self.v2) {
+            if (index >= self.npieces) return false;
+            const start = @as(u64, index) * self.piece_length;
+            const idx = self.firstFile(start);
+            if (idx >= self.files.len) return false;
+            const f = &self.files[idx];
+            if (start < f.offset or start >= f.offset + f.length) return false;
+            const expected_size = @min(self.piece_length, f.offset + f.length - start);
+            if (data.len != expected_size) return false;
+            const expected: *const [merkle.HASH_SIZE]u8 = @ptrCast(
+                self.hashes[@as(usize, index) * merkle.HASH_SIZE ..][0..merkle.HASH_SIZE],
+            );
+            return merkle.verifyPiece(data, self.piece_length, f.length <= self.piece_length, expected);
+        }
         const span = self.pieceSpan(index) orelse return false;
         if (data.len != span.size) return false;
         var digest: [20]u8 = undefined;
@@ -726,6 +751,7 @@ pub const Store = struct {
     }
 
     pub fn verifyDigest(self: *const Store, index: u32, len: usize, digest: *const [20]u8) bool {
+        if (self.v2) return false;
         const span = self.pieceSpan(index) orelse return false;
         if (len != span.size) return false;
         return std.mem.eql(u8, digest, self.hashes[@as(usize, index) * 20 ..][0..20]);
@@ -885,11 +911,33 @@ pub fn open(
     max_open: u32,
     err: *i32,
 ) ?*Store {
+    return openMode(root, nfiles, rels, lengths, piece_length, npieces, hashes, writable, check_size, max_open, false, err);
+}
+
+pub fn openMode(
+    root: [*:0]const u8,
+    nfiles: u32,
+    rels: [*]const [*:0]const u8,
+    lengths: [*]const u64,
+    piece_length: u64,
+    npieces: u32,
+    hashes: [*]const u8,
+    writable: bool,
+    check_size: bool,
+    max_open: u32,
+    v2: bool,
+    err: *i32,
+) ?*Store {
     err.* = 0;
     if (nfiles == 0 or piece_length == 0 or max_open == 0) {
         err.* = E_BOUNDS;
         return null;
     }
+    if (v2 and !merkle.validPieceLength(piece_length)) {
+        err.* = E_BOUNDS;
+        return null;
+    }
+    const hash_size: usize = if (v2) merkle.HASH_SIZE else 20;
     const root_fd = openRootDir(root, err) orelse return null;
     const self = alloc.create(Store) catch {
         closeFd(root_fd);
@@ -898,7 +946,7 @@ pub fn open(
     };
     const files = alloc.alloc(File, nfiles) catch null;
     const ends = alloc.alloc(u64, nfiles) catch null;
-    const hcopy = alloc.alloc(u8, @as(usize, npieces) * 20) catch null;
+    const hcopy = alloc.alloc(u8, @as(usize, npieces) * hash_size) catch null;
     if (files == null or ends == null or hcopy == null) {
         if (files) |f| alloc.free(f);
         if (ends) |e| alloc.free(e);
@@ -908,7 +956,7 @@ pub fn open(
         err.* = E_NOMEM;
         return null;
     }
-    @memcpy(hcopy.?, hashes[0 .. @as(usize, npieces) * 20]);
+    @memcpy(hcopy.?, hashes[0 .. @as(usize, npieces) * hash_size]);
     var offset: u64 = 0;
     var built: usize = 0;
     for (0..nfiles) |i| {
@@ -931,6 +979,7 @@ pub fn open(
         .root_fd = root_fd,
         .writable = writable,
         .check_size = check_size,
+        .v2 = v2,
         .piece_length = piece_length,
         .total = offset,
         .npieces = npieces,
@@ -1004,4 +1053,87 @@ pub fn rehash(self: *Store, threads_in: u32, out: [*]u8, stop_on_mismatch: bool,
     const ec = ctx.error_code.load(.monotonic);
     if (ec != 0) return ec;
     return ctx.verified.load(.monotonic);
+}
+
+test "v2 store verifies single-piece, multi-piece, padding gaps, and rehash" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Multi-file v2 layout with piece_length = 32 KiB:
+    //   file 0: a.bin (50_000 bytes -> 2 pieces: 32768, 17232; multi-piece file)
+    //   file 1: .pad/1 (15_536 bytes -> virtual alignment gap, never created on disk)
+    //   file 2: small.bin (5_000 bytes -> 1 piece: 5000; single-piece file)
+    //   file 3: .pad/3 (27_768 bytes -> virtual alignment gap, never created on disk)
+    const plen: u64 = 32 * 1024;
+    var a_data: [50_000]u8 = undefined;
+    for (&a_data, 0..) |*b, i| b.* = @truncate(i * 131 + 7);
+    var small_data: [5_000]u8 = undefined;
+    for (&small_data, 0..) |*b, i| b.* = @truncate(i * 73 + 19);
+
+    {
+        const fa = try tmp.dir.createFile("a.bin", .{});
+        defer fa.close();
+        try fa.setEndPos(a_data.len);
+        const fs = try tmp.dir.createFile("small.bin", .{});
+        defer fs.close();
+        try fs.setEndPos(small_data.len);
+    }
+
+    var hashes: [3 * merkle.HASH_SIZE]u8 = undefined;
+    try testing.expect(merkle.pieceRoot(a_data[0..plen], plen, false, @ptrCast(hashes[0..32])));
+    try testing.expect(merkle.pieceRoot(a_data[plen..], plen, false, @ptrCast(hashes[32..64])));
+    try testing.expect(merkle.pieceRoot(&small_data, plen, true, @ptrCast(hashes[64..96])));
+
+    const root_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(root_path);
+    const root_z = try testing.allocator.dupeZ(u8, root_path);
+    defer testing.allocator.free(root_z);
+
+    const rels = [_][*:0]const u8{ "a.bin", ".pad/1", "small.bin", ".pad/3" };
+    const lens = [_]u64{ a_data.len, 2 * plen - a_data.len, small_data.len, plen - small_data.len };
+    var err: i32 = 0;
+    const st = openMode(root_z, rels.len, &rels, &lens, plen, 3, &hashes, true, false, 8, true, &err) orelse
+        return error.StoreOpen;
+    defer st.destroy();
+
+    // Piece spans exclude padding files.
+    try testing.expectEqual(@as(u64, 0), st.pieceSpan(0).?.start);
+    try testing.expectEqual(@as(u64, plen), st.pieceSpan(0).?.size);
+    try testing.expectEqual(@as(u64, plen), st.pieceSpan(1).?.start);
+    try testing.expectEqual(@as(u64, a_data.len - plen), st.pieceSpan(1).?.size);
+    try testing.expectEqual(@as(u64, 2 * plen), st.pieceSpan(2).?.start);
+    try testing.expectEqual(@as(u64, small_data.len), st.pieceSpan(2).?.size);
+    try testing.expect(st.pieceSpan(3) == null);
+
+    // Valid pieces verify and write; SHA-1 verifyDigest is always false for v2.
+    const dummy_sha1: [20]u8 = @splat(0);
+    try testing.expect(!st.verifyDigest(0, plen, &dummy_sha1));
+    try testing.expect(st.verify(0, a_data[0..plen]));
+    try testing.expect(st.verify(1, a_data[plen..]));
+    try testing.expect(st.verify(2, &small_data));
+
+    // Corrupt byte fails verification.
+    var bad_small = small_data;
+    bad_small[123] ^= 1;
+    try testing.expect(!st.verify(2, &bad_small));
+
+    // Write pieces 0 and 2, leave piece 1 zeroed on disk.
+    try testing.expectEqual(@as(i32, 0), st.writePiece(0, a_data[0..plen]));
+    try testing.expectEqual(@as(i32, 0), st.writePiece(2, &small_data));
+
+    // Rehash verifies pieces 0 and 2 and marks piece 1 bad without touching .pad files.
+    var out: [3]u8 = undefined;
+    var first_bad: u32 = std.math.maxInt(u32);
+    const verified = rehash(st, 2, &out, false, &first_bad);
+    try testing.expectEqual(@as(i64, 2), verified);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 1 }, &out);
+    try testing.expectEqual(@as(u32, 1), first_bad);
+
+    // Write piece 1 and confirm full rehash succeeds.
+    try testing.expectEqual(@as(i32, 0), st.writePiece(1, a_data[plen..]));
+    const verified_all = rehash(st, 2, &out, true, &first_bad);
+    try testing.expectEqual(@as(i64, 3), verified_all);
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 1 }, &out);
+    try testing.expectEqual(std.math.maxInt(u32), first_bad);
 }

@@ -82,7 +82,7 @@ class Storage:
                 raise ValueError("partial payload must be a regular file with no hard links")
         creating = not (resume and self.part.exists())
         self.stream = self.part.open("x+b" if creating else "r+b", buffering=0)
-        if native.active() and not self.torrent.v2_only:
+        if native.active():
             # Size first, then hash: bytes past the old end read as zeros and fail
             # verification unless the torrent's piece really is all zeros.
             if creating:
@@ -143,7 +143,7 @@ class Storage:
                     if file.length:
                         _preallocate(fh, file.length)
 
-        if native.active() and not self.torrent.v2_only:
+        if native.active():
             self._open_native(["/".join(f.path) for f in self.torrent.files],
                               [f.length for f in self.torrent.files], self.part, resume)
             return
@@ -160,7 +160,8 @@ class Storage:
         reject_symlinks(root)
         self.native_store = native.NativeStore(
             root, rels, lengths, self.torrent.piece_length, self.torrent.hashes,
-            writable=True, check_size=False, max_open=MAX_OPEN_FILES)
+            writable=True, check_size=False, max_open=MAX_OPEN_FILES,
+            v2=self.torrent.v2_only)
         if resume:
             verified, _ = self.native_store.rehash()
             self.verified.update(verified)
