@@ -188,9 +188,11 @@ async def pcp_request(gateway, internal_port, external_port, lifetime, *, nonce=
         raise MappingError("PCP gateway is not a private address")
     client_ip = client_ip or local_address_towards(gateway)
     nonce = nonce or os.urandom(12)
+    gw_ip = ipaddress.ip_address(gateway)
+    family = socket.AF_INET6 if gw_ip.version == 6 else socket.AF_INET
     loop = asyncio.get_running_loop()
     transport, protocol = await loop.create_datagram_endpoint(
-        _Datagram, remote_addr=(gateway, port), family=socket.AF_INET)
+        _Datagram, remote_addr=(gateway, port), family=family)
     request = pcp_request_bytes(internal_port, external_port, lifetime, client_ip, nonce)
     try:
         async with asyncio.timeout(timeout):
@@ -201,7 +203,11 @@ async def pcp_request(gateway, internal_port, external_port, lifetime, *, nonce=
                     async with asyncio.timeout(wait):
                         while True:
                             data, address = await protocol.replies.get()
-                            if address[0] != gateway:
+                            try:
+                                src_ip = ipaddress.ip_address(address[0].split("%", 1)[0])
+                            except ValueError:
+                                continue
+                            if src_ip != gw_ip:
                                 continue
                             reply = parse_pcp_reply(data, nonce, internal_port)
                             if reply is not None:
