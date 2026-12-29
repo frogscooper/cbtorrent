@@ -124,6 +124,29 @@ def normalize_argv(argv):
     return argv
 
 
+def parse_file_selection(value):
+    """Parse 0-based file indices/ranges like '0,2-4' into a sorted list of ints."""
+    selected = set()
+    for part in value.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            lo_s, hi_s = token.split("-", 1)
+            lo, hi = int(lo_s.strip()), int(hi_s.strip())
+            if lo < 0 or hi < lo:
+                raise argparse.ArgumentTypeError(f"invalid file range: {token!r}")
+            selected.update(range(lo, hi + 1))
+        else:
+            idx = int(token)
+            if idx < 0:
+                raise argparse.ArgumentTypeError(f"invalid file index: {token!r}")
+            selected.add(idx)
+    if not selected:
+        raise argparse.ArgumentTypeError("empty file selection")
+    return sorted(selected)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description=(
@@ -138,6 +161,8 @@ def build_parser():
     get.add_argument("--peer", type=endpoint, action="append", default=[])
     get.add_argument("--output", type=Path, required=True,
                      help="destination file, or new root directory for a multi-file torrent")
+    get.add_argument("--select-files", type=parse_file_selection, default=None,
+                     help="0-based file indices or ranges to download (e.g. '0,2-4'; see 'inspect')")
     get.add_argument("--timeout", type=float, default=15.0)
     get.add_argument("--piece-timeout", type=float, default=120.0)
     get.add_argument("--pipeline", type=int, default=8)
@@ -309,6 +334,8 @@ def main(argv=None):
                 extra["metadata_cache"] = MetadataCache(args.metadata_cache_dir or default_cache_path())
             if not args.no_dht and not args.no_dht_cache and not isinstance(torrent, Magnet):
                 extra["dht_cache"] = DhtCache(default_dht_cache_path())
+            if args.select_files is not None and not isinstance(torrent, Magnet):
+                extra["selected_files"] = args.select_files
             report = asyncio.run(runner(
                 torrent, args.peer, args.output, timeout=args.timeout, piece_timeout=args.piece_timeout,
                 pipeline=args.pipeline, concurrency=args.concurrency, max_connections=args.max_connections,
@@ -337,8 +364,11 @@ def main(argv=None):
                           pieces=len(torrent.hashes), info_hash=torrent.info_hash.hex(), trackers=torrent.trackers,
                           private=torrent.private, nodes=torrent.nodes)
             if torrent.multi_file:
-                report["files"] = [dict(path="/".join(f.path), length=f.length, offset=f.offset)
-                                   for f in torrent.files]
+                report["files"] = [
+                    dict(index=idx, path="/".join(f.path), length=f.length, offset=f.offset,
+                         padding=bool(f.padding))
+                    for idx, f in enumerate(torrent.files)
+                ]
         else:
             def progress(scenario, trial, policy, metrics):
                 print(f"{scenario} trial {trial} {policy}: {metrics['elapsed_seconds']:.3f}s", file=sys.stderr)
