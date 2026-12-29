@@ -1424,7 +1424,8 @@ class Peer:
             self.pending.clear()
 
     async def download_stream(self, claim, window, on_piece, *, on_block=None, on_data=None,
-                              on_telemetry=None, on_link_stats=None, on_release=None, max_pieces=3):
+                              on_telemetry=None, on_link_stats=None, on_release=None,
+                              max_pieces=3, dl_limiter=None):
         """Fetch pieces back to back on one connection without draining its queue.
 
         claim() returns (index, PieceBuffer) or (index, PieceBuffer, steal_from_back)
@@ -1438,7 +1439,7 @@ class Peer:
             return await self._download_stream_native(
                 claim, window, on_piece, on_block=on_block, on_data=on_data,
                 on_telemetry=on_telemetry, on_link_stats=on_link_stats,
-                on_release=on_release, max_pieces=max_pieces)
+                on_release=on_release, max_pieces=max_pieces, dl_limiter=dl_limiter)
         hand = []  # [index, buffer, next block cursor, steal_from_back], in claim order
         hand_by_index = {}  # index -> entry for O(1) piece lookup
         sent_at = {}  # (index, offset) -> perf_counter() when request was queued
@@ -1600,6 +1601,8 @@ class Peer:
                     del self.pending[piece, offset]
                     sent = sent_at.pop((piece, offset), None)
                     self.metrics.payload_received_bytes += blen
+                    if dl_limiter is not None and dl_limiter.enabled:
+                        await dl_limiter.acquire(blen)
                     self.seen_message = True
                     consumed += 1
                     entry = hand_by_index.get(piece)
@@ -1659,7 +1662,8 @@ class Peer:
             sent_at.clear()
 
     async def _download_stream_native(self, claim, window, on_piece, *, on_block, on_data,
-                                      on_telemetry, on_link_stats, on_release, max_pieces):
+                                      on_telemetry, on_link_stats, on_release, max_pieces,
+                                      dl_limiter=None):
         """download_stream() over the native pipeline; same decisions, same callbacks.
 
         Zig queues REQUESTs from the hand, validates PIECE frames against the
@@ -1789,8 +1793,11 @@ class Peer:
                 n = len(events)
                 if n or stats.blocks or stats.raced_bytes or stats.no_entry_bytes:
                     self.seen_message = True
-                    metrics.payload_received_bytes += stats.bytes + stats.raced_bytes + stats.no_entry_bytes
+                    batch_total = stats.bytes + stats.raced_bytes + stats.no_entry_bytes
+                    metrics.payload_received_bytes += batch_total
                     metrics.endgame_duplicate_bytes += stats.raced_bytes + stats.no_entry_bytes
+                    if dl_limiter is not None and dl_limiter.enabled and batch_total:
+                        await dl_limiter.acquire(batch_total)
                     if stats.blocks:
                         now = perf_counter()
                         if on_link_stats is not None:
