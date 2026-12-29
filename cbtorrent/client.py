@@ -22,6 +22,7 @@ from .observe import build_snapshot
 from .policy import ActiveTransfer, FlowNetPolicy, Observation, SchedulingContext
 from .pex import PexSession
 from .portmap import PortMapper
+from .ratelimit import RateLimiter
 from .seeder import SeedServer
 from .storage import Storage
 from .titfortat import ChokeController
@@ -384,7 +385,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                    use_pex=True, use_lsd=False, lsd_options=None, port_mapping=False,
                    encryption="off", transport="tcp",
                    use_webseeds=False, allow_local_webseeds=False, ipv6=True, bans=None,
-                   warm_peers=None, selected_files=None):
+                   warm_peers=None, selected_files=None,
+                   max_download_rate=0.0, max_upload_rate=0.0):
     """Each task owns one connection. Endgame can share one piece assembly.
 
     Piece SHA-1 verification and disk writes run on a single serialized I/O
@@ -425,6 +427,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     if output.exists():
         raise FileExistsError(output)
     wanted_pieces = torrent.selected_pieces(selected_files) if selected_files is not None else None
+    dl_limiter = RateLimiter(max_download_rate) if max_download_rate else None
+    ul_limiter = RateLimiter(max_upload_rate) if max_upload_rate else None
     metrics = Metrics()
     metrics.start()
     policy = policy or FlowNetPolicy()
@@ -676,6 +680,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         finally:
                             committing.discard(idx)
                         mark_done(idx)
+                        if dl_limiter is not None and dl_limiter.enabled:
+                            await dl_limiter.acquire(sz)
                         metrics.verified_bytes += sz
                         await server.have(idx)
                         await notify_have(idx)
@@ -1656,6 +1662,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     finally:
                         committing.discard(index)
                     mark_done(index)
+                    if dl_limiter is not None and dl_limiter.enabled:
+                        await dl_limiter.acquire(len(data))
                     metrics.verified_bytes += len(data)
                     if work.raced:
                         raced = True
@@ -1840,7 +1848,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         server_enc = "auto" if encryption in ("auto", "prefer") else encryption
         server = SeedServer(torrent, storage, metrics=metrics, peer_id=peer_id,
                             timeout=timeout, max_clients=max_connections, pex_factory=make_pex,
-                            encryption=server_enc, enable_utp=(transport != "tcp"), ipv6=ipv6)
+                            encryption=server_enc, enable_utp=(transport != "tcp"), ipv6=ipv6,
+                            upload_limiter=ul_limiter)
         port = await server.start(listen_host, listen_port)
         local_port = port
         if transport in ("auto", "utp"):
