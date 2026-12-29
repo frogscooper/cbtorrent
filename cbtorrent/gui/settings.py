@@ -45,6 +45,10 @@ class Settings:
     network_priors: bool = False
     extra_peers: tuple[str, ...] = field(default_factory=tuple)
     metadata_timeout: float = 60.0
+    max_download_rate: int = 0
+    max_upload_rate: int = 0
+    sequential: bool = False
+    bind_host: str = ""
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -149,6 +153,21 @@ def _peers(value):
     return tuple(entries)
 
 
+def _bind_host(value):
+    if not isinstance(value, str):
+        raise TypeError("bind host must be text")
+    text = value.strip()
+    if len(text) > 256 or any(ch.isspace() for ch in text):
+        raise ValueError("Bind address must be an IP literal or empty for automatic.")
+    if text:
+        import ipaddress
+        try:
+            ipaddress.ip_address(text)
+        except ValueError as error:
+            raise ValueError("Bind address must be a valid IPv4/IPv6 literal or empty.") from error
+    return text
+
+
 _VALIDATORS = {
     "appearance": _choice(APPEARANCES),
     "start_on_add": _bool,
@@ -166,6 +185,10 @@ _VALIDATORS = {
     "network_priors": _bool,
     "extra_peers": _peers,
     "metadata_timeout": _timeout,
+    "max_download_rate": _int_range(0, 1024 * 1024 * 1024, "Download cap must be 0 or bytes/s up to 1 GiB/s."),
+    "max_upload_rate": _int_range(0, 1024 * 1024 * 1024, "Upload cap must be 0 or bytes/s up to 1 GiB/s."),
+    "sequential": _bool,
+    "bind_host": _bind_host,
 }
 
 
@@ -192,6 +215,10 @@ def download_options(settings: Settings, *, concurrency: int = 4) -> dict:
         use_lsd=settings.use_lsd,
         use_pex=settings.use_pex,
         use_webseeds=settings.use_webseeds,
+        max_download_rate=float(settings.max_download_rate),
+        max_upload_rate=float(settings.max_upload_rate),
+        sequential=settings.sequential,
+        bind_host=settings.bind_host or None,
     )
 
 
