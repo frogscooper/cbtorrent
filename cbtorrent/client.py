@@ -384,7 +384,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                    use_pex=True, use_lsd=False, lsd_options=None, port_mapping=False,
                    encryption="off", transport="tcp",
                    use_webseeds=False, allow_local_webseeds=False, ipv6=True, bans=None,
-                   warm_peers=None):
+                   warm_peers=None, selected_files=None):
     """Each task owns one connection. Endgame can share one piece assembly.
 
     Piece SHA-1 verification and disk writes run on a single serialized I/O
@@ -424,6 +424,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     output = Path(output)
     if output.exists():
         raise FileExistsError(output)
+    wanted_pieces = torrent.selected_pieces(selected_files) if selected_files is not None else None
     metrics = Metrics()
     metrics.start()
     policy = policy or FlowNetPolicy()
@@ -1825,11 +1826,16 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     install_reset_filter()
     try:
         storage = Storage(torrent, output, resume=resume)
-        remaining = set(range(num_pieces)) - storage.verified
+        target_pieces = wanted_pieces if wanted_pieces is not None else set(range(num_pieces))
+        remaining = target_pieces - storage.verified
         verified_mask = 0
         for v_idx in storage.verified:
             verified_mask |= 1 << v_idx
-        remaining_mask = full_mask & ~verified_mask
+        target_mask = full_mask if wanted_pieces is None else 0
+        if wanted_pieces is not None:
+            for w_idx in wanted_pieces:
+                target_mask |= 1 << w_idx
+        remaining_mask = target_mask & ~verified_mask
         metrics.resumed_bytes = sum(torrent.piece_size(i) for i in storage.verified)
         server_enc = "auto" if encryption in ("auto", "prefer") else encryption
         server = SeedServer(torrent, storage, metrics=metrics, peer_id=peer_id,
@@ -2173,10 +2179,13 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         if lsd is not None:
             await lsd.close()
         await server.close()
-        await storage.publish_async()
+        await storage.publish_async(wanted=wanted_pieces)
         if hasattr(policy, "finish"):
             policy.finish()
         result = report(complete=True)
+        if wanted_pieces is not None:
+            result["selected_files"] = len(set(selected_files))
+            result["wanted_pieces"] = len(wanted_pieces)
         emit(status="complete")
         if started_trackers:
             to_notify = tuple(started_trackers)
