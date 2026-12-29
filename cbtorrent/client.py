@@ -331,8 +331,30 @@ class UntriedPeers:
     def count(self, retired, busy, sessions, retry_at, now):
         """How many untried addresses could be dialed now (not busy, connected, or backing off)."""
         self._refresh()
-        return sum(1 for address in self._untried if address not in retired and address not in busy
-                   and address not in sessions and retry_at.get(address, 0) <= now)
+        candidates = self._untried
+        if not candidates:
+            return 0
+        if retired:
+            candidates = candidates - retired
+        if busy and candidates:
+            candidates = candidates - busy
+        if sessions and candidates:
+            candidates = candidates.difference(sessions)
+        if not candidates or not retry_at:
+            return len(candidates)
+        if len(retry_at) < len(candidates):
+            blocked = 0
+            for address, when in retry_at.items():
+                if when > now and address in candidates:
+                    blocked += 1
+            return len(candidates) - blocked
+        get_retry = retry_at.get
+        n = 0
+        for address in candidates:
+            when = get_retry(address)
+            if when is None or when <= now:
+                n += 1
+        return n
 
 
 def address_family(host):
