@@ -18,6 +18,7 @@ from .extensions import (MAX_EXTENDED, MetadataServer, handshake as extension_ha
 
 PROTOCOL = b"\x13BitTorrent protocol"
 BLOCK_SIZE = 16 * 1024
+_HAVE_PACK = struct.Struct("!IBI").pack
 MAX_FAST_PIECES = 64  # Bounded BEP 6 allowed-fast / suggest sets per peer.
 _TCP_HIGH_WATER = 4 * 1024 * 1024
 _TCP_LOW_WATER = 1024 * 1024
@@ -721,18 +722,21 @@ class Peer:
         if self.advertise_have_nowait(index):
             await self.drain()
 
-    def advertise_have_nowait(self, index: int) -> bool:
+    def advertise_have_nowait(self, index: int, *, _frame=None, _checked=False) -> bool:
         """Queue a HAVE without a coroutine; True when the caller must await drain().
 
         Lets one verified piece fan out to every peer with plain writes instead
         of a task per peer; only connections under write backpressure wait.
         """
-        if (not self.handshake_done or not self.seen_message
-                or self.writer.is_closing()
-                or (self.available_mask & (1 << index)) or index in self._advertised):
+        if not _checked:
+            if (not self.handshake_done or not self.seen_message
+                    or self.writer.is_closing()
+                    or (self.available_mask & (1 << index)) or index in self._advertised):
+                return False
+        elif index in self._advertised:
             return False
         self._advertised.add(index)
-        return self.send_nowait(message(4, struct.pack("!I", index)))
+        return self.send_nowait(_HAVE_PACK(5, 4, index) if _frame is None else _frame)
 
     def send_nowait(self, data) -> bool:
         """The synchronous half of send(): queue `data` and count it.

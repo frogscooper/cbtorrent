@@ -29,7 +29,7 @@ from .tracker import announce
 from .utp import UtpEndpoint
 from .webseed import WebSeedClient, WebSeedError
 from .wire import (
-    BLOCK_SIZE, Peer, PieceBuffer, iter_mask_indices, message,
+    BLOCK_SIZE, _HAVE_PACK, Peer, PieceBuffer, iter_mask_indices, message,
     open_fast_connection, recycle_piece_buffer,
 )
 
@@ -702,12 +702,13 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
     def notify_have_nowait(index, exclude=None):
         """Queue HAVE frames synchronously on non-backlogged peers (fast path)."""
         bit = 1 << index
+        frame = _HAVE_PACK(5, 4, index)
         for other in tuple(sessions.values()):
             if (other is exclude or not other.handshake_done or not other.seen_message
                     or other.writer.is_closing() or other.available_mask & bit):
                 continue
             try:
-                other.advertise_have_nowait(index)
+                other.advertise_have_nowait(index, _frame=frame, _checked=True)
             except Exception:
                 pass
 
@@ -715,13 +716,14 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         # Plain writes, not a task per peer: only peers under write
         # backpressure are awaited. A failed write is ignored, as before.
         bit = 1 << index
+        frame = _HAVE_PACK(5, 4, index)
         backlogged = []
         for other in tuple(sessions.values()):
             if (other is exclude or not other.handshake_done or not other.seen_message
                     or other.writer.is_closing() or other.available_mask & bit):
                 continue
             try:
-                if other.advertise_have_nowait(index):
+                if other.advertise_have_nowait(index, _frame=frame, _checked=True):
                     backlogged.append(other.drain())
             except Exception:
                 pass
