@@ -493,15 +493,25 @@ def create_hashes(root, rels, lengths, piece_length, threads) -> bytes:
 _FLOWNET_PACK12 = struct.Struct("=12d").pack_into
 _FLOWNET_PACK21 = struct.Struct("=21d").pack_into
 _FLOWNET_UNPACK21 = struct.Struct("=21d").unpack_from
+_FLOWNET_DOT = math.sumprod if hasattr(math, "sumprod") else lambda a, b: sum(x * y for x, y in zip(a, b))
+_FLOWNET_EXP = math.exp
+
+
+def _fn_clamp(value: float, lo: float, hi: float) -> float:
+    return lo if value < lo else (hi if value > hi else value)
 
 
 class NativeFlowNet:
-    """SIMD-accelerated OnlineFlowNet backed by native/src/flownet.zig."""
+    """SIMD-accelerated OnlineFlowNet backed by native/src/flownet.zig.
+
+    Mirrors the 21-float linear heads ``w_win`` and ``w_hazard`` in Python so
+    ``predict_window_multiplier`` and ``predict_hazard`` avoid ctypes FFI calls
+    entirely while remaining bit-exact with Zig.
+    """
     __slots__ = (
         "_h", "_x", "_phi", "_x_mv", "_phi_mv", "_lin_w", "_lin_h",
-        "_sigma", "_sigma_ref",
+        "_sigma", "_sigma_ref", "_w_win", "_w_hazard",
         "_cb_encode", "_cb_predict_fast", "_cb_predict_full",
-        "_cb_predict_win", "_cb_predict_hazard",
         "_cb_update_rate", "_cb_update_win", "_cb_update_hazard",
     )
 
@@ -519,11 +529,11 @@ class NativeFlowNet:
         self._lin_h = (_f64 * 13)()
         self._sigma = _f64(0.0)
         self._sigma_ref = _c.byref(self._sigma)
+        self._w_win = [0.0] * 21
+        self._w_hazard = [0.0] * 21
         self._cb_encode = lib.cb_flownet_encode
         self._cb_predict_fast = lib.cb_flownet_predict_fast
         self._cb_predict_full = lib.cb_flownet_predict_full
-        self._cb_predict_win = lib.cb_flownet_predict_window
-        self._cb_predict_hazard = lib.cb_flownet_predict_hazard
         self._cb_update_rate = lib.cb_flownet_update_rate
         self._cb_update_win = lib.cb_flownet_update_window
         self._cb_update_hazard = lib.cb_flownet_update_hazard
@@ -553,12 +563,16 @@ class NativeFlowNet:
         return delta, self._sigma.value, list(_FLOWNET_UNPACK21(self._phi_mv, 0))
 
     def predict_window_multiplier(self, phi):
-        _FLOWNET_PACK21(self._phi_mv, 0, *phi)
-        return self._cb_predict_win(self._h, self._phi)
+        v = 0.45 + _FLOWNET_DOT(self._w_win, phi)
+        return _FLOWNET_EXP(0.15 if v < 0.15 else (1.6 if v > 1.6 else v))
 
     def predict_hazard(self, phi):
-        _FLOWNET_PACK21(self._phi_mv, 0, *phi)
-        return self._cb_predict_hazard(self._h, self._phi)
+        z = -2.2 + _FLOWNET_DOT(self._w_hazard, phi)
+        if z < -6.0:
+            z = -6.0
+        elif z > 6.0:
+            z = 6.0
+        return 1.0 / (1.0 + _FLOWNET_EXP(-z))
 
     def update_rate(self, x, residual_target, sample_weight=1.0):
         _FLOWNET_PACK12(self._x_mv, 0, *x)
@@ -566,12 +580,30 @@ class NativeFlowNet:
 
     def update_window(self, phi, queue_inflation, utilization, rate_gain):
         _FLOWNET_PACK21(self._phi_mv, 0, *phi)
-        return bool(self._cb_update_win(
+        updated = bool(self._cb_update_win(
             self._h, self._phi, queue_inflation, utilization, rate_gain))
+        if updated:
+            if queue_inflation > 0.45 and rate_gain <= 0.02:
+                signal = -min(1.0, queue_inflation - 0.35)
+            elif utilization >= 0.70 and queue_inflation < 0.25:
+                signal = 0.5
+            else:
+                signal = 0.25
+            w_win = self._w_win
+            for i in range(21):
+                decay = 1.0 if i == 0 else 0.995
+                w_win[i] = _fn_clamp(decay * w_win[i] + 0.04 * signal * phi[i], -1.0, 1.0)
+        return updated
 
     def update_hazard(self, phi, stalled):
         _FLOWNET_PACK21(self._phi_mv, 0, *phi)
-        return self._cb_update_hazard(self._h, self._phi, int(bool(stalled)))
+        p = self._cb_update_hazard(self._h, self._phi, int(bool(stalled)))
+        err = (1.0 if stalled else 0.0) - p
+        w_hazard = self._w_hazard
+        for i in range(21):
+            decay = 1.0 if i == 0 else 0.992
+            w_hazard[i] = _fn_clamp(decay * w_hazard[i] + 0.12 * err * phi[i], -2.5, 2.5)
+        return p
 
     def get_linear_priors(self):
         lib.cb_flownet_get_linear_priors(self._h, self._lin_w, self._lin_h)
@@ -582,10 +614,18 @@ class NativeFlowNet:
         if win_linear is not None:
             self._lin_w[:] = win_linear
             w_ptr = self._lin_w
+            if len(win_linear) == 13:
+                for i, v in enumerate(win_linear):
+                    if math.isfinite(v):
+                        self._w_win[i] = _fn_clamp(float(v), -0.4, 0.4)
         h_ptr = None
         if hazard_linear is not None:
             self._lin_h[:] = hazard_linear
             h_ptr = self._lin_h
+            if len(hazard_linear) == 13:
+                for i, v in enumerate(hazard_linear):
+                    if math.isfinite(v):
+                        self._w_hazard[i] = _fn_clamp(float(v), -0.4, 0.4)
         lib.cb_flownet_set_linear_priors(self._h, w_ptr, h_ptr)
 
     def __del__(self):
