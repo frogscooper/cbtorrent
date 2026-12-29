@@ -4,9 +4,9 @@
   <img src="cbtorrent/assets/logo.svg" alt="cbtorrent" width="240">
 </p>
 
-A from-scratch Python BitTorrent v1 client with measured peer selection.
-The goals are shorter download completion time and lower overhead, judged
-with the same protocol engine and the same resource caps.
+A from-scratch Python BitTorrent client (v1, hybrid v1+v2, and v2-only/BEP 52)
+with measured peer selection. The goals are shorter download completion time and
+lower overhead, judged with the same protocol engine and the same resource caps.
 
 Python 3.11+, standard-library runtime (tkinter for the desktop UI), MIT license.
 This replaces an earlier `mltorrent` handshake prototype that still exists in Git history.
@@ -63,20 +63,23 @@ through `ctypes`). Python keeps every decision: piece picking, claims, stealing,
 endgame, choking, and every FlowNet call. The ML policy code is unchanged and sees
 the same calls with the same arguments, including the per-block in-flight count.
 
-| Native (Zig) | Python |
+| Native (Zig, `ABI_VERSION = 16`) | Python |
 | --- | --- |
-| Non-blocking TCP reads and writes, BEP 3 framing, bounded buffers and back-pressure | Handshakes, extension/PEX/control messages, MSE/PE handshake, uTP |
-| Outstanding-request table, REQUEST batching, PIECE validation and assembly, CANCELs | Which pieces to claim, when to stop, abandon, or race (client.py + policy) |
-| SHA-1 (SHA-NI when the CPU has it), verify-and-write, multi-threaded resume rehash and `create` hashing | Creating, checking, and publishing files; the verified set; the `create` directory walk and manifest |
-| Upload blocks read from disk straight into the socket buffer | Choking, request queues, rate limits |
-| MSE/PE RC4 stream cipher | DH key exchange, padding limits, handshake deadlines |
+| Non-blocking TCP reads and writes, dedicated reactor thread (`epoll`/`WSAPoll`/`poll`), BEP 3 framing, bounded buffers and back-pressure | Handshakes, extension/PEX/holepunch/control messages, MSE/PE DH handshake |
+| BEP 29 uTP (`native/src/utp.zig`): SACK, RACK fast retransmit, LEDBAT, batched UDP I/O (`recvmmsg`/`sendmmsg` on Linux) | Pure-Python uTP fallback when tests inject `drop_hook`s or custom clocks |
+| Outstanding-request table, REQUEST batching, PIECE validation and assembly, CANCELs, GIL-free steady-state `reactorAutoStep` | Which pieces to claim, when to stop, abandon, or race (`client.py` + `FlowNetPolicy`) |
+| Streaming incremental SHA-1 (SHA-NI when available), verify-and-write, 16 MiB LRU upload cache, POSIX `posix_fallocate` / Windows NTFS `cb_file_preallocate`, multi-threaded resume rehash and `create` hashing | Creating, checking, and publishing files; v2 SHA-256 Merkle verification; the verified set; the `create` directory walk and manifest |
+| GIL-free steady-state upload serving (`reactorAutoServe`) reading straight into socket buffers | Choking, request queues, rate limits |
+| MSE/PE RC4 stream cipher (including inside the reactor) | DH key exchange, padding limits, handshake deadlines |
+| SIMD `OnlineFlowNet` (`native/src/flownet.zig`, `struct`+`memoryview` FFI + mirrored `w_win`/`w_hazard` linear heads) | Feature extraction (`_features`), scheduling policy, and pure-Python fallback |
 
 Without the library, or with `CBTORRENT_NATIVE=off`, the pure-Python path runs as
 before. `CBTORRENT_NATIVE=require` fails at import if the library is missing or
-stale (it checks an ABI version); `CBTORRENT_NATIVE_LIB` points at a specific
-build. MSE-encrypted and uTP connections use the Python transport and framing;
-encrypted connections still get the native RC4 cipher, tested byte for byte
-against the pure-Python cipher and the RFC 6229 vectors.
+stale (it checks `ABI_VERSION`); `CBTORRENT_NATIVE_LIB` points at a specific
+build. V2-only torrents use the Python store until native Merkle verification is
+added; MSE-encrypted TCP connections run RC4 inside the native connection after
+the Python DH handshake (tested byte for byte against the pure-Python cipher and
+RFC 6229 vectors).
 
 On Windows, `cbcore.dll` uses Winsock2 (`ws2_32`) for socket I/O and overlapped
 Win32/NT file handles for concurrent positional storage I/O and reparse-point
@@ -852,42 +855,50 @@ which adds `SeedServer(delay=...)`): [learned experiment](benchmarks/LEARNED_EXP
 
 ### Neural streaming policy (`FlowNet`)
 
-`--policy neural` (`cbtorrent/neural.py`) builds an online pure-Python neural
-transfer controller on top of the same verified streaming engine:
+`flownet` (`FlowNetPolicy` in `cbtorrent/neural.py`) is the default and sole peer
+policy in the engine. It runs an online neural transfer controller on top of the
+same verified streaming engine (with optional SIMD acceleration in
+`native/src/flownet.zig`):
 
 - **Block-level RTT/bandwidth deconvolution:** `Peer.download_stream` measures
   each block's request-to-reply RTT and feeds rolling inter-block windows that
   cancel initial propagation delay, identifying true drain bandwidth within a
   few blocks.
-- **Physics-anchored three-head MLP (`OnlineFlowNet`):** A 12→16 hidden network
-  with an exponentially-forgotten Bayesian last layer (Sherman-Morrison RLS) and
-  online Huber-Adam encoder updates predicts log-rate residuals and epistemic
-  uncertainty across all peers. A second head tunes BDP headroom on Kleinrock's
-  power objective (expanding when window-starved, draining when queuing delay
-  inflates), and a third logistic head reuses the same hidden features to
-  predict stall/choke hazard and down-rank flaky peers before they stall. The
-  residual head initializes at zero and trains **only on SHA-1 verified
-  windows** (`>= 0.15 s` to average out overlapping out-of-order completions).
-- **BDP windowing, dynamic `max_pieces`, & role-aware piece choice:** Sets each
-  peer's pipeline up to 120 blocks from its bandwidth-delay product (cached per
-  peer across 8-block strides to keep event-loop CPU low), allows up to 6
-  in-flight pieces on proven high-BDP peers while capping unproven/slow/tail
-  streams to 1, and assigns abundant pieces to unproven or high-hazard peers so
-  rarest pieces stay with proven peers.
-- **Adaptive dialing, discovery bandit, & Pandora's Box exploration:** Learns
-  an adaptive TCP connect timeout (`2.0–3.5 s` from p90 connect latency instead
-  of 15 s), bounds choking unchoke waits (`8–12 s`), scales half-open dials up
-  to `--max-connections` when dead peers dominate, ranks uncontacted candidates
-  with an O(1) `(source, IP family)` UCB bandit, and evicts bottom-tier peers
-  via Empirical Bayes log-normal option pricing when slots are full.
+- **Wide-and-deep three-head MLP (`OnlineFlowNet`):** A `12→8→21` residual MLP
+  (`phi = [1, x, tanh(W1 x + b1)]`) with heteroscedastic weighted Bayesian RLS
+  (prior-anchored Kalman forgetting) and mini-batch replay Adam predicts log-rate
+  residuals and epistemic uncertainty across all peers. A second head tunes BDP
+  headroom on Kleinrock's power objective, and a third logistic head predicts
+  stall/choke hazard and down-ranks flaky peers before they stall. Both linear
+  heads (`w_win`, `w_hazard`) are mirrored in `NativeFlowNet` so predicts skip
+  FFI entirely. The residual head initializes at zero and trains **only on
+  verified windows** (`>= 0.15 s` to average out overlapping completions).
+- **BDP windowing, dynamic `max_pieces`, & Tier 3A scheduling:** Sizes each
+  peer's pipeline up to `256` blocks (clamped to peer `reqq`), gates upward
+  `probe_window` doubling on actual window utilization (`last_inflight >= 0.65 *
+  prev`), allows up to `16` in-flight pieces on proven high-BDP peers while
+  capping unproven/slow/tail streams to `1`, prefers extent-aligned contiguous
+  runs for healthy peers, and splits stalled large pieces (`>= 512 KiB`)
+  mid-download.
+- **Home-router safety & RFC 8382 SBD:** Separates synchronized shared-link
+  bufferbloat from isolated remote peer stalls; backs `congestion_scale` down to
+  `0.35`, trims slots, drops half-open dial concurrency to `2`, and clears
+  `probe_window` under shared queueing, then recovers at `+0.10/epoch` once
+  queues clear (`+0.05` when correlation is still borderline).
+- **Adaptive dialing, discovery bandit, & predictive endgame:** Learns an
+  adaptive TCP connect timeout, paces WAN dials via `DialPacer` (`10/s`, burst
+  `4`), ranks candidates with an O(1) `(source, IP family)` UCB bandit, evicts
+  bottom-tier peers via Empirical Bayes log-normal option pricing, and races
+  slow tail owners early when `owner_eta > max(0.12, 2.0 * helper_eta)` (or
+  `o_hazard > 0.30` and `owner_eta > 1.25 * helper_eta`).
 - **Tail silence watchdog:** When every remaining piece is claimed and healthy
   peers are available, a silent stream is cleanly cancelled and handed over in
   `1.5–4.0 s` instead of waiting out the full 15 s socket I/O timeout.
 
-Held-out local-TCP and live public-swarm comparisons against `heuristic`,
-`adaptive`, `wide-static`, and `learned`:
-[neural experiment](benchmarks/NEURAL_EXPERIMENT.md). `heuristic` remains the
-default policy.
+Historical comparisons against removed policies (`heuristic`, `adaptive`,
+`wide-static`, `learned`) remain in [neural experiment](benchmarks/NEURAL_EXPERIMENT.md).
+Recent live Debian 13.8.0 netinst ISO runs are in
+[`benchmarks/live-debian-after-flush-fix-20261228.json`](benchmarks/live-debian-after-flush-fix-20261228.json).
 
 ### Connection dial-ahead
 
@@ -1136,36 +1147,38 @@ MSE-over-uTP interop still passes
 ## Implemented
 
 - Bounded bencoding; single-file and multi-file v1 metainfo; canonical info hashing
-- TCP and BEP 29 uTP over IPv4 and IPv6, including a dual-stack socket (`cbtorrent/utp.py`, LEDBAT delay congestion control, SACK, RACK-style fast retransmit, batched receive with deferred ACKs, `--transport tcp|auto|utp`)
-- MSE/PE protocol encryption (`cbtorrent/mse.py`, 768-bit DH + RC4 with bounded padding and deadlines, `--encryption off|auto|prefer|require`)
-- Handshake, bitfield/have, BEP 6 Fast Extension (`HAVE_ALL`, `HAVE_NONE`, `SUGGEST_PIECE`, `REJECT_REQUEST`, `ALLOWED_FAST`), choke, pipelined 16 KiB requests, and bounded outbound Tit-for-Tat reciprocity (`ChokeController`)
-- Concurrent pieces, rarest-first among known peers, bounded connection cache, safe hash-verified resume, and direct sparse multi-file storage with instant O(1) directory publication (zero 2× disk space copy)
-- Incoming upload listener during downloads; standalone seed server (TCP + optional uTP and MSE)
+- TCP and BEP 29 uTP over IPv4 and IPv6, including a dual-stack socket (`cbtorrent/utp.py` and `native/src/utp.zig`, LEDBAT delay congestion control, SACK, RACK-style fast retransmit, batched UDP I/O, `--transport tcp|auto|utp`)
+- Happy Eyeballs TCP/uTP racing with bounded speculative uTP budget (`MAX_CONCURRENT_UTP_RACES = 4`)
+- MSE/PE protocol encryption (`cbtorrent/mse.py` + native RC4 cipher, 768-bit DH with bounded padding and deadlines, `--encryption off|auto|prefer|require`)
+- Handshake, bitfield/have, BEP 6 Fast Extension (`HAVE_ALL`, `HAVE_NONE`, `SUGGEST_PIECE`, `REJECT_REQUEST`, `ALLOWED_FAST`), choke, pipelined 16 KiB requests, and reciprocity-aware Tit-for-Tat (`ChokeController`)
+- BEP 55 NAT hole-punching (`cbtorrent/holepunch.py`, IPv4+IPv6 binary format, token-bucket rate-limited) in the downloader and opt-in `SeedServer(holepunch=True)` mediator (disabled for private torrents)
+- Home-router safety guards: WAN `DialPacer` (`10/s`, burst `4`), adaptive half-open dial caps (`<=10` startup / `<=6` steady / `2` congested), paced DHT UDP queries (`12/s`, `4` inflight/family), automatic `local_only` guard skipping router port mapping & LSD on loopback
+- Concurrent pieces, extent-aligned contiguous affinity for healthy peers, mid-download large-piece splitting (`>= 512 KiB`), RFC 8382 SBD bufferbloat detection, safe hash-verified resume, and direct sparse multi-file storage with instant O(1) directory publication
+- Incoming upload listener during downloads; standalone seed server (TCP + optional uTP, MSE, and BEP 55 holepunch mediation)
 - HTTP(S) and UDP trackers over IPv4 and IPv6 (BEP 7/15); explicit IPv4/IPv6 peers; dual-stack listener
+- PCP (RFC 6887), NAT-PMP, and UPnP port mapping with lease refresh and delete-on-close
 - Bounded IPv4 (BEP 5) and IPv6 (BEP 32) DHT discovery, announcements, KRPC query responses, and persistent routing-table cache
-- Bounded IPv4/IPv6 peer exchange for verified public torrents
+- Bounded IPv4/IPv6 peer exchange for verified public torrents; persistent 7-day peer bans (`~/.cbtorrent/bans.json`)
 - Bounded BEP 14 Local Service Discovery (LAN multicast; `--no-lsd` to disable)
 - Bounded pure-stdlib BEP 19 HTTP(S) WebSeeds (`url-list` range seeding with SSRF guard and SHA-1 verification; `--no-webseeds` to disable)
-- V1 magnets, BEP 10 extension negotiation, and hash-verified BEP 9 metadata exchange
-- Hybrid (v1+v2, BEP 52) metainfo: the v2 file tree, piece layers and info hash are validated
-  against the v1 layout, then the torrent downloads through its v1 pieces and swarm
-- V2-only torrents (BEP 52): piece-aligned per-file layout, Merkle piece verification, padding
-  that is never written to disk, and `btmh` magnets that fetch leaf hashes with BEP 52 hash requests
-- JSON metrics and per-peer observations
+- V1 magnets, BEP 10 extension negotiation, hash-verified BEP 9 metadata exchange, and warm-peer handoff (`WarmPeer`)
+- Hybrid (v1+v2, BEP 52) metainfo: the v2 file tree, piece layers and info hash are validated against the v1 layout, then the torrent downloads through its v1 pieces and swarm
+- V2-only torrents (BEP 52): piece-aligned per-file layout, Merkle piece verification, padding that is never written to disk, and `btmh` magnets that fetch leaf hashes with BEP 52 hash requests
+- JSON metrics, per-transport and per-family accounting, and per-peer observations
 - Desktop GUI as the default launch path with multi-torrent queue and session persistence; headless subcommands for scripts and CI
 
-Defaults for downloads: 4 initial concurrency, up to 64 outbound connections (FlowNet
-starts at 32 slots and adapts up to `--max-connections`, with up to 40 cold-start
-half-open dial-ahead attempts), 8 initial pipelined requests per peer (FlowNet
-BDP-scales up to 120), 15 s I/O timeout, 120 s piece deadline, 2 MiB endgame budget.
-Up to 500 peer candidates and the first 8 unique tracker URLs (announced
-asynchronously in the background so dialing starts immediately). Incoming clients use
-a separate cap equal to `--max-connections`. Run `python -m cbtorrent download --help`
-for the full flag list.
+Defaults for downloads: FlowNet starts at `12` slots and adapts up to `48` (bounded by
+`--max-connections`, default `64`), with router-safe half-open dial caps (`<=10` start,
+`<=6` steady, `2` congested), `8` initial pipelined requests per peer (FlowNet BDP-scales
+up to `256`, clamped to peer `reqq`), `15 s` I/O timeout, `120 s` piece deadline, and
+`2 MiB` endgame budget. Up to `500` peer candidates and the first `8` unique tracker
+URLs (announced asynchronously in the background). Incoming clients use a separate cap
+equal to `--max-connections`. Run `python -m cbtorrent download --help` for the full
+flag list.
 
 ## Limits
 
-Not present: IPv6 port mapping or firewall pinholes, and UDP hole-punching beyond standard BEP 29 uTP. Outbound connections participate in bounded Tit-for-Tat reciprocity (`ChokeController`: up to 4 upload slots, 3 ranked by recent verified download bytes plus 1 rotating optimistic slot, serving only hash-verified pieces and advertising `HAVE` only to peers missing that piece), alongside the incoming upload listener. CLI `download` and `seed` default to `--encryption auto` (plaintext first with automatic MSE/PE fallback) and `--transport auto` (TCP first with automatic BEP 29 uTP fallback), while Python APIs (`download()`, `SeedServer`) default to `encryption="off"` and `transport="tcp"` for deterministic tests. Peer recovery is bounded within one run; permanent protocol bans persist for 7 days in `~/.cbtorrent/bans.json` (at most 1000 peers), while `--policy neural` optionally loads/saves non-identifying aggregate link priors (`--network-priors`, zero IPs/info-hashes/filenames) and applies cross-peer bufferbloat control (`congestion_scale`). Piece SHA-1 verification and disk writes run on a single serialized background I/O worker off the event loop (with the native core: one GIL-free verify-and-write call on a two-thread pool, and multi-threaded resume rehashing). Publication uses an exclusive hard link in the same directory when the filesystem supports it; otherwise the completed `.part` file remains. Local fixtures and basic qBittorrent TCP transfers are validated; public-swarm interoperability remains open work.
+Not present: IPv6 port mapping or firewall pinholes, and native Zig Merkle verification for v2-only torrents (v2-only runs use the Python store). Outbound connections participate in bounded Tit-for-Tat reciprocity (`ChokeController`, dynamic upload slots with `TCP_NOTSENT_LOWAT`, serving only hash-verified pieces and advertising `HAVE` only to peers missing that piece), alongside the incoming upload listener. CLI `download` and `seed` default to `--encryption auto` (plaintext first with automatic MSE/PE fallback) and `--transport auto` (TCP first with automatic BEP 29 uTP fallback), while Python APIs (`download()`, `SeedServer`) default to `encryption="off"` and `transport="tcp"` for deterministic tests. Permanent protocol bans persist for 7 days in `~/.cbtorrent/bans.json` (at most 1000 peers), while `flownet` optionally loads/saves non-identifying aggregate link priors (`--network-priors`, zero IPs/info-hashes/filenames) and applies RFC 8382 cross-peer bufferbloat control (`congestion_scale`). Piece SHA-1 verification and disk writes run on a background I/O worker pool off the event loop (with the native core: streaming incremental SHA-1 inside `PieceState`, async verify-and-write pool, 16 MiB LRU upload cache, and multi-threaded resume rehashing). Publication uses an exclusive hard link in the same directory when the filesystem supports it; otherwise the completed `.part` file remains. Local fixtures, qBittorrent interop, and live Linux ISO downloads are validated; broader public-swarm testing remains open work.
 
 CLI and GUI runs persist confirmed public DHT routing contacts in
 `~/.cbtorrent/dht_nodes.json` (at most 128 global contacts: up to 96 IPv4 and 32 IPv6, 24-hour TTL,
@@ -1179,13 +1192,22 @@ DHT `PORT` exchange are not implemented.
 
 See [AGENTS.md](AGENTS.md) for architecture notes and shared-agent working rules.
 Short technical explanations and learning exercises live in [PR notes](docs/PR_NOTES.md); release history is in the [changelog](CHANGELOG.md).
-CI runs the unit suite and the installed CLI on Windows and Linux (Python 3.11 and 3.13).
+CI runs the unit suite and the installed CLI on Linux, Windows, and macOS (Python 3.11 and 3.13).
 An additional Linux job checks local qBittorrent interoperability. A `native-core` job
-builds the Zig library, runs `zig build test`, and runs the full suite and qBittorrent
-interoperability with `CBTORRENT_NATIVE=require`.
+builds the Zig library on Linux and Windows, runs `zig build test`, and runs the full suite
+(plus qBittorrent interoperability on Linux and wheel verification on Windows) with
+`CBTORRENT_NATIVE=require`.
 
 Protocol references: [BEP 3](https://www.bittorrent.org/beps/bep_0003.html),
-[BEP 23](https://www.bittorrent.org/beps/bep_0023.html),
-[BEP 15](https://www.bittorrent.org/beps/bep_0015.html),
+[BEP 5](https://www.bittorrent.org/beps/bep_0005.html),
+[BEP 6](https://www.bittorrent.org/beps/bep_0006.html),
 [BEP 9](https://www.bittorrent.org/beps/bep_0009.html),
-[BEP 10](https://www.bittorrent.org/beps/bep_0010.html).
+[BEP 10](https://www.bittorrent.org/beps/bep_0010.html),
+[BEP 14](https://www.bittorrent.org/beps/bep_0014.html),
+[BEP 15](https://www.bittorrent.org/beps/bep_0015.html),
+[BEP 19](https://www.bittorrent.org/beps/bep_0019.html),
+[BEP 23](https://www.bittorrent.org/beps/bep_0023.html),
+[BEP 29](https://www.bittorrent.org/beps/bep_0029.html),
+[BEP 32](https://www.bittorrent.org/beps/bep_0032.html),
+[BEP 52](https://www.bittorrent.org/beps/bep_0052.html),
+[BEP 55](https://www.bittorrent.org/beps/bep_0055.html).
