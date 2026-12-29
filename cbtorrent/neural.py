@@ -42,6 +42,12 @@ except ImportError:  # pragma: no cover - 3.11 fallback
         return sum(x * y for x, y in zip(a, b))
 
 
+_log = math.log
+_LOG_005 = _log(0.05)
+_tanh = math.tanh
+_exp = math.exp
+
+
 def _clamp(value: float, lo: float, hi: float) -> float:
     return lo if value < lo else (hi if value > hi else value)
 
@@ -911,42 +917,70 @@ class NeuralPolicy:
                 return None
             prior = math.exp(mu_log)
 
-        log_prior = math.log(prior)
+        log_prior = _log(prior)
         short_r = st.short_rate or prior
         ver_r = st.verified_rate or prior
         min_rtt = st.min_rtt if st.min_rtt is not None else self._median_min_rtt()
         ewma_rtt = st.ewma_rtt if st.ewma_rtt is not None else min_rtt
-        bdp_blocks = max(1.0, prior * min_rtt / BLOCK_SIZE)
+        bdp_blocks = prior * min_rtt / BLOCK_SIZE
+        if bdp_blocks < 1.0:
+            bdp_blocks = 1.0
 
         avail_frac = st.avail_frac
         active_ratio = self._last_active_ratio
         rem_frac = self._last_rem_frac
         if context is not None:
-            if context.total_pieces > 0:
-                self._last_total_pieces = context.total_pieces
-                rem_frac = _clamp(context.unclaimed_count / context.total_pieces, 0.0, 1.0)
+            total = context.total_pieces
+            if total > 0:
+                self._last_total_pieces = total
+                rf = context.unclaimed_count / total
+                rem_frac = 0.0 if rf < 0.0 else (1.0 if rf > 1.0 else rf)
                 self._last_rem_frac = rem_frac
-                if peer in context.avail_counts:
-                    avail_frac = _clamp(context.avail_counts[peer] / context.total_pieces, 0.0, 1.0)
+                ac = context.avail_counts.get(peer)
+                if ac is not None:
+                    af = ac / total
+                    avail_frac = 0.0 if af < 0.0 else (1.0 if af > 1.0 else af)
                     st.avail_frac = avail_frac
-            active_ratio = _clamp(len(context.active) / max(1, self.max_slots), 0.0, 1.0)
+            ms = self.max_slots
+            ar = len(context.active) / (ms if ms > 1 else 1)
+            active_ratio = 0.0 if ar < 0.0 else (1.0 if ar > 1.0 else ar)
             self._last_active_ratio = active_ratio
 
-        staleness = max(0.0, now - st.last_active_at) if st.last_active_at > 0 else 0.0
-        expected_rtt = min_rtt + (max(0, st.last_inflight - 1) * BLOCK_SIZE) / max(prior, 32768.0)
-        pending_excess = max(0.0, st.oldest_pending - max(ewma_rtt, expected_rtt, 0.05))
-        snub_frac = _clamp(st.snubbed / max(1, st.pending_depth), 0.0, 1.0)
+        last_active = st.last_active_at
+        staleness = (now - last_active) if (last_active > 0.0 and now > last_active) else 0.0
+        infl = st.last_inflight - 1
+        if infl < 0:
+            infl = 0
+        denom_r = prior if prior > 32768.0 else 32768.0
+        expected_rtt = min_rtt + (infl * BLOCK_SIZE) / denom_r
+        floor_p = ewma_rtt if ewma_rtt > expected_rtt else expected_rtt
+        if floor_p < 0.05:
+            floor_p = 0.05
+        pending_excess = (st.oldest_pending - floor_p) if st.oldest_pending > floor_p else 0.0
+        pd_depth = st.pending_depth if st.pending_depth > 1 else 1
+        snub_frac = st.snubbed / pd_depth
+        if snub_frac < 0.0:
+            snub_frac = 0.0
+        elif snub_frac > 1.0:
+            snub_frac = 1.0
+
+        log_short = _log(short_r if short_r > 1.0 else 1.0)
+        log_ver = _log(ver_r if ver_r > 1.0 else 1.0)
+        log_min_rtt = _log(min_rtt if min_rtt > 1e-4 else 1e-4)
+        log_ewma_rtt = _log(ewma_rtt if ewma_rtt > 1e-4 else 1e-4)
+        win_v = st.last_window if st.last_window > 1.0 else 1.0
+        age_v = staleness if staleness > pending_excess else pending_excess
         x = [
-            math.tanh(0.5 * (math.log(max(short_r, 1.0)) - mu_log)),
-            math.tanh(0.5 * (math.log(max(ver_r, 1.0)) - mu_log)),
-            math.tanh(math.log(max(short_r, 1.0) / max(ver_r, 1.0))),
-            math.tanh(0.5 * math.log(max(min_rtt, 1e-4) / 0.05)),
-            math.tanh(math.log(max(ewma_rtt, 1e-4) / max(min_rtt, 1e-4))),
-            math.tanh(0.5 * math.log(max(st.last_window, 1.0) / bdp_blocks)),
-            math.tanh(st.jitter),
+            _tanh(0.5 * (log_short - mu_log)),
+            _tanh(0.5 * (log_ver - mu_log)),
+            _tanh(log_short - log_ver),
+            _tanh(0.5 * (log_min_rtt - _LOG_005)),
+            _tanh(log_ewma_rtt - log_min_rtt),
+            _tanh(0.5 * _log(win_v / bdp_blocks)),
+            _tanh(st.jitter),
             2.0 * avail_frac - 1.0,
-            math.tanh(0.5 * st.failures + 2.0 * snub_frac + 0.35 * st.choke_events),
-            math.tanh(0.5 * math.log(1.0 + max(staleness, pending_excess))),
+            _tanh(0.5 * st.failures + 2.0 * snub_frac + 0.35 * st.choke_events),
+            _tanh(0.5 * _log(1.0 + age_v)),
             2.0 * active_ratio - 1.0,
             2.0 * rem_frac - 1.0,
         ]
