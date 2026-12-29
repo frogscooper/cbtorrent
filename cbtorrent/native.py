@@ -1163,6 +1163,9 @@ class NativeConnection:
         self.encrypted = False  # set once set_ciphers() installs a tx cipher
         self._serve = ServeResult()
         self._serve_ref = _c.byref(self._serve)
+        self._cb_write = lib.cb_conn_write
+        self._cb_flush = lib.cb_conn_flush
+        self._cb_step = lib.cb_conn_step
         self._stats = LinkStats()
         self._stats_ref = _c.byref(self._stats)
         self._step = StepResult()
@@ -1278,7 +1281,7 @@ class NativeConnection:
             self._start_reading()
 
     def _on_writable(self):
-        self._after_queue(lib.cb_conn_flush(self._h))
+        self._after_queue(self._cb_flush(self._h))
 
     def _after_queue(self, queued):
         """React to the queued-byte count (or error) returned by a write op."""
@@ -1448,7 +1451,7 @@ class NativeConnection:
         if self._closing:
             raise ConnectionResetError("connection already closed")
         arg, _keep = _address(data)
-        queued = lib.cb_conn_write(self._h, arg, len(data))
+        queued = self._cb_write(self._h, arg, len(data))
         self._after_queue(queued)
         if queued < 0:
             raise self._exc or error_for(queued)
@@ -1456,7 +1459,7 @@ class NativeConnection:
     def kick(self):
         """Flush bytes queued by append-only native operations."""
         if not self._finalized:
-            self._after_queue(lib.cb_conn_flush(self._h))
+            self._after_queue(self._cb_flush(self._h))
         if self._exc is not None:
             raise self._exc
 
