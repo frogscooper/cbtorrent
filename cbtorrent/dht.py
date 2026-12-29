@@ -745,3 +745,64 @@ class DhtDiscovery:
                     except OSError:
                         pass
             self.cache.close()
+
+
+_BEP42_V4_MASK = (0x03, 0x0F, 0x3F, 0xFF)
+_BEP42_V6_MASK = (0x01, 0x03, 0x07, 0x0F, 0x1F, 0x3F, 0x7F, 0xFF)
+
+
+def _crc32c(data: bytes) -> int:
+    """Castagnoli CRC-32C (polynomial 0x82F63B78) used by BEP 42."""
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ 0x82F63B78
+            else:
+                crc >>= 1
+    return crc ^ 0xFFFFFFFF
+
+
+def _bep42_prefix(host: str, rand: int) -> int | None:
+    """Compute the BEP 42 CRC-32C prefix for a public IP, or None if exempt."""
+    try:
+        addr = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return None
+    if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_multicast:
+        return None
+    r = rand & 0xFF
+    if addr.version == 4:
+        raw = bytearray(b & m for b, m in zip(addr.packed, _BEP42_V4_MASK))
+    else:
+        raw = bytearray(b & m for b, m in zip(addr.packed[:8], _BEP42_V6_MASK))
+    raw[0] |= (r & 0x07) << 5
+    return _crc32c(bytes(raw))
+
+
+def bep42_node_id(host: str, rand: int | None = None) -> bytes:
+    """Generate a BEP 42 hardened 20-byte DHT node ID for `host`."""
+    raw = bytearray(os.urandom(20))
+    if rand is not None:
+        raw[19] = rand & 0xFF
+    crc = _bep42_prefix(host, raw[19])
+    if crc is not None:
+        raw[0] = (crc >> 24) & 0xFF
+        raw[1] = (crc >> 16) & 0xFF
+        raw[2] = ((crc >> 8) & 0xF8) | (raw[2] & 0x07)
+    return bytes(raw)
+
+
+def valid_bep42_node_id(node_id: bytes, host: str) -> bool:
+    """Return True when `node_id` satisfies BEP 42 (or `host` is local/exempt)."""
+    if len(node_id) != 20:
+        return False
+    crc = _bep42_prefix(host, node_id[19])
+    if crc is None:
+        return True
+    return (
+        node_id[0] == ((crc >> 24) & 0xFF)
+        and node_id[1] == ((crc >> 16) & 0xFF)
+        and (node_id[2] & 0xF8) == ((crc >> 8) & 0xF8)
+    )
