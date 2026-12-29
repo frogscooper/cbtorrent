@@ -386,7 +386,8 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                    encryption="off", transport="tcp",
                    use_webseeds=False, allow_local_webseeds=False, ipv6=True, bans=None,
                    warm_peers=None, selected_files=None,
-                   max_download_rate=0.0, max_upload_rate=0.0):
+                   max_download_rate=0.0, max_upload_rate=0.0,
+                   sequential=False):
     """Each task owns one connection. Endgame can share one piece assembly.
 
     Piece SHA-1 verification and disk writes run on a single serialized I/O
@@ -1554,10 +1555,13 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                             if ctx is None:
                                 ctx = make_context()
                             contiguous = bool(policy.prefer_contiguous(address, ctx))
-                        index = pick_piece(
-                            useful_mask, abundant=abundant,
-                            last_piece=peer_last_piece.get(address),
-                            contiguous=contiguous)
+                        if sequential:
+                            index = (useful_mask & -useful_mask).bit_length() - 1
+                        else:
+                            index = pick_piece(
+                                useful_mask, abundant=abundant,
+                                last_piece=peer_last_piece.get(address),
+                                contiguous=contiguous)
                         peer_last_piece[address] = index
                         mark_claimed(index)
                         work = pieces[index] = new_or_parked(index)
