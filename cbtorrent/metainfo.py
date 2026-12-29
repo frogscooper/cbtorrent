@@ -429,6 +429,33 @@ class Torrent:
             return min(self.piece_length, self.files[file_index].length - offset)
         return min(self.piece_length, self.length - index * self.piece_length)
 
+    def selected_pieces(self, selected_files) -> set[int]:
+        """Return piece indices overlapping the given 0-based file indices.
+
+        Handles both v1 byte-offset layout and v2 piece-aligned per-file layout.
+        Padding files are ignored; raises ValueError on invalid or empty selection.
+        """
+        indices = sorted({int(i) for i in selected_files})
+        if not indices:
+            raise ValueError("no files selected")
+        file_count = len(self.files)
+        for i in indices:
+            if not 0 <= i < file_count:
+                raise ValueError(f"invalid file index: {i}")
+        chosen = {i for i in indices if not self.files[i].padding and self.files[i].length > 0}
+        if not chosen:
+            raise ValueError("selected files contain no payload data")
+        if self.v2_pieces:
+            return {p for p, (fi, _off) in enumerate(self.v2_pieces) if fi in chosen}
+        wanted = set()
+        plen = self.piece_length
+        for i in chosen:
+            f = self.files[i]
+            first = f.offset // plen
+            last = (f.offset + f.length - 1) // plen
+            wanted.update(range(first, last + 1))
+        return wanted
+
     def matches_piece(self, index: int, data: bytes) -> bool:
         """True when data hashes to this piece (v1 SHA-1, or a v2 Merkle root)."""
         if len(data) != self.piece_size(index):
