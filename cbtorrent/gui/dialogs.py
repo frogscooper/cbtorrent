@@ -227,6 +227,10 @@ class PreferencesDialog:
             "use_webseeds": tk.BooleanVar(self.window, value=s.use_webseeds),
             "network_priors": tk.BooleanVar(self.window, value=s.network_priors),
             "metadata_timeout": tk.StringVar(self.window, value=f"{s.metadata_timeout:g}"),
+            "max_download_rate": tk.StringVar(self.window, value=str(s.max_download_rate)),
+            "max_upload_rate": tk.StringVar(self.window, value=str(s.max_upload_rate)),
+            "sequential": tk.BooleanVar(self.window, value=s.sequential),
+            "bind_host": tk.StringVar(self.window, value=s.bind_host),
         }
         self.error = tk.StringVar(self.window)
 
@@ -292,6 +296,18 @@ class PreferencesDialog:
                      values=list(TRANSPORT_LABELS.values())).grid(
             row=5, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=3)
         check(c, "ipv6", "Use IPv6 when available", 6)
+        ttk.Label(c, text="Download limit (B/s)").grid(row=7, column=0, sticky="w", pady=(10, 3))
+        ttk.Entry(c, width=12, textvariable=v["max_download_rate"]).grid(
+            row=7, column=1, sticky="w", padx=(12, 0), pady=(10, 3))
+        ttk.Label(c, text="Upload limit (B/s)").grid(row=8, column=0, sticky="w", pady=3)
+        ttk.Entry(c, width=12, textvariable=v["max_upload_rate"]).grid(
+            row=8, column=1, sticky="w", padx=(12, 0), pady=3)
+        ttk.Label(c, text="0 = unlimited", style="Small.TLabel").grid(
+            row=8, column=2, sticky="w", padx=(8, 0))
+        ttk.Label(c, text="Bind IP (VPN lock)").grid(row=9, column=0, sticky="w", pady=3)
+        ttk.Entry(c, width=18, textvariable=v["bind_host"]).grid(
+            row=9, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=3)
+        check(c, "sequential", "Download pieces sequentially (streaming order)", 10)
 
         f = pages["peers"]
         label(f, "Private torrents only ever use their trackers.", 0, style="Small.TLabel")
@@ -336,10 +352,13 @@ class PreferencesDialog:
     def restore_defaults(self):
         d = Settings()
         for key in ("start_on_add", "appearance", "port_mapping", "ipv6", "use_trackers", "use_dht",
-                    "use_lsd", "use_pex", "use_webseeds", "network_priors"):
+                    "use_lsd", "use_pex", "use_webseeds", "network_priors", "sequential"):
             self.vars[key].set(getattr(d, key))
         self.vars["max_connections"].set(str(d.max_connections))
         self.vars["listen_port"].set(str(d.listen_port))
+        self.vars["max_download_rate"].set(str(d.max_download_rate))
+        self.vars["max_upload_rate"].set(str(d.max_upload_rate))
+        self.vars["bind_host"].set(d.bind_host)
         self.vars["metadata_timeout"].set(f"{d.metadata_timeout:g}")
         self.vars["encryption"].set(ENCRYPTION_LABELS[d.encryption])
         self.vars["transport"].set(TRANSPORT_LABELS[d.transport])
@@ -377,6 +396,10 @@ class PreferencesDialog:
             network_priors=bool(v["network_priors"].get()),
             extra_peers=self.peers_text.get("1.0", "end"),
             metadata_timeout=timeout,
+            max_download_rate=v["max_download_rate"].get(),
+            max_upload_rate=v["max_upload_rate"].get(),
+            sequential=bool(v["sequential"].get()),
+            bind_host=v["bind_host"].get(),
         )
         return settings, folder
 
