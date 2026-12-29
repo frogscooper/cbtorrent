@@ -224,7 +224,7 @@ class SeedServer:
     def __init__(self, torrent, source, *, metrics=None, peer_id=None, max_clients=32,
                  timeout=30.0, rate=0, latency=0.0, pex_factory=None, delay=0.0,
                  encryption="off", enable_utp=False, enable_tcp=True, ipv6=True,
-                 holepunch=False):
+                 holepunch=False, upload_limiter=None):
         """rate and latency serialize each block (a slow peer). delay is a pipelined
         network delay standing in for round-trip time: a reply is sent no earlier
         than delay after its request arrived, while rate still limits the link."""
@@ -247,6 +247,7 @@ class SeedServer:
         self.ipv6 = ipv6
         self.pex_factory = pex_factory if not torrent.private else None
         self.enable_holepunch = bool(holepunch) and not torrent.private
+        self.upload_limiter = upload_limiter if (upload_limiter is not None and upload_limiter.enabled) else None
         self._holepunch_peers = {}
         self.server = None
         self.server6 = None  # the IPv6 half of a wildcard (dual-stack) listener
@@ -373,7 +374,7 @@ class SeedServer:
             self.peers.add(peer)
             if peer.holepunch is not None and peer.holepunch.remote is not None:
                 self._holepunch_peers[peer.holepunch.remote] = peer
-            throttled = bool(self.delay or self.latency or self.rate)
+            throttled = bool(self.delay or self.latency or self.rate or self.upload_limiter is not None)
             if not throttled and not encrypted:
                 # The connection's data callback answers REQUEST bursts itself
                 # while the peer is interested (Peer._serve_step). Unthrottled
@@ -397,6 +398,15 @@ class SeedServer:
                             await asyncio.sleep(max(0.0, link_free[0] - loop.time()))
                         elif self.latency or self.rate:
                             await asyncio.sleep(self.latency + (length / self.rate if self.rate else 0))
+                        elif self.upload_limiter is not None:
+                            await self.upload_limiter.acquire(length)
+                            arrived.pop(request, None)
+                            if not interested or not queue or queue[0] != request:
+                                continue
+                            queued.discard(queue.popleft())
+                            sent = await peer.send_block(self.source, index, offset, length)
+                            self.metrics.uploaded_bytes += sent
+                            continue
                         else:
                             # Unthrottled: answer a run of queued requests with one write.
                             batch = []
@@ -413,6 +423,8 @@ class SeedServer:
                         if not interested or not queue or queue[0] != request:
                             continue
                         queued.discard(queue.popleft())
+                        if self.upload_limiter is not None:
+                            await self.upload_limiter.acquire(length)
                         sent = await peer.send_block(self.source, index, offset, length)
                         self.metrics.uploaded_bytes += sent
                     wake.clear()
