@@ -15,6 +15,7 @@ from .magnet import Magnet, load_source, download_magnet
 from .metrics import Metrics
 from .policy import FlowNetPolicy
 from .priors import NetworkPriors, default_network_priors_path
+from .ratelimit import RateLimiter
 from .seeder import FileSource, SeedServer
 from .portmap import PortMapper
 from .tracker import announce
@@ -45,8 +46,10 @@ async def seed_file(args):
     source = FileSource(torrent, args.file)
     metrics = Metrics()
     metrics.start()
+    ul_limiter = RateLimiter(args.max_upload_rate) if args.max_upload_rate else None
     server = SeedServer(torrent, source, metrics=metrics, max_clients=args.max_clients,
-                        encryption=args.encryption, enable_utp=(args.transport != "tcp"))
+                        encryption=args.encryption, enable_utp=(args.transport != "tcp"),
+                        upload_limiter=ul_limiter)
     started = set()
     next_updates = {}
     port = 0
@@ -234,6 +237,8 @@ def build_parser():
     seed.add_argument("--listen-host", default="0.0.0.0")
     seed.add_argument("--port", type=int, default=6881)
     seed.add_argument("--max-clients", type=int, default=32)
+    seed.add_argument("--max-upload-rate", type=parse_rate, default=0.0,
+                      help="upload cap in bytes/s (e.g. '2M', '250K'; 0 = unlimited)")
     seed.add_argument("--encryption", choices=("off", "auto", "require"), default="auto",
                       help="inbound MSE/PE encryption policy (default: auto)")
     seed.add_argument("--transport", choices=("tcp", "auto"), default="auto",
