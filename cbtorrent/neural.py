@@ -487,6 +487,8 @@ class PeerTelemetry:
     # Cached pipeline window to avoid hot-loop neural forward passes on every block.
     cached_window: int | None = None
     cached_window_blocks: int = -1
+    # Cached context-free fast prediction: (key, now, (rate, phi)).
+    _pred_cache: tuple | None = None
     # Queue-free window probe for high-BDP links (0 = not probing).
     probe_window: int = 0
     remote_reqq: int | None = None
@@ -516,6 +518,7 @@ class PeerTelemetry:
         self.stream_started = now
         self.stream_bytes = 0
         self.cached_window = None
+        self._pred_cache = None
         self.probe_window = 0
         self._last_rate_update = 0.0
         self.accum_verified_bytes = 0
@@ -989,12 +992,32 @@ class NeuralPolicy:
     def predict_peer_fast(self, peer, now: float | None = None, context=None) -> tuple[float, list[float]] | None:
         """Predict (rate_bytes_per_sec, phi) without computing epistemic covariance."""
         now = self.clock() if now is None else now
+        if context is None:
+            st = self.peers.get(peer)
+            if st is None:
+                return None
+            key = (
+                st.blocks_seen, st.verified_samples, st.failures,
+                st.snubbed, st.choke_events, self.net.updates,
+                st.last_window, st.avail_frac,
+            )
+            cached = st._pred_cache
+            if cached is not None and cached[0] == key and 0.0 <= now - cached[1] < 0.05:
+                return cached[2]
+            built = self._features(peer, now, None)
+            if built is None:
+                return None
+            x, log_prior = built
+            delta, phi = self.net.predict_rate_fast(x)
+            result = (_exp(log_prior + delta), phi)
+            st._pred_cache = (key, now, result)
+            return result
         built = self._features(peer, now, context)
         if built is None:
             return None
         x, log_prior = built
         delta, phi = self.net.predict_rate_fast(x)
-        return math.exp(log_prior + delta), phi
+        return _exp(log_prior + delta), phi
 
     def predict_peer(self, peer, now: float | None = None, context=None) -> tuple[float, float, list[float]] | None:
         """Predict (rate_bytes_per_sec, log_uncertainty_sigma, phi) for a known peer."""
