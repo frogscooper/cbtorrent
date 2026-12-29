@@ -263,8 +263,8 @@ class SwarmSchedulingTests(unittest.IsolatedAsyncioTestCase):
             tails[0] += 1
             return got
 
-        def recorded_have(peer, index):
-            sent = real_have(peer, index)
+        def recorded_have(peer, index, *args, **kwargs):
+            sent = real_have(peer, index, *args, **kwargs)
             if index in peer._advertised:
                 haves.append((id(peer), index))
             return sent
