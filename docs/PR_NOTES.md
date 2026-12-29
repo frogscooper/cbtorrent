@@ -1520,6 +1520,5 @@ retries a port 0 bind if Windows rejects the chosen UDP port.
 `tests/test_ratelimit.py`, `tests/test_sequential.py`, and the retry tests in
 `tests/test_upload.py`.
 
-**Try yourself:** Open a FileSource on a temp file, leave it open, and try to
-delete the directory. On Windows that raises WinError 32. Close the source first
-and the delete succeeds.
+**Try yourself:** Leave a FileSource open and delete its temp directory. On
+Windows that raises WinError 32. Close the source first and the delete succeeds.
