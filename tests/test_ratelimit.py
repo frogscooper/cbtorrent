@@ -41,27 +41,28 @@ class RateLimiterTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(elapsed, 0.16)
 
     async def test_seeder_upload_limiter_throttles_transfer(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            src = root / "blob.bin"
-            payload = bytes((i * 29 + 7) % 256 for i in range(128 * 1024))
-            src.write_bytes(payload)
-            torrent = create(src, root / "blob.torrent", piece_length=32 * 1024)
-            source = FileSource(torrent, src)
-            self.addCleanup(source.close)
-            seeder = SeedServer(torrent, source, upload_limiter=RateLimiter(256 * 1024, burst=32 * 1024))
-            port = await seeder.start("127.0.0.1", 0)
-            self.addAsyncCleanup(seeder.close)
-            out = root / "out.bin"
-            t0 = time.perf_counter()
-            report = await download(
-                torrent, [("127.0.0.1", port)], out,
-                timeout=5.0, piece_timeout=10.0,
-                use_trackers=False, use_dht=False, use_lsd=False,
-                port_mapping=False, listen_host="127.0.0.1",
-            )
-            elapsed = time.perf_counter() - t0
-            self.assertTrue(report["complete"])
-            self.assertEqual(out.read_bytes(), payload)
-            # 128 KiB with 32 KiB burst at 256 KiB/s needs ~0.375s minimum.
-            self.assertGreaterEqual(elapsed, 0.25)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        src = root / "blob.bin"
+        payload = bytes((i * 29 + 7) % 256 for i in range(128 * 1024))
+        src.write_bytes(payload)
+        torrent = create(src, root / "blob.torrent", piece_length=32 * 1024)
+        source = FileSource(torrent, src)
+        self.addCleanup(source.close)
+        seeder = SeedServer(torrent, source, upload_limiter=RateLimiter(256 * 1024, burst=32 * 1024))
+        port = await seeder.start("127.0.0.1", 0)
+        self.addAsyncCleanup(seeder.close)
+        out = root / "out.bin"
+        t0 = time.perf_counter()
+        report = await download(
+            torrent, [("127.0.0.1", port)], out,
+            timeout=5.0, piece_timeout=10.0,
+            use_trackers=False, use_dht=False, use_lsd=False,
+            port_mapping=False, listen_host="127.0.0.1",
+        )
+        elapsed = time.perf_counter() - t0
+        self.assertTrue(report["complete"])
+        self.assertEqual(out.read_bytes(), payload)
+        # 128 KiB with 32 KiB burst at 256 KiB/s needs ~0.375s minimum.
+        self.assertGreaterEqual(elapsed, 0.25)

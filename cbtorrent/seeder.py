@@ -1,5 +1,6 @@
 """A bounded TCP seed server, also used to share verified partial downloads."""
 import asyncio
+import errno
 import math
 import os
 import struct
@@ -25,6 +26,14 @@ UPLOAD_BATCH = 16  # queued requests answered per write on the unthrottled path
 PIECE_CACHE_BYTES = 8 << 20  # pure-Python FileSource: recently served whole pieces
 HASH_CACHE_BYTES = 64 << 20  # Merkle layers kept for BEP 52 hash requests
 HASH_READ = 1 << 20  # payload bytes hashed per read when building those layers
+# Ephemeral TCP and UDP binds can land on a Windows excluded port (WinError 10013).
+_EPHEMERAL_BIND_ATTEMPTS = 16
+
+
+def _retryable_ephemeral_bind(error):
+    if getattr(error, "winerror", None) in (10013, 10048):
+        return True
+    return error.errno in (errno.EACCES, errno.EADDRINUSE, errno.EPERM)
 
 
 class FileSource:
@@ -264,6 +273,20 @@ class SeedServer:
     async def start(self, host="127.0.0.1", port=0):
         """Listen on host:port. A wildcard host ("0.0.0.0", "::" or "") listens
         on IPv4 and, when the host has IPv6, on IPv6 at the same port."""
+        attempts = _EPHEMERAL_BIND_ATTEMPTS if port == 0 else 1
+        last_error = None
+        for attempt in range(attempts):
+            try:
+                return await self._start_listeners(host, port)
+            except OSError as error:
+                last_error = error
+                await self.close()
+                if (port != 0 or attempt + 1 == attempts
+                        or not _retryable_ephemeral_bind(error)):
+                    raise
+        raise last_error
+
+    async def _start_listeners(self, host, port):
         wildcard = host in ("", "0.0.0.0", "::")
         if wildcard and not self.ipv6:
             host = "0.0.0.0"
