@@ -490,9 +490,20 @@ def create_hashes(root, rels, lengths, piece_length, threads) -> bytes:
     return out.raw
 
 
+_FLOWNET_PACK12 = struct.Struct("=12d").pack_into
+_FLOWNET_PACK21 = struct.Struct("=21d").pack_into
+_FLOWNET_UNPACK21 = struct.Struct("=21d").unpack_from
+
+
 class NativeFlowNet:
     """SIMD-accelerated OnlineFlowNet backed by native/src/flownet.zig."""
-    __slots__ = ("_h", "_x", "_phi", "_lin_w", "_lin_h", "_sigma", "_sigma_ref")
+    __slots__ = (
+        "_h", "_x", "_phi", "_x_mv", "_phi_mv", "_lin_w", "_lin_h",
+        "_sigma", "_sigma_ref",
+        "_cb_encode", "_cb_predict_fast", "_cb_predict_full",
+        "_cb_predict_win", "_cb_predict_hazard",
+        "_cb_update_rate", "_cb_update_win", "_cb_update_hazard",
+    )
 
     def __init__(self, w1_flat, prior_lambda, noise_var, forgetting, lr, weight_decay):
         arr = (_f64 * len(w1_flat))(*w1_flat)
@@ -502,47 +513,65 @@ class NativeFlowNet:
         self._h = handle
         self._x = (_f64 * 12)()
         self._phi = (_f64 * 21)()
+        self._x_mv = memoryview(self._x).cast("B")
+        self._phi_mv = memoryview(self._phi).cast("B")
         self._lin_w = (_f64 * 13)()
         self._lin_h = (_f64 * 13)()
         self._sigma = _f64(0.0)
         self._sigma_ref = _c.byref(self._sigma)
+        self._cb_encode = lib.cb_flownet_encode
+        self._cb_predict_fast = lib.cb_flownet_predict_fast
+        self._cb_predict_full = lib.cb_flownet_predict_full
+        self._cb_predict_win = lib.cb_flownet_predict_window
+        self._cb_predict_hazard = lib.cb_flownet_predict_hazard
+        self._cb_update_rate = lib.cb_flownet_update_rate
+        self._cb_update_win = lib.cb_flownet_update_window
+        self._cb_update_hazard = lib.cb_flownet_update_hazard
 
     def _load_x(self, x):
-        self._x[:] = x
+        _FLOWNET_PACK12(self._x_mv, 0, *x)
         return self._x
 
     def _load_phi(self, phi):
-        self._phi[:] = phi
+        _FLOWNET_PACK21(self._phi_mv, 0, *phi)
         return self._phi
 
     def encode(self, x):
-        lib.cb_flownet_encode(self._h, self._load_x(x), self._phi)
-        phi = list(self._phi)
+        _FLOWNET_PACK12(self._x_mv, 0, *x)
+        self._cb_encode(self._h, self._x, self._phi)
+        phi = list(_FLOWNET_UNPACK21(self._phi_mv, 0))
         return phi, phi[13:]
 
     def predict_rate_fast(self, x):
-        delta = lib.cb_flownet_predict_fast(self._h, self._load_x(x), self._phi)
-        return delta, list(self._phi)
+        _FLOWNET_PACK12(self._x_mv, 0, *x)
+        delta = self._cb_predict_fast(self._h, self._x, self._phi)
+        return delta, list(_FLOWNET_UNPACK21(self._phi_mv, 0))
 
     def predict_rate_residual(self, x):
-        delta = lib.cb_flownet_predict_full(self._h, self._load_x(x), self._phi, self._sigma_ref)
-        return delta, self._sigma.value, list(self._phi)
+        _FLOWNET_PACK12(self._x_mv, 0, *x)
+        delta = self._cb_predict_full(self._h, self._x, self._phi, self._sigma_ref)
+        return delta, self._sigma.value, list(_FLOWNET_UNPACK21(self._phi_mv, 0))
 
     def predict_window_multiplier(self, phi):
-        return lib.cb_flownet_predict_window(self._h, self._load_phi(phi))
+        _FLOWNET_PACK21(self._phi_mv, 0, *phi)
+        return self._cb_predict_win(self._h, self._phi)
 
     def predict_hazard(self, phi):
-        return lib.cb_flownet_predict_hazard(self._h, self._load_phi(phi))
+        _FLOWNET_PACK21(self._phi_mv, 0, *phi)
+        return self._cb_predict_hazard(self._h, self._phi)
 
     def update_rate(self, x, residual_target, sample_weight=1.0):
-        return lib.cb_flownet_update_rate(self._h, self._load_x(x), residual_target, sample_weight)
+        _FLOWNET_PACK12(self._x_mv, 0, *x)
+        return self._cb_update_rate(self._h, self._x, residual_target, sample_weight)
 
     def update_window(self, phi, queue_inflation, utilization, rate_gain):
-        return bool(lib.cb_flownet_update_window(
-            self._h, self._load_phi(phi), queue_inflation, utilization, rate_gain))
+        _FLOWNET_PACK21(self._phi_mv, 0, *phi)
+        return bool(self._cb_update_win(
+            self._h, self._phi, queue_inflation, utilization, rate_gain))
 
     def update_hazard(self, phi, stalled):
-        return lib.cb_flownet_update_hazard(self._h, self._load_phi(phi), int(bool(stalled)))
+        _FLOWNET_PACK21(self._phi_mv, 0, *phi)
+        return self._cb_update_hazard(self._h, self._phi, int(bool(stalled)))
 
     def get_linear_priors(self):
         lib.cb_flownet_get_linear_priors(self._h, self._lin_w, self._lin_h)
