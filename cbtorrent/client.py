@@ -1671,8 +1671,6 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                     finally:
                         committing.discard(index)
                     mark_done(index)
-                    if dl_limiter is not None and dl_limiter.enabled:
-                        await dl_limiter.acquire(len(data))
                     metrics.verified_bytes += len(data)
                     if work.raced:
                         raced = True
@@ -1775,6 +1773,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                         on_telemetry=on_telemetry if hasattr(policy, "record_telemetry") else None,
                         on_link_stats=on_link_stats if hasattr(policy, "record_telemetry_stats") else None,
                         on_release=release,
+                        dl_limiter=dl_limiter,
                         max_pieces=(lambda: max_pieces_for(address)) if hasattr(policy, "max_pieces_for") else 3)
                     while pending_commits:
                         await pending_commits.pop(0)
