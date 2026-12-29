@@ -372,8 +372,11 @@ class Storage:
                     fh.close()
         self._closed = True
 
-    def publish(self):
-        if len(self.verified) != len(self.torrent.hashes):
+    def publish(self, *, wanted=None):
+        if wanted is None:
+            if len(self.verified) != len(self.torrent.hashes):
+                raise ValueError("download is incomplete")
+        elif not set(wanted).issubset(self.verified):
             raise ValueError("download is incomplete")
         reject_symlinks(self.output)
         if self.output.exists() or self.output.is_symlink():
@@ -387,8 +390,8 @@ class Storage:
             # Atomic O(1) directory publication: zero extra disk space and zero copy pass.
             os.rename(self.part, self.output)
 
-    async def publish_async(self):
-        await asyncio.get_running_loop().run_in_executor(self._pool(), self.publish)
+    async def publish_async(self, *, wanted=None):
+        await asyncio.get_running_loop().run_in_executor(self._pool(), lambda: self.publish(wanted=wanted))
         self.close()
 
     def close(self):
