@@ -31,9 +31,11 @@ _EPHEMERAL_BIND_ATTEMPTS = 16
 
 
 def _retryable_ephemeral_bind(error):
+    if isinstance(error, PermissionError):
+        return True
     if getattr(error, "winerror", None) in (10013, 10048):
         return True
-    return error.errno in (errno.EACCES, errno.EADDRINUSE, errno.EPERM)
+    return error.errno in (errno.EACCES, errno.EADDRINUSE, errno.EPERM, 10013, 10048)
 
 
 class FileSource:
@@ -291,24 +293,43 @@ class SeedServer:
         if wildcard and not self.ipv6:
             host = "0.0.0.0"
         actual_port = port
+        utp_host = ("::" if self.ipv6 else "0.0.0.0") if wildcard else host
+        # Port 0: let UDP pick first. Windows can assign TCP an ephemeral port
+        # that UDP then rejects with WinError 10013 (excluded port range).
+        if port == 0 and self.enable_tcp and self.enable_utp:
+            self.utp = UtpEndpoint(on_accept=self._accept, max_connections=self.max_clients)
+            try:
+                actual_port = await self.utp.start(utp_host, 0)
+            except BaseException:
+                await self.close()
+                raise
+            try:
+                await self._listen_tcp(host, wildcard, actual_port)
+            except BaseException:
+                await self.close()
+                raise
+            return actual_port
         if self.enable_tcp:
-            self.server = await self._listen("0.0.0.0" if wildcard else host, port)
-            actual_port = self.server.sockets[0].getsockname()[1]
-            if wildcard and self.ipv6:
-                try:
-                    self.server6 = await self._listen("::", actual_port)
-                except OSError:
-                    self.server6 = None  # no IPv6 here, or the port is taken on IPv6
+            actual_port = await self._listen_tcp(host, wildcard, port)
         if self.enable_utp:
             self.utp = UtpEndpoint(on_accept=self._accept, max_connections=self.max_clients)
             try:
-                utp_host = ("::" if self.ipv6 else "0.0.0.0") if wildcard else host
                 utp_port = await self.utp.start(utp_host, actual_port if self.enable_tcp else port)
             except BaseException:
                 await self.close()
                 raise
             if not self.enable_tcp:
                 actual_port = utp_port
+        return actual_port
+
+    async def _listen_tcp(self, host, wildcard, port):
+        self.server = await self._listen("0.0.0.0" if wildcard else host, port)
+        actual_port = self.server.sockets[0].getsockname()[1]
+        if wildcard and self.ipv6:
+            try:
+                self.server6 = await self._listen("::", actual_port)
+            except OSError:
+                self.server6 = None  # no IPv6 here, or the port is taken on IPv6
         return actual_port
 
     def _make_holepunch(self, writer):

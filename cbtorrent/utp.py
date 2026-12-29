@@ -24,6 +24,7 @@ without it (Windows proactor) it falls back to an asyncio datagram transport.
 """
 import asyncio
 from collections import deque
+import errno
 import os
 import socket
 import struct
@@ -1230,7 +1231,7 @@ class UtpEndpoint:
                     sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
                 except OSError:
                     pass
-            sock.bind(addr)
+            sock = self._bind_udp(sock, addr, host, port, family, proto)
             if use_native:
                 self._native_mux = native.NativeUtpMux(
                     loop, sock, max_connections=self.max_connections,
@@ -1263,6 +1264,44 @@ class UtpEndpoint:
         self._family = self._socket().family
         self._ticker = asyncio.create_task(self._tick_loop())
         return self.sockname[1]
+
+    def _bind_udp(self, sock, addr, host, port, family, proto):
+        """Bind sock to addr. Port 0 retries when Windows rejects the chosen port."""
+        attempts = 8 if port == 0 else 1
+        last_error = None
+        original = sock
+        for attempt in range(attempts):
+            try:
+                sock.bind(addr)
+                return sock
+            except OSError as error:
+                last_error = error
+                retryable = (
+                    isinstance(error, PermissionError)
+                    or getattr(error, "winerror", None) in (10013, 10048)
+                    or error.errno in (errno.EACCES, errno.EADDRINUSE, errno.EPERM, 10013, 10048)
+                )
+                if port != 0 or attempt + 1 == attempts or not retryable:
+                    if sock is not original:
+                        sock.close()
+                    raise
+                sock.close()
+                sock = socket.socket(family, socket.SOCK_DGRAM, proto)
+                sock.setblocking(False)
+                for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+                    try:
+                        sock.setsockopt(socket.SOL_SOCKET, opt, SOCKET_BUFFER)
+                    except OSError:
+                        pass
+                if family == socket.AF_INET6 and host in ("", "::", "0.0.0.0"):
+                    try:
+                        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                    except OSError:
+                        pass
+                addr = (addr[0], 0) + tuple(addr[2:])
+        if sock is not original:
+            sock.close()
+        raise last_error
 
     def _on_native_events(self, batch) -> None:
         if self._closed or self._native_mux is None:

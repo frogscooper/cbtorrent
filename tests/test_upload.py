@@ -271,9 +271,28 @@ class SeedServerUploadTests(UploadFixture):
         self.assertEqual(peer._serve_step(), (False, native.SERVE_STOP))
         self.assertIsNone(peer._serve_store)  # nothing was allowed on the connection
 
+    async def test_ephemeral_shared_listen_lets_udp_choose_the_port(self):
+        # Windows TCP ephemeral ports can sit in a Hyper-V UDP excluded range.
+        # Asking UDP for port 0 lets the OS pick a port UDP is allowed to bind.
+        source = FileSource(self.torrent, self.src)
+        self.addCleanup(source.close)
+        server = SeedServer(self.torrent, source, enable_utp=True)
+        seen = []
+        real_start = UtpEndpoint.start
+
+        async def capture_udp_port(endpoint, host="0.0.0.0", port=0):
+            seen.append(port)
+            return await real_start(endpoint, host, port)
+
+        with mock.patch.object(UtpEndpoint, "start", capture_udp_port):
+            port = await server.start("127.0.0.1", 0)
+        self.addAsyncCleanup(server.close)
+        self.assertEqual(seen, [0])
+        self.assertEqual(server.server.sockets[0].getsockname()[1], port)
+        self.assertEqual(server.utp.sockname[1], port)
+
     async def test_ephemeral_listen_retries_when_udp_bind_is_denied(self):
-        # Windows can hand TCP an ephemeral port that UDP then rejects with
-        # WSAEACCES (WinError 10013) because Hyper-V reserved that UDP port.
+        # Windows can refuse a UDP bind with WSAEACCES (WinError 10013).
         source = FileSource(self.torrent, self.src)
         self.addCleanup(source.close)
         server = SeedServer(self.torrent, source, enable_utp=True)

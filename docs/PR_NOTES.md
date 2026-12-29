@@ -1509,10 +1509,12 @@ seed file open. Separately, SeedServer could bind TCP to an ephemeral port that
 Windows then refused for UDP with WinError 10013.
 
 **How it works:** Those tests now register TemporaryDirectory cleanup first, then
-close the seeder and FileSource, matching the rest of the suite. unittest runs
-cleanups last-in first-out, so the file handle is closed before the directory is
-removed. When listen port is 0, SeedServer.start retries a denied or busy bind
-on a new ephemeral port. An explicit port still fails immediately.
+close the seeder and FileSource, so the handle is gone before the directory is
+removed. When listen port is 0 and both TCP and uTP are enabled, SeedServer asks
+UDP to bind port 0 first, then binds TCP to that port. Windows can give TCP an
+ephemeral port that UDP may not use, and TCP-first retries can stay inside that
+reserved cluster. An explicit port still fails immediately. UtpEndpoint also
+retries a port 0 bind if Windows rejects the chosen UDP port.
 
 **Read first:** `SeedServer.start` in `cbtorrent/seeder.py`, then
 `tests/test_ratelimit.py`, `tests/test_sequential.py`, and the retry tests in
