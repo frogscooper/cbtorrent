@@ -4,6 +4,45 @@ Versions follow the `version` in `pyproject.toml`. Pull-request numbers link to
 [docs/PR_NOTES.md](docs/PR_NOTES.md) where a short explanation exists. The project
 is pre-1.0 and experimental: minor versions may change CLI flags and report formats.
 
+## [Unreleased]
+
+### Added
+
+- Optional standard BEP 55 `ut_holepunch` mediation on `SeedServer`
+  (`holepunch=False`, automatically disabled for private torrents), reusing
+  `HolepunchSession` with full IPv4/IPv6 binary format parity to `client.py`
+  (`83bcbd0`).
+
+### Changed
+
+- FlowNet control-loop tuning from live Debian 13.8.0 ISO testing: gated
+  `probe_window` doubling on actual window utilization (`last_inflight >= 0.65 *
+  prev`, `1e3cc27`), sped up `congestion_scale` recovery to `+0.10/epoch` once
+  shared queueing clears (`ab71306`), and lowered the predictive endgame ETA
+  floor to `0.12 s` / hazard `0.30` for fast 256 KiB tail pieces (`42077e4`).
+- Performance optimizations cutting 64 MiB profiled native download CPU from
+  `28.14` to `22.34 ms/MiB` (-20.6%) and function calls by 45.2%: replaced
+  `ctypes` array slice copies in `NativeFlowNet` with `struct`+`memoryview`
+  buffers and bound callables (`30cd952`), mirrored `w_win` and `w_hazard` in
+  Python so predicts skip FFI (`1b3d2a6`), switched `untried.count()` to
+  C-level set difference (`0909260`), trimmed redundant `log`/`max`/attribute
+  lookups in `FlowNet._features` (`c15be75`), and pre-packed `HAVE` frames once
+  per broadcast (`cc0008b`).
+- Refreshed `README.md` for v2/BEP 52, BEP 55, Tier 3B native core (`ABI 16`),
+  FlowNet defaults, and Linux/Windows/macOS CI (`8a1fdff`, `586626d`).
+
+### Fixed
+
+- Flushed leftover `reactorAutoStep` stats (`consumed_bytes`, `sent_bytes`, and
+  `LinkState` block/byte counters) in `_download_pieces_native`'s `finally:`
+  block, fixing negative `wasted_payload_bytes` (`-65536`) observed on a live
+  Debian 13.8.0 ISO download (`e30db84`).
+- Moved `_tk_root(self)` / `_require_display(self)` ahead of `import tkinter`
+  in `tests/test_gui_icon.py` so headless environments without `libtk8.6.so`
+  skip cleanly unless `CBTORRENT_REQUIRE_GUI_TESTS=1` (`0c1557e`).
+- Isolated the `v2-magnets` download test from router port mapping, DHT, and
+  LSD to satisfy `tests/test_router_safety.py` (`0109f44`).
+
 ## 0.5.0 - 2026-12-05
 
 ### Added
