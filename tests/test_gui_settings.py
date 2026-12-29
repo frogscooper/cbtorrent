@@ -181,6 +181,25 @@ class BackgroundJobTests(unittest.TestCase):
         self.assertTrue(failing.done)
         self.assertIsInstance(failing.error, ZeroDivisionError)
 
+    def test_rate_caps_sequential_and_bind_host_settings(self):
+        s = Settings().with_changes(
+            max_download_rate=2_000_000,
+            max_upload_rate=500_000,
+            sequential=True,
+            bind_host="127.0.0.1",
+        )
+        opts = download_options(s)
+        self.assertEqual(opts["max_download_rate"], 2_000_000.0)
+        self.assertEqual(opts["max_upload_rate"], 500_000.0)
+        self.assertTrue(opts["sequential"])
+        self.assertEqual(opts["bind_host"], "127.0.0.1")
+        with self.assertRaises(ValueError):
+            Settings().with_changes(bind_host="not-an-ip")
+        with self.assertRaises(ValueError):
+            Settings().with_changes(max_download_rate=-1)
+        roundtrip = Settings.from_dict(s.to_dict())
+        self.assertEqual(roundtrip, s)
+
 
 if __name__ == "__main__":
     unittest.main()

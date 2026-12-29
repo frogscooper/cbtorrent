@@ -304,7 +304,7 @@ class PreferencesDialog:
             row=8, column=1, sticky="w", padx=(12, 0), pady=3)
         ttk.Label(c, text="0 = unlimited", style="Small.TLabel").grid(
             row=8, column=2, sticky="w", padx=(8, 0))
-        ttk.Label(c, text="Bind IP (VPN lock)").grid(row=9, column=0, sticky="w", pady=3)
+        ttk.Label(c, text="Bind IP (listener)").grid(row=9, column=0, sticky="w", pady=3)
         ttk.Entry(c, width=18, textvariable=v["bind_host"]).grid(
             row=9, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=3)
         check(c, "sequential", "Download pieces sequentially (streaming order)", 10)
