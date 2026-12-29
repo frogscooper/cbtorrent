@@ -124,6 +124,33 @@ def normalize_argv(argv):
     return argv
 
 
+def parse_rate(value):
+    """Parse a byte/s rate like '500000', '512K', '5M', or '2MiB' (0 = unlimited)."""
+    text = value.strip()
+    if not text:
+        raise argparse.ArgumentTypeError("empty rate")
+    multipliers = (
+        ("gib", 1 << 30), ("mib", 1 << 20), ("kib", 1 << 10),
+        ("gb", 10 ** 9), ("mb", 10 ** 6), ("kb", 10 ** 3),
+        ("g", 1 << 30), ("m", 1 << 20), ("k", 1 << 10), ("b", 1),
+    )
+    low = text.lower()
+    mult = 1
+    num = text
+    for suffix, factor in multipliers:
+        if low.endswith(suffix):
+            mult = factor
+            num = text[:-len(suffix)].strip()
+            break
+    try:
+        rate = float(num) * mult
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"invalid rate: {value!r}") from error
+    if rate < 0:
+        raise argparse.ArgumentTypeError("rate must be >= 0")
+    return rate
+
+
 def parse_file_selection(value):
     """Parse 0-based file indices/ranges like '0,2-4' into a sorted list of ints."""
     selected = set()
@@ -163,6 +190,10 @@ def build_parser():
                      help="destination file, or new root directory for a multi-file torrent")
     get.add_argument("--select-files", type=parse_file_selection, default=None,
                      help="0-based file indices or ranges to download (e.g. '0,2-4'; see 'inspect')")
+    get.add_argument("--max-download-rate", type=parse_rate, default=0.0,
+                     help="download cap in bytes/s (e.g. '5M', '500K'; 0 = unlimited)")
+    get.add_argument("--max-upload-rate", type=parse_rate, default=0.0,
+                     help="upload cap in bytes/s (e.g. '2M', '250K'; 0 = unlimited)")
     get.add_argument("--timeout", type=float, default=15.0)
     get.add_argument("--piece-timeout", type=float, default=120.0)
     get.add_argument("--pipeline", type=int, default=8)
@@ -336,6 +367,8 @@ def main(argv=None):
                 extra["dht_cache"] = DhtCache(default_dht_cache_path())
             if args.select_files is not None and not isinstance(torrent, Magnet):
                 extra["selected_files"] = args.select_files
+            extra["max_download_rate"] = args.max_download_rate
+            extra["max_upload_rate"] = args.max_upload_rate
             report = asyncio.run(runner(
                 torrent, args.peer, args.output, timeout=args.timeout, piece_timeout=args.piece_timeout,
                 pipeline=args.pipeline, concurrency=args.concurrency, max_connections=args.max_connections,
