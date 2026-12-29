@@ -387,7 +387,7 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
                    use_webseeds=False, allow_local_webseeds=False, ipv6=True, bans=None,
                    warm_peers=None, selected_files=None,
                    max_download_rate=0.0, max_upload_rate=0.0,
-                   sequential=False):
+                   sequential=False, bind_host=None):
     """Each task owns one connection. Endgame can share one piece assembly.
 
     Piece SHA-1 verification and disk writes run on a single serialized I/O
@@ -424,6 +424,11 @@ async def download(torrent, peers, output: Path, *, timeout=15.0, piece_timeout=
         raise ValueError("invalid peer address")
     if not 0 <= listen_port <= 65535:
         raise ValueError("invalid listen port")
+    if bind_host is not None:
+        bind_text = str(bind_host).strip()
+        if bind_text:
+            ipaddress.ip_address(bind_text)
+            listen_host = bind_text
     output = Path(output)
     if output.exists():
         raise FileExistsError(output)

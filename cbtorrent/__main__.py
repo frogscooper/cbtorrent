@@ -199,6 +199,8 @@ def build_parser():
                      help="upload cap in bytes/s (e.g. '2M', '250K'; 0 = unlimited)")
     get.add_argument("--sequential", action="store_true",
                      help="download pieces in ascending order (streaming/preview friendly)")
+    get.add_argument("--bind", dest="bind_host", default=None,
+                     help="IPv4/IPv6 literal to bind listeners to (overrides --listen-host)")
     get.add_argument("--timeout", type=float, default=15.0)
     get.add_argument("--piece-timeout", type=float, default=120.0)
     get.add_argument("--pipeline", type=int, default=8)
@@ -377,6 +379,8 @@ def main(argv=None):
             extra["max_download_rate"] = args.max_download_rate
             extra["max_upload_rate"] = args.max_upload_rate
             extra["sequential"] = args.sequential
+            if args.bind_host:
+                extra["bind_host"] = args.bind_host
             report = asyncio.run(runner(
                 torrent, args.peer, args.output, timeout=args.timeout, piece_timeout=args.piece_timeout,
                 pipeline=args.pipeline, concurrency=args.concurrency, max_connections=args.max_connections,
